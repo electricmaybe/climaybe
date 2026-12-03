@@ -33,7 +33,7 @@ jobs:
       github.event.pull_request.draft == false && (
       (github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
       github.event.label.name == 'skip-preview')
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
       # dorny/paths-filter lists PR files through the Pull Request API.

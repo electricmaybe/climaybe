@@ -198,6 +198,75 @@ export function setSecret(name, value, cwd = process.cwd()) {
 }
 
 /**
+ * GitHub Actions repository variable that selects the runner for climaybe workflows.
+ * Generated workflows use `runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}`,
+ * so an unset variable means GitHub-hosted runners.
+ */
+export const RUNNER_VARIABLE = 'CLIMAYBE_RUNNER';
+
+/**
+ * Validate a self-hosted runner label (e.g. em-railway).
+ * Returns true, or an error message string (prompts-style validate result).
+ */
+export function validateRunnerLabel(label) {
+  const v = typeof label === 'string' ? label.trim() : '';
+  if (!v) return true; // empty = GitHub-hosted runners
+  if (v.length > 100) return 'Runner label must be 100 characters or fewer.';
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(v)) {
+    return 'Use a single runner label: letters, digits, ".", "_" or "-" (e.g. em-railway).';
+  }
+  return true;
+}
+
+/**
+ * Read a repository Actions variable value (GitHub). Returns null when unset or on error.
+ */
+export function getGitHubVariable(name, cwd = process.cwd()) {
+  try {
+    const gh = resolveGhInvocation(cwd);
+    if (!gh) return null;
+    const repo = getGitHubRepoSpec(cwd);
+    const args = [...gh.prefix, 'variable', 'list', '--json', 'name,value'];
+    if (repo) args.push('-R', repo);
+    const result = spawnSync(gh.command, args, { cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] });
+    if (result.status !== 0) return null;
+    const data = JSON.parse((result.stdout || '').trim() || '[]');
+    if (!Array.isArray(data)) return null;
+    const found = data.find((v) => v && v.name === name);
+    return found && typeof found.value === 'string' ? found.value : null;
+  } catch {
+    return null;
+  }
+}
+
+function runGhVariable(args, cwd) {
+  const gh = resolveGhInvocation(cwd);
+  if (!gh) throw new Error('GitHub CLI is not available (tried gh and npx gh)');
+  const repo = getGitHubRepoSpec(cwd);
+  const full = [...gh.prefix, 'variable', ...args];
+  if (repo) full.push('-R', repo);
+  const result = spawnSync(gh.command, full, { cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] });
+  if (result.status !== 0) {
+    const detail = (result.stderr || result.stdout || '').trim();
+    throw new Error(`gh variable ${args[0]} exited with ${result.status}${detail ? `: ${detail}` : ''}`);
+  }
+}
+
+/**
+ * Set a repository Actions variable (not a secret) via gh CLI.
+ */
+export function setGitHubVariable(name, value, cwd = process.cwd()) {
+  runGhVariable(['set', name, '--body', String(value)], cwd);
+}
+
+/**
+ * Delete a repository Actions variable via gh CLI.
+ */
+export function deleteGitHubVariable(name, cwd = process.cwd()) {
+  runGhVariable(['delete', name], cwd);
+}
+
+/**
  * Check if GitLab CLI is installed and authenticated.
  */
 export function isGlabAvailable() {

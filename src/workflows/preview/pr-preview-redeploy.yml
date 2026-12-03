@@ -17,7 +17,7 @@ jobs:
     if: >
       github.event.issue.pull_request &&
       startsWith(github.event.comment.body, '/redeploy')
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     outputs:
       allowed: ${{ steps.gate.outputs.allowed }}
       pr_number: ${{ steps.gate.outputs.pr_number }}
@@ -159,7 +159,7 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJson(needs.prepare.outputs.preview_targets_json) }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     steps:
       - name: Require Shopify URL + auth for this store
         env:
@@ -218,7 +218,7 @@ jobs:
   acknowledge:
     needs: [prepare, comment-on-pr]
     if: needs.prepare.outputs.allowed == 'true' && always()
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     steps:
       - name: React to /redeploy comment
         uses: actions/github-script@v7

@@ -23,6 +23,7 @@ import {
   promptOwnerRepo,
   promptUpdateExistingSecrets,
   promptSecretValue,
+  promptRunnerLabel,
 } from '../lib/prompts.js';
 import { readConfig, writeConfig, getProjectType, readPkg } from '../lib/config.js';
 import { DEFAULT_LINEAR_STATUSES } from '../lib/linear-status.js';
@@ -47,7 +48,10 @@ import {
   validateThemeAccessToken,
   setSecret,
   setGitLabVariable,
+  getGitHubVariable,
+  RUNNER_VARIABLE,
 } from '../lib/github-secrets.js';
+import { applyRunnerLabel, logRunnerResult } from '../lib/runner.js';
 import { logBranchProtectionResult, syncBranchProtection } from '../lib/branch-protection.js';
 import { logQaRulesetResult, syncQaRuleset } from '../lib/qa-ruleset.js';
 
@@ -497,6 +501,17 @@ async function runInitFlow() {
   }
   if (setCount > 0) {
     console.log(pc.green(`\n  Done. ${setCount} secret(s) set for this repository.\n`));
+  }
+
+  // Self-hosted runner label → repository variable CLIMAYBE_RUNNER (GitHub only).
+  // Workflows use `runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}`.
+  if (ciHost === 'github') {
+    const currentRunner = getGitHubVariable(RUNNER_VARIABLE) || '';
+    const runnerLabel = await promptRunnerLabel({ initial: currentRunner });
+    if (runnerLabel !== null) {
+      logRunnerResult(applyRunnerLabel(runnerLabel, { current: currentRunner }));
+      console.log(pc.dim('  Change it later with "climaybe update:runner".\n'));
+    }
   }
 }
 

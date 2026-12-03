@@ -17,7 +17,7 @@ jobs:
     uses: ./.github/workflows/reusable-extract-pr-number.yml
 
   resolve-store:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     outputs:
       store_alias: ${{ steps.resolve.outputs.store_alias }}
       store_alias_secret: ${{ steps.resolve.outputs.store_alias_secret }}
@@ -113,7 +113,7 @@ jobs:
   cleanup-totals:
     needs: [cleanup-theme]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     permissions:
       actions: read
     outputs:
@@ -146,7 +146,7 @@ jobs:
   comment-on-pr:
     needs: [cleanup-totals, resolve-store]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     steps:
       - name: Comment on PR about cleanup
         uses: actions/github-script@v7

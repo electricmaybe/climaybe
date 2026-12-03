@@ -19,7 +19,7 @@ jobs:
         endsWith(github.event.comment.user.login, '[bot]') ||
         github.event.comment.user.login == 'github-actions[bot]'
       )
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     permissions:
       pull-requests: read
       checks: write

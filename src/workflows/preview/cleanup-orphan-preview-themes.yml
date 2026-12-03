@@ -19,7 +19,7 @@ permissions:
 
 jobs:
   configure:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     outputs:
       preview_targets_json: ${{ steps.cfg.outputs.preview_targets_json }}
     steps:

@@ -64,6 +64,18 @@ describe('CLI', () => {
     assert.ok(flags.includes('--team'));
   });
 
+  it('registers update:runner on theme and root with hyphen alias and --clear', () => {
+    const program = createProgram();
+    const theme = program.commands.find((c) => c.name() === 'theme');
+    const themeCmd = theme.commands.find((c) => c.name() === 'update:runner');
+    const rootCmd = program.commands.find((c) => c.name() === 'update:runner');
+    assert.ok(themeCmd);
+    assert.ok(rootCmd);
+    assert.ok(themeCmd.aliases().includes('update-runner'));
+    assert.ok(rootCmd.aliases().includes('update-runner'));
+    assert.ok(themeCmd.options.map((o) => o.long).includes('--clear'));
+  });
+
   it('registers migrate-legacy-config on theme and root', () => {
     const program = createProgram();
     const theme = program.commands.find((c) => c.name() === 'theme');

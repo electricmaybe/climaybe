@@ -17,7 +17,7 @@ jobs:
   # target tag already has a GitHub release (e.g. a weekly hotfix run that tagged nothing).
   gate:
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     outputs:
       proceed: ${{ steps.gate.outputs.proceed }}
     steps:
@@ -46,7 +46,7 @@ jobs:
   build:
     needs: gate
     if: needs.gate.outputs.proceed == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
         with:

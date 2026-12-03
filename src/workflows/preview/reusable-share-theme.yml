@@ -28,7 +28,7 @@ on:
 
 jobs:
   share:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     outputs:
       theme_id: ${{ steps.share.outputs.theme_id }}
       theme_name: ${{ steps.share.outputs.theme_name }}

@@ -26,7 +26,7 @@ jobs:
   # Compares the latest vX.Y.Z tag with the branch head; skips when nothing new
   # (or only release-bump / store-sync noise) landed since the tag.
   gate:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
     outputs:
@@ -68,7 +68,7 @@ jobs:
   check:
     needs: gate
     if: needs.gate.outputs.proceed == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: write
     outputs:
