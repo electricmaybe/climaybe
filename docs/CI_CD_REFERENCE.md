@@ -6,7 +6,7 @@ Full workflow and versioning specification for climaybe. For a quick overview, s
 
 - **Theme CI/CD** (workflows, stores, branches): `climaybe theme <command>` or the same command at the top level (e.g. `climaybe init` = `climaybe theme init`).
 - **App repos**: `climaybe app init` sets `config.project_type: "app"` and optional commitlint/Cursor only; theme workflows and store commands are disabled when `project_type` is `app`.
-- **Shared**: `climaybe setup-commitlint`, `climaybe add-cursor` (top level only). Theme also has `climaybe update:linear-key` (alias `update-linear-key`) to set `LINEAR_API_KEY` and enable Linear status sync.
+- **Shared**: `climaybe setup-commitlint`, `climaybe add-cursor` (top level only). Theme also has `climaybe update:linear-key` (alias `update-linear-key`) to set `LINEAR_API_KEY` and enable Linear status sync, and `climaybe update:runner` (alias `update-runner`) to set or clear the `CLIMAYBE_RUNNER` repository variable (see [Actions runner](#actions-runner-climaybe_runner)).
 - **Coding-agent harness (themes)**: `climaybe harness` / `climaybe theme harness` scaffolds `AGENTS.md`, `init.sh`, and session state (never overwrites existing files). Generated `init.sh` is token-cheap by default (lockfile stamp skip, quiet install/check/test; `--verbose` for full logs). `climaybe check` / `climaybe theme check` runs Theme Check against `docs/harness/theme-check-baseline.json` and fails only on **new** errors (`--write-baseline` refreshes the baseline; `--quiet` prints a one-line summary for agents). Config keys: `harness`, optional `base_branch` (default `staging`), optional `dev_store`.
 
 ## Versioning
@@ -90,6 +90,21 @@ When enabled (`store_qa_workflows: true`), climaybe scaffolds `store-qa.yml` and
 - **live-***: Same as staging-*: **root-to-stores** detects source (main vs elsewhere). From main → stores→root; from elsewhere → root→stores, then **multistore-hotfix-to-main** merges to main (skips when push was merge from main).
 - **main-to-staging-stores** runs on every push to main except pure store-sync commits. Version bumps and normal releases are merged into all `staging-<alias>`. For hotfix-backports, the merge commit message is parsed to get the source branch. If source is `staging-<alias>`, that same `staging-<alias>` is skipped (already has the hotfix). If source is `live-<alias>`, main is still merged into `staging-<alias>` so staging gets the live fix.
 - **Root JSON files** (config/settings_data.json, templates/*.json, sections/*.json) are **ignored** between main and staging-&lt;alias&gt;: when main is synced to a store branch, the workflow merges main then restores root from `stores/<alias>/`, so main’s root JSONs never overwrite store-specific data.
+
+## Actions runner (`CLIMAYBE_RUNNER`)
+
+Generated jobs choose their runner from a GitHub Actions **repository variable** (not a secret):
+
+```yaml
+runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
+```
+
+- **Unset** (default): every job runs on GitHub-hosted `ubuntu-latest`.
+- **Set** to a self-hosted runner label (e.g. `em-railway`): jobs run on that runner. Self-hosted minutes are not billed; GitHub rounds every hosted job up to a full minute.
+- **Exceptions that always stay on `ubuntu-latest`:** `lighthouse-ci` in `lighthouse.yml` (`shopify/lighthouse-ci-action` is a Docker action) and `qa-auto` in `store-qa.yml` (Playwright needs browser system packages). The self-hosted runner has no Docker. `lighthouse-gate` and `qa-manual` do use the variable.
+- **Set it:** `climaybe init` asks for the runner label after the CI secrets (GitHub only; blank = GitHub-hosted) and runs `gh variable set CLIMAYBE_RUNNER`. On an existing repo use `climaybe update:runner [label]` (prompts when no label is given; `--clear` removes the variable). Or set it by hand: repo → Settings → Secrets and variables → Actions → Variables.
+- **Requirements:** the runner must be registered for the repo (or its org) with that label, and must provide Node, npm, git, jq and `gh`. Use a repository variable: organization variables are not available to private repos on GitHub Free.
+- `climaybe update` regenerates workflows with the same `runs-on` lines, so the runner choice lives only in the variable and survives updates.
 
 ## Workflow names and roles
 

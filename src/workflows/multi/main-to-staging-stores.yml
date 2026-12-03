@@ -30,7 +30,7 @@ jobs:
   # Gate: skip only pure store-sync commits. For hotfix-backport, skip syncing back only when source was staging-<alias>.
   # When triggered by workflow_run (version-bump finished), run sync if the workflow succeeded.
   gate:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     # workflow_run: only sync when Post-Merge or Nightly Hotfix completed successfully (version-bump pushed)
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     outputs:
@@ -74,7 +74,7 @@ jobs:
   config:
     needs: gate
     if: needs.gate.outputs.should_run == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     outputs:
       stores: ${{ steps.read.outputs.stores }}
     steps:
@@ -97,7 +97,7 @@ jobs:
   sync:
     needs: [gate, config]
     if: needs.gate.outputs.should_run == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     strategy:
       matrix:
         store: ${{ fromJson(needs.config.outputs.stores) }}

@@ -4,6 +4,14 @@
 
 ---
 
+## Self-hosted runner via `CLIMAYBE_RUNNER`
+
+- Every generated job now uses `runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}`. With the repository variable unset, nothing changes: jobs run on `ubuntu-latest`.
+- Exceptions stay on `ubuntu-latest`: `lighthouse-ci` in `lighthouse.yml` (Docker action) and `qa-auto` in `store-qa.yml` (Playwright browser packages). The self-hosted runner has no Docker.
+- `climaybe init` asks for the runner label (GitHub only; blank = GitHub-hosted) and sets the variable with `gh variable set CLIMAYBE_RUNNER`. Existing repos: `climaybe update:runner [label]` / `--clear`. No workflow edits needed, and `climaybe update` keeps the lines (they were previously hand-edited in Voldt, voldt#382).
+- Why: GitHub rounds every hosted job up to a full minute (Voldt: ~600 jobs / 30 days ≈ 99 real minutes billed as ≈ 605). Self-hosted minutes are not billed.
+- Covered by `tests/lib/workflows.test.js` (every generated `runs-on` + the two exceptions), `tests/lib/runner.test.js`, `tests/commands/update-runner.test.js`.
+
 ## Store QA (change-aware Playwright, opt-in)
 
 - New optional package (`store_qa_workflows: true`): scaffolds `store-qa.yml` + `store-qa-manual.yml`.

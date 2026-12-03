@@ -1,6 +1,7 @@
 import prompts from 'prompts';
 import pc from 'picocolors';
 import { basename } from 'node:path';
+import { RUNNER_VARIABLE, validateRunnerLabel } from './github-secrets.js';
 
 /**
  * Extract the subdomain (storeKey) from a Shopify domain.
@@ -212,6 +213,27 @@ export async function promptLinearTeam({ initial = '' } = {}) {
 
   if (team === undefined) return '';
   return String(team || '').trim().toUpperCase();
+}
+
+/**
+ * Ask for the self-hosted GitHub Actions runner label (CLIMAYBE_RUNNER).
+ * Empty answer = GitHub-hosted runners (ubuntu-latest).
+ * @param {{ initial?: string }} [opts]
+ * @returns {Promise<string | null>} trimmed label, '' for GitHub-hosted, or null if cancelled
+ */
+export async function promptRunnerLabel({ initial = '' } = {}) {
+  console.log(pc.cyan(`\n  ${RUNNER_VARIABLE}`));
+  console.log(pc.dim('  Label of a self-hosted GitHub Actions runner (repository variable, not a secret).'));
+  console.log(pc.dim('  Leave blank to use GitHub-hosted runners (ubuntu-latest).'));
+  const { label } = await prompts({
+    type: 'text',
+    name: 'label',
+    message: 'Runner label (e.g. em-railway, blank = GitHub-hosted)',
+    initial: initial || '',
+    validate: validateRunnerLabel,
+  });
+  if (label === undefined) return null;
+  return String(label || '').trim();
 }
 
 /**

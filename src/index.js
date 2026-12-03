@@ -5,6 +5,7 @@ import { switchCommand } from './commands/switch.js';
 import { syncCommand } from './commands/sync.js';
 import { updateCommand } from './commands/update-workflows.js';
 import { updateLinearKeyCommand } from './commands/update-linear-key.js';
+import { updateRunnerCommand } from './commands/update-runner.js';
 import { ensureBranchesCommand } from './commands/ensure-branches.js';
 import { ensureQaRulesetCommand } from './commands/ensure-qa-ruleset.js';
 import { setupCommitlintCommand } from './commands/setup-commitlint.js';
@@ -121,6 +122,15 @@ function registerThemeCommands(cmd) {
     .description('Set or rotate LINEAR_API_KEY and enable Linear issue status sync')
     .option('--team <key>', 'Linear team key (e.g. VOL)')
     .action(updateLinearKeyCommand);
+
+  cmd
+    .command('update:runner [label]')
+    .alias('update-runner')
+    .description(
+      'Set, change or clear the CLIMAYBE_RUNNER repo variable (self-hosted Actions runner label; blank = ubuntu-latest)'
+    )
+    .option('--clear', 'Remove CLIMAYBE_RUNNER so jobs run on GitHub-hosted ubuntu-latest')
+    .action((label, opts) => updateRunnerCommand(label, opts));
 
   cmd
     .command('ensure-branches')

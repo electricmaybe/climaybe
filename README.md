@@ -75,6 +75,7 @@ shown in the prompt; press Enter to accept.
 14. Writes `climaybe.config.json`, scaffolds workflows, and creates branches/store directories
 15. When Store QA is enabled, creates/updates the repo-level **[QA ruleset](#qa-ruleset-climaybe-qa-gate)** (`qa-auto` + `qa-manual`)
 16. Optionally configures CI secrets (and can add a GitHub/GitLab remote if the folder has none). When Linear sync is enabled, `LINEAR_API_KEY` is in the skippable secret list.
+17. On GitHub, asks for a self-hosted **Actions runner label** (`CLIMAYBE_RUNNER` repository variable, e.g. `em-railway`). Blank keeps GitHub-hosted `ubuntu-latest`. See [`climaybe update:runner`](#climaybe-updaterunner--climaybe-theme-updaterunner).
 
 ### `climaybe app init`
 
@@ -202,6 +203,20 @@ npx climaybe update:linear-key --team VOL
 - Never prints or writes the key to git/config
 
 Get a key at [Linear → Settings → Account → Security & access → Personal API keys](https://linear.app/settings/account/security).
+
+### `climaybe update:runner` / `climaybe theme update:runner`
+
+Set, change or clear the GitHub Actions repository variable `CLIMAYBE_RUNNER` (hyphen alias `update-runner`). Generated workflows use `runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}`, so this never edits workflow files and survives `climaybe update`.
+
+```bash
+npx climaybe update:runner              # prompt (shows current value; blank = GitHub-hosted)
+npx climaybe update:runner em-railway   # use the self-hosted runner labelled em-railway
+npx climaybe update:runner --clear      # back to ubuntu-latest
+```
+
+- Needs a GitHub `origin` remote and an authenticated `gh` CLI
+- `lighthouse-ci` (Docker action) and Store QA `qa-auto` (Playwright) always stay on `ubuntu-latest`
+- The runner must be registered for the repo with that label. Details: [CI/CD reference → Actions runner](docs/CI_CD_REFERENCE.md#actions-runner-climaybe_runner)
 
 ### `climaybe setup-commitlint`
 

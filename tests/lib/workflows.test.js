@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import { scaffoldWorkflows } from '../../src/lib/workflows.js';
+import { RUNNER_RUNS_ON } from '../../src/lib/runner.js';
 
 describe('workflows', () => {
   let cwd;
@@ -566,6 +567,112 @@ describe('workflows', () => {
         scaffoldWorkflows('single', {}, dir);
         const second = readdirSync(join(dir, '.github', 'workflows')).filter((f) => f.endsWith('.yml')).length;
         assert.strictEqual(first, second);
+      } finally {
+        teardown();
+      }
+    });
+  });
+
+  describe('runs-on (CLIMAYBE_RUNNER)', () => {
+    const ALL = {
+      includePreview: true,
+      includeBuild: true,
+      includeProfile: true,
+      includeLinear: true,
+      includeStoreQa: true,
+      includeNightlyHotfix: true,
+    };
+    // Jobs that must stay GitHub-hosted: Docker action / Playwright browser deps.
+    const HOSTED_ONLY = new Set(['lighthouse.yml:lighthouse-ci', 'store-qa.yml:qa-auto']);
+
+    /** Return [{ file, job, runsOn }] for every job in every generated workflow. */
+    function collectRunsOn(dir) {
+      const workflowsDir = join(dir, '.github', 'workflows');
+      const out = [];
+      for (const file of readdirSync(workflowsDir).filter((f) => f.endsWith('.yml'))) {
+        const lines = readFileSync(join(workflowsDir, file), 'utf-8').split('\n');
+        let inJobs = false;
+        let job = null;
+        for (const line of lines) {
+          if (/^jobs:\s*$/.test(line)) {
+            inJobs = true;
+            continue;
+          }
+          if (!inJobs) continue;
+          if (/^\S/.test(line)) {
+            inJobs = false;
+            continue;
+          }
+          const jobMatch = line.match(/^ {2}([A-Za-z0-9_-]+):\s*$/);
+          if (jobMatch) job = jobMatch[1];
+          const runsOn = line.match(/^ {4}runs-on:\s*(.+?)\s*$/);
+          if (runsOn && job) out.push({ file, job, runsOn: runsOn[1] });
+        }
+      }
+      return out;
+    }
+
+    for (const mode of ['single', 'multi']) {
+      it(`uses vars.CLIMAYBE_RUNNER with ubuntu-latest fallback for every ${mode} job except the exceptions`, () => {
+        const dir = setup();
+        try {
+          scaffoldWorkflows(mode, ALL, dir);
+          const entries = collectRunsOn(dir);
+          assert.ok(entries.length > 20, `expected many jobs, got ${entries.length}`);
+          for (const { file, job, runsOn } of entries) {
+            const key = `${file}:${job}`;
+            if (HOSTED_ONLY.has(key)) {
+              assert.strictEqual(runsOn, 'ubuntu-latest', `${key} must stay on ubuntu-latest`);
+            } else {
+              assert.strictEqual(runsOn, RUNNER_RUNS_ON, `${key} should read CLIMAYBE_RUNNER`);
+            }
+          }
+        } finally {
+          teardown();
+        }
+      });
+    }
+
+    it('emits the exact runs-on line used by Voldt (voldt#382)', () => {
+      assert.strictEqual(RUNNER_RUNS_ON, "${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}");
+    });
+
+    it('keeps lighthouse-ci (Docker action) on ubuntu-latest while the gate uses the runner', () => {
+      const dir = setup();
+      try {
+        scaffoldWorkflows('single', { includeBuild: true }, dir);
+        const entries = collectRunsOn(dir).filter((e) => e.file === 'lighthouse.yml');
+        const byJob = Object.fromEntries(entries.map((e) => [e.job, e.runsOn]));
+        assert.strictEqual(byJob['lighthouse-ci'], 'ubuntu-latest');
+        assert.strictEqual(byJob['lighthouse-gate'], RUNNER_RUNS_ON);
+      } finally {
+        teardown();
+      }
+    });
+
+    it('keeps the Store QA Playwright job (qa-auto) on ubuntu-latest', () => {
+      const dir = setup();
+      try {
+        scaffoldWorkflows('single', { includeStoreQa: true }, dir);
+        const entries = collectRunsOn(dir);
+        const qaAuto = entries.find((e) => e.file === 'store-qa.yml' && e.job === 'qa-auto');
+        assert.ok(qaAuto, 'store-qa.yml qa-auto job should exist');
+        assert.strictEqual(qaAuto.runsOn, 'ubuntu-latest');
+        const qaManual = entries.find((e) => e.file === 'store-qa-manual.yml' && e.job === 'qa-manual');
+        assert.strictEqual(qaManual?.runsOn, RUNNER_RUNS_ON);
+      } finally {
+        teardown();
+      }
+    });
+
+    it('leaves no bare runs-on: ubuntu-latest outside the two exceptions', () => {
+      const dir = setup();
+      try {
+        scaffoldWorkflows('multi', ALL, dir);
+        const bare = collectRunsOn(dir).filter(
+          (e) => e.runsOn === 'ubuntu-latest' && !HOSTED_ONLY.has(`${e.file}:${e.job}`)
+        );
+        assert.deepStrictEqual(bare, []);
       } finally {
         teardown();
       }

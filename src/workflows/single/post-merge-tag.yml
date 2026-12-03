@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   detect:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     outputs:
       is_release: ${{ steps.check.outputs.is_release }}
     steps:
@@ -61,7 +61,7 @@ jobs:
   release-base:
     needs: detect
     if: needs.detect.outputs.is_release == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: write
     outputs:

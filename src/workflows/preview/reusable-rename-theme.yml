@@ -26,7 +26,7 @@ on:
 
 jobs:
   rename:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     steps:
       - name: Install Shopify CLI
         run: npm install -g @shopify/cli @shopify/theme

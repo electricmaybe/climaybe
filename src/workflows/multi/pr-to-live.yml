@@ -16,7 +16,7 @@ jobs:
   create-pr:
     # Run on successful Stores to Root completion, or explicit dispatch.
     if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
       pull-requests: write
