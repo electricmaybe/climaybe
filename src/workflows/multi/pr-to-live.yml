@@ -70,6 +70,12 @@ jobs:
           DOMAIN=$(echo "$DOMAIN" | sed -E 's#^https?://##; s#/.*$##')
           echo "domain=$DOMAIN" >> $GITHUB_OUTPUT
 
+      - name: Cache Shopify CLI
+        uses: actions/cache@v4
+        with:
+          path: ~/shopify-cli
+          key: shopify-cli-${{ runner.os }}-${{ runner.arch }}-5.2.1
+
       - name: Create PR to live branch
         env:
           SHOPIFY_THEME_ACCESS_TOKEN_SCOPED: ${{ secrets[format('SHOPIFY_THEME_ACCESS_TOKEN_{0}', steps.alias.outputs.alias_secret)] }}
@@ -103,8 +109,19 @@ jobs:
           if [ -n "$DOMAIN" ]; then
             # Try to resolve a staging/non-live theme ID for this store.
             if [ -n "$SHOPIFY_TOKEN" ]; then
-              if ! command -v shopify >/dev/null 2>&1; then
-                npm install -g @shopify/cli @shopify/theme >/dev/null 2>&1 || true
+              PIN="5.2.1"
+              CUR=""
+              if command -v shopify >/dev/null 2>&1; then
+                CUR="$(shopify version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
+              fi
+              if [ "$CUR" != "$PIN" ]; then
+                if [ -x "$HOME/shopify-cli/bin/shopify" ]; then
+                  export PATH="$HOME/shopify-cli/bin:$PATH"
+                else
+                  mkdir -p "$HOME/shopify-cli"
+                  npm install --prefix "$HOME/shopify-cli" "@shopify/cli@$PIN" >/dev/null 2>&1 || true
+                  export PATH="$HOME/shopify-cli/bin:$PATH"
+                fi
               fi
 
               THEME_JSON=$(shopify theme list \

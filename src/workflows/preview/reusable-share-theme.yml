@@ -74,8 +74,44 @@ jobs:
             fi
           done
 
+      - name: Detect preinstalled Shopify CLI
+        id: shopify-cli-pre
+        run: |
+          set -euo pipefail
+          PIN="5.2.1"
+          if command -v shopify >/dev/null 2>&1; then
+            CUR="$(shopify version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
+            echo "Runner Shopify CLI: ${CUR:-unknown}"
+            if [ "$CUR" = "$PIN" ]; then
+              echo "hit=true" >> "$GITHUB_OUTPUT"
+              echo "Using preinstalled Shopify CLI $CUR"
+              exit 0
+            fi
+          fi
+          echo "hit=false" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Shopify CLI
+        id: shopify-cli-cache
+        if: steps.shopify-cli-pre.outputs.hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/shopify-cli
+          key: shopify-cli-${{ runner.os }}-${{ runner.arch }}-5.2.1
+
       - name: Install Shopify CLI
-        run: npm install -g @shopify/cli @shopify/theme
+        if: steps.shopify-cli-pre.outputs.hit != 'true' && steps.shopify-cli-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/shopify-cli"
+          npm install --prefix "$HOME/shopify-cli" @shopify/cli@5.2.1
+
+      - name: Shopify CLI on PATH
+        if: steps.shopify-cli-pre.outputs.hit != 'true'
+        run: |
+          set -euo pipefail
+          echo "$HOME/shopify-cli/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/shopify-cli/bin:$PATH"
+          shopify version
 
       - name: Share theme
         id: share
