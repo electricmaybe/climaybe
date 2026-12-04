@@ -56,7 +56,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$HOME/shopify-cli"
-          npm install --prefix "$HOME/shopify-cli" @shopify/cli@5.2.1
+          npm install -g --prefix "$HOME/shopify-cli" @shopify/cli@5.2.1
 
       - name: Shopify CLI on PATH
         if: steps.shopify-cli-pre.outputs.hit != 'true'

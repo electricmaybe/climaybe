@@ -119,7 +119,7 @@ jobs:
                   export PATH="$HOME/shopify-cli/bin:$PATH"
                 else
                   mkdir -p "$HOME/shopify-cli"
-                  npm install --prefix "$HOME/shopify-cli" "@shopify/cli@$PIN" >/dev/null 2>&1 || true
+                  npm install -g --prefix "$HOME/shopify-cli" "@shopify/cli@$PIN" >/dev/null 2>&1 || true
                   export PATH="$HOME/shopify-cli/bin:$PATH"
                 fi
               fi
