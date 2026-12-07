@@ -136,20 +136,72 @@ jobs:
           echo "Store alias secret=${STORE_ALIAS_SECRET:-<default>}"
           echo "Store host=${STORE_HOST:-<missing>}"
 
+          SHOPIFY_TOKEN_ERROR_FILE="$(mktemp)"
+          # Shopify token for the CLI. Return codes: 0 = token on stdout; 1 = the client-credentials
+          # request failed or was refused (status + redacted error body on stderr and in
+          # $SHOPIFY_TOKEN_ERROR_FILE); 2 = no Shopify credentials are set at all.
+          # Never prints the client id, the client secret, the request body or a token.
           resolve_shopify_cli_token() {
+            local err_file="${SHOPIFY_TOKEN_ERROR_FILE:-/dev/null}"
+            : > "$err_file"
             if [ -n "${SHOP_CLIENT_ID:-}" ] && [ -n "${SHOP_CLIENT_SECRET:-}" ]; then
-              local resp token
-              resp="$(curl -sS -f -X POST "https://${STORE_HOST}/admin/oauth/access_token" \
+              local body_file hdr_file http_code token err_body request_id msg
+              body_file="$(mktemp)"
+              hdr_file="$(mktemp)"
+              if ! http_code="$(curl -sS -o "$body_file" -D "$hdr_file" -w '%{http_code}' -X POST "https://${STORE_HOST}/admin/oauth/access_token" \
                 -H "Content-Type: application/x-www-form-urlencoded" \
+                -H "Accept: application/json" \
                 --data-urlencode "grant_type=client_credentials" \
                 --data-urlencode "client_id=${SHOP_CLIENT_ID}" \
-                --data-urlencode "client_secret=${SHOP_CLIENT_SECRET}")" || return 1
-              token="$(printf '%s' "$resp" | jq -r '.access_token // empty')"
-              if [ -z "$token" ] || [ "$token" = "null" ]; then
+                --data-urlencode "client_secret=${SHOP_CLIENT_SECRET}")"; then
+                rm -f "$body_file" "$hdr_file"
+                msg="Shopify client-credentials token request failed before Shopify answered (see the curl error above)."
+                echo "::error::${msg}" >&2
+                printf '%s\n' "$msg" > "$err_file"
                 return 1
               fi
-              printf '%s' "$token"
-              return 0
+              case "$http_code" in
+                2??)
+                  token="$(jq -r '.access_token // empty' "$body_file" 2>/dev/null || true)"
+                  rm -f "$body_file" "$hdr_file"
+                  if [ -n "$token" ] && [ "$token" != "null" ]; then
+                    printf '%s' "$token"
+                    return 0
+                  fi
+                  # Never print the body of a 2xx answer: it can contain a token.
+                  msg="Shopify answered the client-credentials token request with HTTP ${http_code} but without an access_token (body not printed)."
+                  echo "::error::${msg}" >&2
+                  printf '%s\n' "$msg" > "$err_file"
+                  return 1
+                  ;;
+              esac
+              # Only Shopify's x-request-id header is read; no other header is printed.
+              request_id="$(grep -i '^x-request-id:' "$hdr_file" 2>/dev/null | head -n 1 | cut -d: -f2- | tr -cd 'A-Za-z0-9._-' || true)"
+              err_body="$(head -c 65536 "$body_file" | tr '\r\n\t' '   ')"
+              rm -f "$body_file" "$hdr_file"
+              err_body="${err_body//"$SHOP_CLIENT_SECRET"/[REDACTED]}"
+              err_body="${err_body//"$SHOP_CLIENT_ID"/[REDACTED]}"
+              case "${err_body,,}" in *'<!doctype'* | *'<html'* | *'<head'* | *'<body'*)
+                # HTML error page: drop <style>/<script> blocks and tags so the title and the
+                # explanation survive the 500-character cut.
+                err_body="$(printf '%s' "$err_body" | sed -E \
+                  -e 's#</[Ss][Tt][Yy][Ll][Ee][[:space:]]*>#\x01#g' -e 's#<[Ss][Tt][Yy][Ll][Ee]([[:space:]][^>]*)?>[^\x01]*\x01# #g' \
+                  -e 's#</[Ss][Cc][Rr][Ii][Pp][Tt][[:space:]]*>#\x02#g' -e 's#<[Ss][Cc][Rr][Ii][Pp][Tt]([[:space:]][^>]*)?>[^\x02]*\x02# #g' \
+                  -e 's#<!--[^>]*-->##g' -e 's#<[^>]*># #g' \
+                  -e 's#&nbsp;# #g; s#&lt;#<#g; s#&gt;#>#g; s#&quot;#"#g; s#&\#39;#'"'"'#g; s#&amp;#\&#g' \
+                  -e 's#[[:space:]]+# #g; s#^ ##; s# $##')"
+                ;;
+              esac
+              err_body="$(printf '%s' "$err_body" | sed -E 's/("?(access_token|refresh_token|client_secret|client_id)"?[[:space:]]*[:=][[:space:]]*"?)[^",&[:space:]}]+/\1[REDACTED]/g' | cut -c1-500)"
+              msg="Shopify refused the client-credentials token request (HTTP ${http_code}). SHOP_CLIENT_ID and SHOP_CLIENT_SECRET are set; the legacy token is not used."
+              echo "::error::${msg}" >&2
+              echo "Shopify error body: ${err_body:-<empty>}" >&2
+              printf '%s\n%s\n' "$msg" "Shopify error body: ${err_body:-<empty>}" > "$err_file"
+              if [ -n "$request_id" ]; then
+                echo "Shopify x-request-id: ${request_id}" >&2
+                printf '%s\n' "Shopify x-request-id: ${request_id}" >> "$err_file"
+              fi
+              return 1
             fi
             if [ -n "${SHOPIFY_THEME_ACCESS_TOKEN:-}" ]; then
               printf '%s' "$SHOPIFY_THEME_ACCESS_TOKEN"
@@ -159,21 +211,62 @@ jobs:
               printf '%s' "$SHOP_ACCESS_TOKEN"
               return 0
             fi
-            return 1
+            return 2
           }
 
-          if [ -z "${SHOPIFY_STORE_URL:-}" ] || ! CLI_TOKEN="$(resolve_shopify_cli_token)"; then
-            echo "Missing Shopify secrets; skipping theme cleanup (no themes deleted)."
-
+          # Log + step summary for a non-zero resolve_shopify_cli_token return code.
+          report_shopify_token_failure() {
+            local rc="$1" label="${2:-}"
+            local summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
+            if [ "$rc" -eq 2 ]; then
+              echo "Missing Shopify auth${label:+ for ${label}}: set SHOP_CLIENT_ID+SHOP_CLIENT_SECRET (preferred), or legacy SHOPIFY_THEME_ACCESS_TOKEN / SHOP_ACCESS_TOKEN."
+              {
+                echo ""
+                echo "**Missing Shopify auth${label:+ for ${label}}**: set SHOP_CLIENT_ID+SHOP_CLIENT_SECRET (preferred), or legacy SHOPIFY_THEME_ACCESS_TOKEN / SHOP_ACCESS_TOKEN."
+              } >> "$summary"
+              return 0
+            fi
             {
               echo ""
-              echo "#### Result"
-              echo "- **Skipped**: yes (missing Shopify secrets)"
-              echo "- **Matched themes**: 0"
-              echo "- **Deleted themes**: 0"
-            } >> "$GITHUB_STEP_SUMMARY"
+              echo "#### ❌ Shopify token request failed${label:+ (${label})}"
+              echo ""
+              echo '```text'
+              cat "${SHOPIFY_TOKEN_ERROR_FILE:-/dev/null}" 2>/dev/null || true
+              echo '```'
+            } >> "$summary"
+          }
 
-            echo "skipped_reason=missing_secrets" >> "$GITHUB_OUTPUT"
+          TOKEN_RC=0
+          if [ -z "${SHOPIFY_STORE_URL:-}" ]; then
+            TOKEN_RC=2
+          else
+            CLI_TOKEN="$(resolve_shopify_cli_token)" || TOKEN_RC=$?
+          fi
+
+          if [ "$TOKEN_RC" -ne 0 ]; then
+            if [ "$TOKEN_RC" -eq 2 ]; then
+              echo "Missing Shopify secrets; skipping theme cleanup (no themes deleted)."
+              {
+                echo ""
+                echo "#### Result"
+                echo "- **Skipped**: yes (missing Shopify secrets)"
+                echo "- **Matched themes**: 0"
+                echo "- **Deleted themes**: 0"
+              } >> "$GITHUB_STEP_SUMMARY"
+              echo "skipped_reason=missing_secrets" >> "$GITHUB_OUTPUT"
+            else
+              # Secrets are set but Shopify refused the token request: an error, not a skip.
+              echo "Shopify token request failed; theme cleanup not run (no themes deleted)."
+              {
+                echo ""
+                echo "#### Result"
+                echo "- **Error**: Shopify token request failed (secrets are set; see below)"
+                echo "- **Matched themes**: 0"
+                echo "- **Deleted themes**: 0"
+              } >> "$GITHUB_STEP_SUMMARY"
+              report_shopify_token_failure "$TOKEN_RC"
+              echo "skipped_reason=token_request_failed" >> "$GITHUB_OUTPUT"
+            fi
             echo "store_hint=${STORE_HOST:-}" >> "$GITHUB_OUTPUT"
             echo "matched_count=0" >> "$GITHUB_OUTPUT"
             echo "matched_themes<<MATCHED_EOF" >> "$GITHUB_OUTPUT"
@@ -181,7 +274,8 @@ jobs:
             echo "deleted_count=0" >> "$GITHUB_OUTPUT"
             echo "deleted_themes<<DELETED_EOF" >> "$GITHUB_OUTPUT"
             echo "DELETED_EOF" >> "$GITHUB_OUTPUT"
-            exit 0
+            [ "$TOKEN_RC" -eq 2 ] && exit 0
+            exit 1
           fi
 
           if [ "$CLEANUP_MODE" = "by_pr" ] && [ -z "${PR_NUMBER:-}" ]; then
