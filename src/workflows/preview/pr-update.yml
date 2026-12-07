@@ -1,13 +1,15 @@
 # climaybe — PR Update (Optional Preview Package)
-# Pushes a Shopify development theme on PR update (hidden from the main theme library),
-# keyed by climaybe-pr-<n>, and posts preview / editor preview links back to the PR.
+# Pushes a Shopify unpublished theme named climaybe-pr-<n>[-<alias>] on PR update (one per
+# PR and store, updated in place), and posts preview / editor preview links back to the PR.
+# Unpublished themes show in Online Store → Themes and count against the store's theme limit;
+# pr-close.yml deletes them.
 #
 # Opt out of theme push for a PR or commit:
 #   - PR label: skip-preview
 #   - PR title or body contains: [skip-preview]
 #   - Head commit message contains: [skip-preview]
 #
-# Refresh an expired development theme: comment `/redeploy` on the PR
+# Push the preview again without a new commit: comment `/redeploy` on the PR
 # (see pr-preview-redeploy.yml).
 
 name: PR Update
@@ -26,7 +28,7 @@ concurrency:
 
 jobs:
   preview:
-    # Single job: filter + resolve store targets + push a dev theme per store
+    # Single job: filter + resolve store targets + push a preview theme per store
     # (sequential). Replaces ~5 + 2N tiny jobs that each billed a full minute.
     # Skip drafts entirely; ignore unrelated label churn.
     if: >
@@ -231,7 +233,7 @@ jobs:
           export PATH="$HOME/shopify-cli/bin:$PATH"
           shopify version
 
-      - name: Push development theme per store
+      - name: Push unpublished preview theme per store
         id: push
         if: steps.decide.outputs.theme == 'true'
         env:
@@ -311,19 +313,36 @@ jobs:
               done
             fi
 
-            DEV_CONTEXT="climaybe-pr-$((10#${PR_NUMBER}))"
+            PREVIEW_THEME_NAME="climaybe-pr-$((10#${PR_NUMBER}))"
             ALIAS_SAFE="$(printf '%s' "$ALIAS" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g')"
-            if [ -n "$ALIAS_SAFE" ] && [ "$ALIAS_SAFE" != "default" ]; then DEV_CONTEXT="${DEV_CONTEXT}-${ALIAS_SAFE}"; fi
-            echo "Pushing development theme with context: ${DEV_CONTEXT}"
+            if [ -n "$ALIAS_SAFE" ] && [ "$ALIAS_SAFE" != "default" ]; then PREVIEW_THEME_NAME="${PREVIEW_THEME_NAME}-${ALIAS_SAFE}"; fi
+
+            # One unpublished theme per PR and store: reuse it by exact name, create only if missing.
+            # (Development themes are not used: Shopify's storefront intermittently answers 422
+            # "Theme cannot be previewed" for ?preview_theme_id=<development theme>.)
+            if ! LIST_OUT="$(shopify theme list --store "$SHOPIFY_STORE_URL" --password "$CLI_TOKEN" --json 2>"$RUNNER_TEMP/list-err-${i}")"; then
+              echo "shopify theme list failed for ${ALIAS}."; cat "$RUNNER_TEMP/list-err-${i}" || true
+              FAILED=1; echo "::endgroup::"; continue
+            fi
+            EXISTING_ID="$(printf '%s' "$LIST_OUT" | jq -r --arg n "$PREVIEW_THEME_NAME" \
+              '[ .. | objects | select(has("id") and has("name")) | select(.name == $n and ((.role // "") | ascii_downcase) == "unpublished") | .id ] | sort | first // empty' 2>/dev/null || true)"
+
             set +e
-            OUTPUT="$(shopify theme push --path "$DIR" --store "$SHOPIFY_STORE_URL" --password "$CLI_TOKEN" \
-              --development --development-context "$DEV_CONTEXT" --json 2>"$RUNNER_TEMP/err-${i}")"
+            if [ -n "$EXISTING_ID" ]; then
+              echo "Updating unpublished theme ${PREVIEW_THEME_NAME} (id ${EXISTING_ID})"
+              OUTPUT="$(shopify theme push --path "$DIR" --store "$SHOPIFY_STORE_URL" --password "$CLI_TOKEN" \
+                --theme "$EXISTING_ID" --json 2>"$RUNNER_TEMP/err-${i}")"
+            else
+              echo "Creating unpublished theme ${PREVIEW_THEME_NAME}"
+              OUTPUT="$(shopify theme push --path "$DIR" --store "$SHOPIFY_STORE_URL" --password "$CLI_TOKEN" \
+                --unpublished --theme "$PREVIEW_THEME_NAME" --json 2>"$RUNNER_TEMP/err-${i}")"
+            fi
             STATUS=$?
             set -e
             echo "$OUTPUT"; [ -s "$RUNNER_TEMP/err-${i}" ] && { echo "--- stderr ---"; cat "$RUNNER_TEMP/err-${i}"; }
             THEME_ID="$(printf '%s' "$OUTPUT" | jq -r '.theme.id // empty' 2>/dev/null || true)"
             if [ $STATUS -ne 0 ] || [ -z "$THEME_ID" ]; then
-              echo "Theme push (development) failed for ${ALIAS}."
+              echo "Theme push (unpublished) failed for ${ALIAS}. If the store reached its theme limit, delete unused themes in Online Store → Themes."
               FAILED=1; echo "::endgroup::"; continue
             fi
             jq -cn --arg alias "$ALIAS" --arg id "$THEME_ID" --arg host "$STORE_HOST" \
