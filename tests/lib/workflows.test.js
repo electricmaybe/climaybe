@@ -738,8 +738,19 @@ describe('workflows', () => {
         mkdirSync(bin, { recursive: true });
         writeFileSync(
           join(bin, 'curl'),
-          '#!/usr/bin/env bash\nout=""\nwhile [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift;; esac; shift; done\n' +
-            'printf \'%s\' "$FAKE_BODY" > "$out"\nprintf \'%s\' "$FAKE_CODE"\n'
+          [
+            '#!/usr/bin/env bash',
+            'out=""; hdr=""',
+            'while [ $# -gt 0 ]; do case "$1" in',
+            '  -o) out="$2"; shift;;',
+            '  -D) hdr="$2"; shift;;',
+            '  -H) [ -n "${FAKE_HDR_LOG:-}" ] && echo "$2" >> "$FAKE_HDR_LOG"; shift;;',
+            'esac; shift; done',
+            '[ -n "$hdr" ] && printf \'HTTP/2 %s\\r\\ncontent-type: text/html\\r\\nset-cookie: _fake_session=cookie-value\\r\\nx-request-id: %s\\r\\n\\r\\n\' "$FAKE_CODE" "${FAKE_REQID:-}" > "$hdr"',
+            'printf \'%s\' "$FAKE_BODY" > "$out"',
+            'printf \'%s\' "$FAKE_CODE"',
+            '',
+          ].join('\n')
         );
         chmodSync(join(bin, 'curl'), 0o755);
       }
@@ -761,6 +772,7 @@ describe('workflows', () => {
         for (const [name, content] of Object.entries(files)) {
           assert.ok(!/curl\s[^\n]*-f\s[^\n]*oauth\/access_token/.test(content), `${name}: token request must not use curl -f`);
           assert.match(content, /-w '%\{http_code\}' -X POST "https:\/\/\$\{STORE_HOST\}\/admin\/oauth\/access_token"/);
+          assert.match(content, /oauth\/access_token" \\\n\s+-H "Content-Type: application\/x-www-form-urlencoded" \\\n\s+-H "Accept: application\/json" \\/);
           assert.ok(!/^\s*set -x/m.test(content), `${name}: no set -x`);
           const snippets = extractTokenHelpers(content);
           assert.ok(snippets.length >= 1, `${name}: has token helpers`);
@@ -803,8 +815,8 @@ describe('workflows', () => {
       try {
         const [snippet] = extractTokenHelpers(scaffoldAll(dir)['pr-update.yml']);
         const { out } = runHelpers(dir, snippet, {
-          SHOP_CLIENT_ID: 'cid',
-          SHOP_CLIENT_SECRET: 'sec',
+          SHOP_CLIENT_ID: 'fake-client-id-0000',
+          SHOP_CLIENT_SECRET: 'fake-client-secret-0000',
           FAKE_CODE: '503',
           FAKE_BODY: 'x'.repeat(5000),
         });
@@ -821,8 +833,8 @@ describe('workflows', () => {
       try {
         const [snippet] = extractTokenHelpers(scaffoldAll(dir)['reusable-publish-pr-preview-store.yml']);
         const ok = runHelpers(dir, snippet, {
-          SHOP_CLIENT_ID: 'cid',
-          SHOP_CLIENT_SECRET: 'sec',
+          SHOP_CLIENT_ID: 'fake-client-id-0000',
+          SHOP_CLIENT_SECRET: 'fake-client-secret-0000',
           FAKE_CODE: '200',
           FAKE_BODY: '{"access_token":"shpat_secret_token","scope":"write_themes"}',
         });
@@ -832,8 +844,8 @@ describe('workflows', () => {
         assert.strictEqual(ok.summary, '');
 
         const noToken = runHelpers(dir, snippet, {
-          SHOP_CLIENT_ID: 'cid',
-          SHOP_CLIENT_SECRET: 'sec',
+          SHOP_CLIENT_ID: 'fake-client-id-0000',
+          SHOP_CLIENT_SECRET: 'fake-client-secret-0000',
           FAKE_CODE: '200',
           FAKE_BODY: '{"scope":"write_themes","refresh":"private-value"}',
         });
@@ -853,6 +865,86 @@ describe('workflows', () => {
         const { out } = runHelpers(dir, snippet, {});
         assert.match(out, /rc=2/);
         assert.match(out, /Missing Shopify auth for store-a/);
+      } finally {
+        teardown();
+      }
+    });
+
+    it('sends Accept: application/json on the token request', () => {
+      const dir = setup();
+      try {
+        const [snippet] = extractTokenHelpers(scaffoldAll(dir)['pr-update.yml']);
+        const hdrLog = join(dir, 'headers.log');
+        runHelpers(dir, snippet, {
+          SHOP_CLIENT_ID: 'fake-client-id-0000',
+          SHOP_CLIENT_SECRET: 'fake-client-secret-0000',
+          FAKE_CODE: '200',
+          FAKE_BODY: '{"access_token":"shpat_fake"}',
+          FAKE_HDR_LOG: hdrLog,
+        });
+        const headers = readFileSync(hdrLog, 'utf-8').split('\n');
+        assert.ok(headers.includes('Accept: application/json'), `headers sent: ${headers.join(', ')}`);
+      } finally {
+        teardown();
+      }
+    });
+
+    it('prints error and error_description of a JSON refusal, with the api_key redacted', () => {
+      const dir = setup();
+      try {
+        const [snippet] = extractTokenHelpers(scaffoldAll(dir)['reusable-cleanup-themes.yml']);
+        const { out, summary } = runHelpers(dir, snippet, {
+          SHOP_CLIENT_ID: '0a1b2c3d4e5f60718293a4b5c6d7e8f9',
+          SHOP_CLIENT_SECRET: 'fake-client-secret-0000',
+          FAKE_CODE: '400',
+          FAKE_REQID: 'fake-req-1234',
+          FAKE_BODY:
+            '{"error":"application_cannot_be_found","error_description":"Could not find Shopify API application with api_key 0a1b2c3d4e5f60718293a4b5c6d7e8f9"}',
+        });
+        assert.match(out, /"error":"application_cannot_be_found"/);
+        assert.match(out, /"error_description":"Could not find Shopify API application with api_key \[REDACTED\]"/);
+        assert.ok(!out.includes('0a1b2c3d4e5f60718293a4b5c6d7e8f9'));
+        assert.ok(!summary.includes('0a1b2c3d4e5f60718293a4b5c6d7e8f9'));
+        assert.match(out, /Shopify x-request-id: fake-req-1234/);
+        assert.match(summary, /Shopify x-request-id: fake-req-1234/);
+        // Only x-request-id is taken from the response headers.
+        assert.ok(!out.includes('cookie-value') && !out.includes('content-type'));
+      } finally {
+        teardown();
+      }
+    });
+
+    it('turns an HTML refusal into text so the message after a long <style> block survives', () => {
+      const dir = setup();
+      try {
+        const [snippet] = extractTokenHelpers(scaffoldAll(dir)['reusable-publish-pr-preview-store.yml']);
+        const css = Array.from({ length: 60 }, (_, i) => `.rule-${i} { color: #333; margin: 0 auto; }`).join('\n');
+        assert.ok(css.length > 500);
+        const html = [
+          '<!DOCTYPE html>',
+          '<html lang="en"><head><meta charset="utf-8">',
+          '<title>400 - Oauth error application_cannot_be_found</title>',
+          `<style type="text/css">\n${css}\n</style>`,
+          '<script>window.fakeTracking = "<b>not a tag</b>";</script>',
+          '</head><body><h1>Oauth error application_cannot_be_found</h1>',
+          '<p>What happened? Could not find Shopify API application with api_key fake-client-id-0000</p>',
+          '<p>Request ID: fake-req-5678</p>',
+          '</body></html>',
+        ].join('\n');
+        const { out, summary } = runHelpers(dir, snippet, {
+          SHOP_CLIENT_ID: 'fake-client-id-0000',
+          SHOP_CLIENT_SECRET: 'fake-client-secret-0000',
+          FAKE_CODE: '400',
+          FAKE_BODY: html,
+        });
+        const line = out.split('\n').find((l) => l.startsWith('Shopify error body: '));
+        assert.ok(line, 'error body line printed');
+        assert.match(line, /400 - Oauth error application_cannot_be_found/);
+        assert.match(line, /What happened\? Could not find Shopify API application with api_key \[REDACTED\]/);
+        assert.match(line, /Request ID: fake-req-5678/);
+        assert.ok(!/color|margin|rule-|fakeTracking|<[a-z]/i.test(line), `no CSS, script or tags: ${line}`);
+        assert.ok(!out.includes('fake-client-id-0000') && !summary.includes('fake-client-id-0000'));
+        assert.match(summary, /What happened\?/);
       } finally {
         teardown();
       }
