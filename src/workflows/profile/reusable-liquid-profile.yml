@@ -195,13 +195,29 @@ jobs:
             for ((iter=1; iter<=ITERATIONS; iter++)); do
               echo "  Iteration $iter/$ITERATIONS for $TEMPLATE..."
 
-              START_MS=$(date +%s%N)
-              HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
-                --connect-timeout 30 \
-                --max-time 60 \
-                "https://${STORE}${URL_PATH}?preview_theme_id=${THEME_ID}" \
-                -H "Accept: text/html") || true
-              END_MS=$(date +%s%N)
+              # Shopify's storefront sometimes fails to resolve a development theme and answers
+              # HTTP 422 "Theme cannot be previewed because it's missing one of these required
+              # files" although the theme is complete. Retry that answer (up to 5 attempts) so
+              # the timing is taken from the theme, not from the error page.
+              BODY_FILE="$(mktemp)"
+              ATTEMPT=1
+              while :; do
+                START_MS=$(date +%s%N)
+                HTTP_CODE=$(curl -s -o "$BODY_FILE" -w "%{http_code}" \
+                  --connect-timeout 30 \
+                  --max-time 60 \
+                  "https://${STORE}${URL_PATH}?preview_theme_id=${THEME_ID}" \
+                  -H "Accept: text/html") || true
+                END_MS=$(date +%s%N)
+                if [ "$HTTP_CODE" = "422" ] && grep -q "Theme cannot be previewed" "$BODY_FILE" 2>/dev/null && [ "$ATTEMPT" -lt 5 ]; then
+                  echo "    HTTP 422 'Theme cannot be previewed' (attempt $ATTEMPT/5); retrying..."
+                  ATTEMPT=$((ATTEMPT + 1))
+                  sleep 3
+                  continue
+                fi
+                break
+              done
+              rm -f "$BODY_FILE"
 
               TTFB_MS=$(( (END_MS - START_MS) / 1000000 ))
               echo "    HTTP $HTTP_CODE — TTFB: ${TTFB_MS}ms"

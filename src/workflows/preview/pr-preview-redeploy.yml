@@ -1,5 +1,6 @@
-# climaybe — Redeploy PR development theme preview via `/redeploy` comment.
-# Development themes expire after ~7 days of inactivity; comment `/redeploy` to push again.
+# climaybe — Redeploy PR preview theme via `/redeploy` comment.
+# Pushes the PR head to its unpublished climaybe-pr-<n>[-<alias>] theme again (same theme,
+# updated in place) without a new commit.
 
 name: PR Preview Redeploy
 

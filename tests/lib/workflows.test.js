@@ -217,7 +217,13 @@ describe('workflows', () => {
         assert.doesNotMatch(prUpdate, /cleanup-themes:/);
         assert.match(prUpdate, /comment-on-pr:\s*\n\s*needs:\s*\[preview\]/m);
         assert.match(prUpdate, /SHOPIFY_STORE_URL_\$\{ALIAS_SECRET\}/);
-        assert.match(prUpdate, /--development-context "\$DEV_CONTEXT"/);
+        // Previews are unpublished themes (development themes give random 422s on ?preview_theme_id=).
+        assert.doesNotMatch(prUpdate, /--development/);
+        assert.match(prUpdate, /PREVIEW_THEME_NAME="climaybe-pr-\$\(\(10#\$\{PR_NUMBER\}\)\)"/);
+        assert.match(prUpdate, /shopify theme list --store "\$SHOPIFY_STORE_URL" --password "\$CLI_TOKEN" --json/);
+        assert.match(prUpdate, /select\(\.name == \$n and \(\(\.role \/\/ ""\) \| ascii_downcase\) == "unpublished"\)/);
+        assert.match(prUpdate, /--theme "\$EXISTING_ID" --json/);
+        assert.match(prUpdate, /--unpublished --theme "\$PREVIEW_THEME_NAME" --json/);
         assert.match(prUpdate, /Overlaying stores\/\$\{ALIAS\}\//);
         assert.match(prUpdate, /name: preview-fragment-all/);
         assert.match(prUpdate, /pull-requests: read/);
@@ -242,9 +248,18 @@ describe('workflows', () => {
         assert.match(publishPreview, /Sync stores\/<alias>\/ JSON to root for preview/);
         assert.match(publishPreview, /Overlaying stores\/\$\{ALIAS\}\//);
         assert.match(publishPreview, /theme push/);
-        assert.match(publishPreview, /--development/);
-        assert.match(publishPreview, /development-context/);
-        assert.match(publishPreview, /climaybe-pr-/);
+        assert.doesNotMatch(publishPreview, /--development/);
+        assert.match(publishPreview, /PREVIEW_THEME_NAME="climaybe-pr-\$\{UNPADDED\}"/);
+        assert.match(publishPreview, /select\(\.name == \$n and \(\(\.role \/\/ ""\) \| ascii_downcase\) == "unpublished"\)/);
+        assert.match(publishPreview, /--theme "\$EXISTING_ID"/);
+        assert.match(publishPreview, /--unpublished \\\s*\n\s*--theme "\$PREVIEW_THEME_NAME"/);
+        // Cleanup deletes unpublished previews and leftover development previews, never main/live.
+        assert.match(cleanup, /unpublished\|development\) ;;/);
+        assert.match(cleanup, /\*\) continue ;;/);
+        // PR comment describes the unpublished theme and its theme-limit cost.
+        assert.match(commentWorkflow, /Unpublished theme/);
+        assert.match(commentWorkflow, /counts against the store's theme limit/);
+        assert.doesNotMatch(commentWorkflow, /Expires after ~7 days/);
         assert.match(publishPreview, /SHOP_CLIENT_ID/);
         assert.match(commentWorkflow, /climaybe-preview-comment/);
         assert.match(commentWorkflow, /\$\{alias\} editor preview/);
@@ -422,6 +437,10 @@ describe('workflows', () => {
         assert.match(reusable, /shopify theme push/);
         assert.match(reusable, /--development/);
         assert.match(reusable, /climaybe-liquid-profile/);
+        // Retries Shopify's intermittent 422 for ?preview_theme_id=<development theme>.
+        assert.match(reusable, /"\$HTTP_CODE" = "422" \] && grep -q "Theme cannot be previewed" "\$BODY_FILE"/);
+        assert.match(reusable, /\[ "\$ATTEMPT" -lt 5 \]/);
+        assert.match(reusable, /curl -s -o "\$BODY_FILE"/);
         assert.match(reusable, /shopify theme delete/);
         assert.match(reusable, /GITHUB_STEP_SUMMARY/);
         assert.match(reusable, /SHOP_CLIENT_ID/);

@@ -7,7 +7,7 @@ on:
         required: false
         type: string
         default: 'by_pr'
-        description: "by_pr: delete climaybe-pr-<n> development themes and legacy -PR{padded} names. orphan_pr: delete those whose PR is not open."
+        description: "by_pr: delete climaybe-pr-<n> preview themes (role unpublished, or development from older climaybe versions) and legacy -PR{padded} names. orphan_pr: delete those whose PR is not open."
       pr_number:
         required: false
         type: string
@@ -21,7 +21,7 @@ on:
         required: false
         type: string
         default: ''
-        description: "Store alias used in development-context climaybe-pr-N-<alias> (optional)."
+        description: "Store alias used in theme name climaybe-pr-N-<alias> (optional)."
       result_artifact_prefix:
         required: false
         type: string
@@ -316,8 +316,12 @@ jobs:
 
           while IFS=$'\t' read -r THEME_ID THEME_NAME THEME_ROLE; do
             [ -z "$THEME_ID" ] && continue
+            # Previews are unpublished themes; older climaybe versions pushed development
+            # themes with the same names, so both roles are cleaned. Never touch main/live
+            # or any other role.
             case "$(printf '%s' "$THEME_ROLE" | tr '[:upper:]' '[:lower:]')" in
-              main|live) continue ;;
+              unpublished|development) ;;
+              *) continue ;;
             esac
             [ -z "$THEME_NAME" ] && continue
 
