@@ -165,7 +165,7 @@ export function buildHarnessValues(cwd = process.cwd(), opts = {}) {
   const ciParts = [];
   if (config.preview_workflows === true) {
     ciParts.push(
-      '- **Preview workflows** enabled: PR previews publish development themes; use `skip-preview` label or `[skip-preview]` when a theme push is not needed.'
+      '- **Preview workflows** enabled: PR previews publish one unpublished theme per PR and store (`climaybe-pr-<n>`, deleted on PR close); use `skip-preview` label or `[skip-preview]` when a theme push is not needed.'
     );
   } else {
     ciParts.push('- Preview workflows: disabled in config.');

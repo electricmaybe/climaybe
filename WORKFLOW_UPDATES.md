@@ -302,6 +302,14 @@ Version is normalized to three parts (e.g. `1.0` → `v1.0.0`). If schema is mis
 - **`pr-preview-redeploy.yml`:** PR comment `/redeploy` (owner/member/collaborator) re-pushes and updates the preview comment — covers ~7-day development-theme inactivity.
 - Cleanup matches `climaybe-pr-<n>` and legacy `-PR{padded}` names on PR close / orphan cleanup.
 
+## 22) Preview: unpublished themes instead of development themes
+
+- **Why:** Shopify's storefront answers `?preview_theme_id=<development theme>` with HTTP 422 "Theme cannot be previewed because it's missing one of these required files…" on a share of requests, even when the theme is complete. The editor link was not affected.
+- **`pr-update.yml` / `reusable-publish-pr-preview-store.yml`:** PR previews are pushed as an **unpublished** theme named `climaybe-pr-<n>[-<alias>]` (default; no option). One theme per PR and store: the workflow looks the theme up by exact name (`shopify theme list`, role `unpublished`) and pushes to its id (`--theme <id>`); it creates it with `--unpublished --theme <name>` only when none exists.
+- **Trade-off:** unpublished themes **count against the store's theme limit** and **show in Online Store → Themes**; development themes did neither. If a push fails because the store is full, delete unused themes. Unpublished themes do not expire, so `/redeploy` is now only needed to push without a new commit.
+- **`reusable-cleanup-themes.yml`:** deletes only roles `unpublished` and `development` (the latter covers leftover development previews from older climaybe versions with the same names). `main`/`live` and other roles are never touched.
+- **`reusable-liquid-profile.yml`:** still uses a development theme (it is deleted at the end of the run), but each profiling request retries up to 5 times on HTTP 422 with the "Theme cannot be previewed" body, so the timings are not taken from Shopify's error page.
+
 ## Why these changes were made
 
 - Prevent recurring CI failures caused by unsafe output interpolation and shell parsing edge cases.

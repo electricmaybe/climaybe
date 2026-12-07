@@ -161,8 +161,8 @@ jobs:
             parts.push(
               '',
               '---',
-              '*Development theme (hidden from Online Store → Themes). Expires after ~7 days of inactivity.*',
-              'Comment `/redeploy` on this PR to refresh the preview.',
+              `*Unpublished theme \`climaybe-pr-${issueNumber}\` (listed in Online Store → Themes; counts against the store's theme limit). Deleted when this PR closes.*`,
+              'Comment `/redeploy` on this PR to push the preview again.',
               `*Updated: ${updatedAt}*`
             );
             const body = parts.join('\n');
