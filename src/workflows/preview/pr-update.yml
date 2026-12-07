@@ -253,24 +253,85 @@ jobs:
           SHOP_CLIENT_SECRET="$(sec SHOP_CLIENT_SECRET)"
           SHOP_ACCESS_TOKEN="$(sec SHOP_ACCESS_TOKEN)"
           
+          SHOPIFY_TOKEN_ERROR_FILE="$(mktemp)"
+          # Shopify token for the CLI. Return codes: 0 = token on stdout; 1 = the client-credentials
+          # request failed or was refused (status + redacted error body on stderr and in
+          # $SHOPIFY_TOKEN_ERROR_FILE); 2 = no Shopify credentials are set at all.
+          # Never prints the client id, the client secret, the request body or a token.
           resolve_shopify_cli_token() {
+            local err_file="${SHOPIFY_TOKEN_ERROR_FILE:-/dev/null}"
+            : > "$err_file"
             if [ -n "${SHOP_CLIENT_ID:-}" ] && [ -n "${SHOP_CLIENT_SECRET:-}" ]; then
-              local resp token
-              resp="$(curl -sS -f -X POST "https://${STORE_HOST}/admin/oauth/access_token" \
+              local body_file http_code token err_body msg
+              body_file="$(mktemp)"
+              if ! http_code="$(curl -sS -o "$body_file" -w '%{http_code}' -X POST "https://${STORE_HOST}/admin/oauth/access_token" \
                 -H "Content-Type: application/x-www-form-urlencoded" \
                 --data-urlencode "grant_type=client_credentials" \
                 --data-urlencode "client_id=${SHOP_CLIENT_ID}" \
-                --data-urlencode "client_secret=${SHOP_CLIENT_SECRET}")" || return 1
-              token="$(printf '%s' "$resp" | jq -r '.access_token // empty')"
-              if [ -z "$token" ] || [ "$token" = "null" ]; then
-                echo "Client credentials response did not include access_token." >&2
+                --data-urlencode "client_secret=${SHOP_CLIENT_SECRET}")"; then
+                rm -f "$body_file"
+                msg="Shopify client-credentials token request failed before Shopify answered (see the curl error above)."
+                echo "::error::${msg}" >&2
+                printf '%s\n' "$msg" > "$err_file"
                 return 1
               fi
-              printf '%s' "$token"; return 0
+              case "$http_code" in
+                2??)
+                  token="$(jq -r '.access_token // empty' "$body_file" 2>/dev/null || true)"
+                  rm -f "$body_file"
+                  if [ -n "$token" ] && [ "$token" != "null" ]; then
+                    printf '%s' "$token"
+                    return 0
+                  fi
+                  # Never print the body of a 2xx answer: it can contain a token.
+                  msg="Shopify answered the client-credentials token request with HTTP ${http_code} but without an access_token (body not printed)."
+                  echo "::error::${msg}" >&2
+                  printf '%s\n' "$msg" > "$err_file"
+                  return 1
+                  ;;
+              esac
+              err_body="$(head -c 4000 "$body_file" | tr '\r\n\t' '   ')"
+              rm -f "$body_file"
+              err_body="${err_body//"$SHOP_CLIENT_SECRET"/[REDACTED]}"
+              err_body="${err_body//"$SHOP_CLIENT_ID"/[REDACTED]}"
+              err_body="$(printf '%s' "$err_body" | sed -E 's/("?(access_token|refresh_token|client_secret|client_id)"?[[:space:]]*[:=][[:space:]]*"?)[^",&[:space:]}]+/\1[REDACTED]/g' | cut -c1-500)"
+              msg="Shopify refused the client-credentials token request (HTTP ${http_code}). SHOP_CLIENT_ID and SHOP_CLIENT_SECRET are set; the legacy token is not used."
+              echo "::error::${msg}" >&2
+              echo "Shopify error body: ${err_body:-<empty>}" >&2
+              printf '%s\n%s\n' "$msg" "Shopify error body: ${err_body:-<empty>}" > "$err_file"
+              return 1
             fi
-            if [ -n "${SHOPIFY_THEME_ACCESS_TOKEN:-}" ]; then printf '%s' "$SHOPIFY_THEME_ACCESS_TOKEN"; return 0; fi
-            if [ -n "${SHOP_ACCESS_TOKEN:-}" ]; then printf '%s' "$SHOP_ACCESS_TOKEN"; return 0; fi
-            return 1
+            if [ -n "${SHOPIFY_THEME_ACCESS_TOKEN:-}" ]; then
+              printf '%s' "$SHOPIFY_THEME_ACCESS_TOKEN"
+              return 0
+            fi
+            if [ -n "${SHOP_ACCESS_TOKEN:-}" ]; then
+              printf '%s' "$SHOP_ACCESS_TOKEN"
+              return 0
+            fi
+            return 2
+          }
+
+          # Log + step summary for a non-zero resolve_shopify_cli_token return code.
+          report_shopify_token_failure() {
+            local rc="$1" label="${2:-}"
+            local summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
+            if [ "$rc" -eq 2 ]; then
+              echo "Missing Shopify auth${label:+ for ${label}}: set SHOP_CLIENT_ID+SHOP_CLIENT_SECRET (preferred), or legacy SHOPIFY_THEME_ACCESS_TOKEN / SHOP_ACCESS_TOKEN."
+              {
+                echo ""
+                echo "**Missing Shopify auth${label:+ for ${label}}**: set SHOP_CLIENT_ID+SHOP_CLIENT_SECRET (preferred), or legacy SHOPIFY_THEME_ACCESS_TOKEN / SHOP_ACCESS_TOKEN."
+              } >> "$summary"
+              return 0
+            fi
+            {
+              echo ""
+              echo "#### ❌ Shopify token request failed${label:+ (${label})}"
+              echo ""
+              echo '```text'
+              cat "${SHOPIFY_TOKEN_ERROR_FILE:-/dev/null}" 2>/dev/null || true
+              echo '```'
+            } >> "$summary"
           }
 
           mkdir -p "$RUNNER_TEMP/fragments"
@@ -290,8 +351,10 @@ jobs:
               FAILED=1; echo "::endgroup::"; continue
             fi
             STORE_HOST="${SHOPIFY_STORE_URL#https://}"; STORE_HOST="${STORE_HOST#http://}"; STORE_HOST="${STORE_HOST%%/*}"
-            if ! CLI_TOKEN="$(resolve_shopify_cli_token)"; then
-              echo "Missing Shopify auth for ${ALIAS}: set SHOP_CLIENT_ID+SHOP_CLIENT_SECRET (preferred), or legacy SHOPIFY_THEME_ACCESS_TOKEN / SHOP_ACCESS_TOKEN."
+            TOKEN_RC=0
+            CLI_TOKEN="$(resolve_shopify_cli_token)" || TOKEN_RC=$?
+            if [ "$TOKEN_RC" -ne 0 ]; then
+              report_shopify_token_failure "$TOKEN_RC" "$ALIAS"
               FAILED=1; echo "::endgroup::"; continue
             fi
             echo "::add-mask::$CLI_TOKEN"
