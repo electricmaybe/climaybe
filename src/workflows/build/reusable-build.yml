@@ -95,8 +95,29 @@ jobs:
         run: |
           NODE_ENV=production npx --no-install climaybe build
 
-      - name: Commit and push changes
+      # Build output is committed only on long-lived branches (the ones Shopify themes and
+      # releases read from). On feature / PR branches the build above is a compile check
+      # only: committing compiled files there makes every open PR conflict in
+      # assets/style.css etc. after another PR merges, and the bot commit leaves the PR
+      # preview one commit behind. PR previews build these files themselves (pr-update.yml).
+      - name: Decide whether to commit build output
+        id: commit
         if: steps.run.outputs.build_ran == 'true'
+        env:
+          BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
+        run: |
+          case "$BRANCH_NAME" in
+            main|staging|develop|staging-*|live-*)
+              echo "commit=true" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "commit=false" >> "$GITHUB_OUTPUT"
+              echo "Branch $BRANCH_NAME is not a long-lived branch: build output is not committed (compile check only)."
+              ;;
+          esac
+
+      - name: Commit and push changes
+        if: steps.run.outputs.build_ran == 'true' && steps.commit.outputs.commit == 'true'
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"

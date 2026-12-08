@@ -193,6 +193,44 @@ jobs:
           console.log(`store_alias_secret=${targets[0].alias_secret}`);
           NODE
 
+      # Compiled assets (assets/style.css, assets/critical.css, assets/*.js from _scripts/)
+      # are not committed on PR branches (see reusable-build.yml), so build them here from
+      # the PR head. The preview then always matches the latest commit.
+      - name: Detect theme build entrypoints
+        id: build
+        if: steps.decide.outputs.theme == 'true'
+        run: |
+          HAS_SCRIPTS=false
+          HAS_STYLES=false
+          if ls _scripts/*.js >/dev/null 2>&1; then HAS_SCRIPTS=true; fi
+          if [ -f "_styles/main.css" ] || [ -f "_styles/critical.css" ]; then HAS_STYLES=true; fi
+          RUN=false
+          if { [ "$HAS_SCRIPTS" = "true" ] || [ "$HAS_STYLES" = "true" ]; } && [ -f "package-lock.json" ] \
+            && [ -f ".github/workflows/reusable-build.yml" ]; then RUN=true; fi
+          echo "run=$RUN" >> "$GITHUB_OUTPUT"
+          echo "scripts=$HAS_SCRIPTS" >> "$GITHUB_OUTPUT"
+          echo "styles=$HAS_STYLES" >> "$GITHUB_OUTPUT"
+          echo "Theme build: run=$RUN scripts=$HAS_SCRIPTS styles=$HAS_STYLES"
+
+      - name: Set up Node.js for theme build
+        if: steps.decide.outputs.theme == 'true' && steps.build.outputs.run == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Build theme assets
+        if: steps.decide.outputs.theme == 'true' && steps.build.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          npm ci
+          if [ "${{ steps.build.outputs.scripts }}" = "true" ]; then
+            npx --no-install climaybe build-scripts
+          fi
+          if [ "${{ steps.build.outputs.styles }}" = "true" ]; then
+            NODE_ENV=production npx --no-install climaybe build
+          fi
+
       - name: Detect preinstalled Shopify CLI
         if: steps.decide.outputs.theme == 'true'
         id: shopify-cli-pre
@@ -381,7 +419,7 @@ jobs:
             # Isolated copy per store so stores/<alias>/ overlays never leak between stores.
             DIR="$RUNNER_TEMP/theme-${i}"
             rm -rf "$DIR"; mkdir -p "$DIR"
-            tar --exclude=./.git -cf - . | tar -xf - -C "$DIR"
+            tar --exclude=./.git --exclude=./node_modules -cf - . | tar -xf - -C "$DIR"
             STORE_DIR="$DIR/stores/${ALIAS}"
             if [ -d "$STORE_DIR" ]; then
               echo "Overlaying stores/${ALIAS}/ config, templates, and sections onto root..."

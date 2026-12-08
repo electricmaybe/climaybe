@@ -4,6 +4,13 @@
 
 ---
 
+## No compiled assets on PR branches; previews build them
+
+- Problem: `reusable-build.yml` committed compiled assets (`chore(assets): update compiled javascript and css`) on every branch. After one PR merged, every other open PR conflicted in `assets/style.css` / `assets/critical.css` / `assets/*.js`. The bot commit also re-triggered **PR Update**, which GitHub left at `action_required`, so the preview stayed one commit behind.
+- `reusable-build.yml` now commits only on long-lived branches: `main`, `staging`, `develop`, `staging-*`, `live-*`. On feature / PR branches the build runs as a compile check only.
+- `pr-update.yml` and `reusable-publish-pr-preview-store.yml` (`/redeploy`) run `npm ci`, `climaybe build-scripts` and `climaybe build` on the PR head before `shopify theme push`, when the build package is installed (`.github/workflows/reusable-build.yml` exists), `package-lock.json` exists and `_scripts/*.js` or `_styles/main.css` / `_styles/critical.css` exist. `pr-update.yml` also leaves `node_modules/` out of the per-store theme copy.
+- Covered by `tests/lib/workflows.test.js`.
+
 ## Self-hosted runner via `CLIMAYBE_RUNNER`
 
 - Every generated job now uses `runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}`. With the repository variable unset, nothing changes: jobs run on `ubuntu-latest`.
