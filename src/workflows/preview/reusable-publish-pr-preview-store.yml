@@ -89,6 +89,42 @@ jobs:
             fi
           done
 
+      # Compiled assets are not committed on PR branches (see reusable-build.yml);
+      # build them from the checked-out PR head before the push.
+      - name: Detect theme build entrypoints
+        id: build
+        run: |
+          HAS_SCRIPTS=false
+          HAS_STYLES=false
+          if ls _scripts/*.js >/dev/null 2>&1; then HAS_SCRIPTS=true; fi
+          if [ -f "_styles/main.css" ] || [ -f "_styles/critical.css" ]; then HAS_STYLES=true; fi
+          RUN=false
+          if { [ "$HAS_SCRIPTS" = "true" ] || [ "$HAS_STYLES" = "true" ]; } && [ -f "package-lock.json" ] \
+            && [ -f ".github/workflows/reusable-build.yml" ]; then RUN=true; fi
+          echo "run=$RUN" >> "$GITHUB_OUTPUT"
+          echo "scripts=$HAS_SCRIPTS" >> "$GITHUB_OUTPUT"
+          echo "styles=$HAS_STYLES" >> "$GITHUB_OUTPUT"
+          echo "Theme build: run=$RUN scripts=$HAS_SCRIPTS styles=$HAS_STYLES"
+
+      - name: Set up Node.js for theme build
+        if: steps.build.outputs.run == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Build theme assets
+        if: steps.build.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          npm ci
+          if [ "${{ steps.build.outputs.scripts }}" = "true" ]; then
+            npx --no-install climaybe build-scripts
+          fi
+          if [ "${{ steps.build.outputs.styles }}" = "true" ]; then
+            NODE_ENV=production npx --no-install climaybe build
+          fi
+
       - name: Detect preinstalled Shopify CLI
         id: shopify-cli-pre
         run: |

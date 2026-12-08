@@ -475,6 +475,7 @@ describe('workflows', () => {
         assert.match(reusableBuild, /Decide which build steps to run/);
         assert.match(reusableBuild, /Finalize success/);
         assert.match(reusableBuild, /git add -f assets\/\*\.js/);
+        assert.match(reusableBuild, /if: steps\.run\.outputs\.build_ran == 'true' && steps\.commit\.outputs\.commit == 'true'/);
         const buildPipeline = readFileSync(join(workflowsDir, 'build-pipeline.yml'), 'utf-8');
         assert.match(buildPipeline, /startsWith\(github\.ref_name, 'live-'\)/);
         assert.match(buildPipeline, /contains\(github\.actor, '\[bot\]'\)/);
@@ -484,6 +485,52 @@ describe('workflows', () => {
         assert.match(lighthouse, /SHOP_CLIENT_ID\+SHOP_CLIENT_SECRET/);
         assert.match(buildPipeline, /paths-ignore:[\s\S]*init\.sh/);
         assert.match(buildPipeline, /paths-ignore:[\s\S]*feature_list\.json/);
+      } finally {
+        teardown();
+      }
+    });
+
+    it('commits build output only on long-lived branches', () => {
+      const dir = setup();
+      try {
+        scaffoldWorkflows('single', { includeBuild: true }, dir);
+        const reusableBuild = readFileSync(join(dir, '.github', 'workflows', 'reusable-build.yml'), 'utf-8');
+        const m = reusableBuild.match(/id: commit[\s\S]*?run: \|\n([\s\S]*?)\n\n/);
+        assert.ok(m, 'expected the commit decision step');
+        const script = m[1].replace(/^ {10}/gm, '');
+        const decide = (branch) => {
+          const out = join(dir, `out-${branch.replace(/\//g, '_')}`);
+          const r = spawnSync('bash', ['-c', script], { env: { ...process.env, BRANCH_NAME: branch, GITHUB_OUTPUT: out } });
+          assert.equal(r.status, 0, String(r.stderr));
+          return readFileSync(out, 'utf-8').trim();
+        };
+        for (const b of ['main', 'staging', 'develop', 'staging-voldt', 'live-voldt']) {
+          assert.equal(decide(b), 'commit=true', b);
+        }
+        for (const b of ['feature/em-1-foo', 'em-4430-fix', 'cyrus/em-1', 'hotfix-x', 'mainline']) {
+          assert.equal(decide(b), 'commit=false', b);
+        }
+      } finally {
+        teardown();
+      }
+    });
+
+    it('builds theme assets in PR preview jobs when the build package is installed', () => {
+      const dir = setup();
+      try {
+        scaffoldWorkflows('single', { includePreview: true, includeBuild: true }, dir);
+        const workflowsDir = join(dir, '.github', 'workflows');
+        for (const f of ['pr-update.yml', 'reusable-publish-pr-preview-store.yml']) {
+          const wf = readFileSync(join(workflowsDir, f), 'utf-8');
+          const build = wf.indexOf('Build theme assets');
+          const push = wf.indexOf('shopify theme push');
+          assert.ok(build > 0 && build < push, `${f}: build must run before theme push`);
+          assert.match(wf, /-f "\.github\/workflows\/reusable-build\.yml"/);
+          assert.match(wf, /NODE_ENV=production npx --no-install climaybe build/);
+          assert.match(wf, /npx --no-install climaybe build-scripts/);
+        }
+        const prUpdate = readFileSync(join(workflowsDir, 'pr-update.yml'), 'utf-8');
+        assert.match(prUpdate, /tar --exclude=\.\/\.git --exclude=\.\/node_modules/);
       } finally {
         teardown();
       }
