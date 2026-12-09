@@ -601,6 +601,7 @@ describe('workflows', () => {
       includeLinear: true,
       includeStoreQa: true,
       includeNightlyHotfix: true,
+      includeStagingThemeSyncCheck: true,
     };
     // Jobs that must stay GitHub-hosted: Docker action / Playwright browser deps.
     const HOSTED_ONLY = new Set(['lighthouse.yml:lighthouse-ci', 'store-qa.yml:qa-auto']);
@@ -705,6 +706,7 @@ describe('workflows', () => {
       'reusable-publish-pr-preview-store.yml',
       'reusable-cleanup-themes.yml',
       'reusable-liquid-profile.yml',
+      'staging-theme-sync-check.yml',
     ];
 
     // Each copy of the helpers starts at SHOPIFY_TOKEN_ERROR_FILE="$(mktemp)" and ends with the
@@ -726,7 +728,7 @@ describe('workflows', () => {
     }
 
     function scaffoldAll(dir) {
-      scaffoldWorkflows('multi', { includePreview: true, includeProfile: true }, dir);
+      scaffoldWorkflows('multi', { includePreview: true, includeProfile: true, includeStagingThemeSyncCheck: true }, dir);
       const workflowsDir = join(dir, '.github', 'workflows');
       return Object.fromEntries(TOKEN_FILES.map((f) => [f, readFileSync(join(workflowsDir, f), 'utf-8')]));
     }
