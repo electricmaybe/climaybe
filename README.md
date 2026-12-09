@@ -337,7 +337,7 @@ Idempotent: create if missing, update if drift, no-op if already correct. Never 
 | `release-pr-check.yml` | PR from `staging` to `main` | Finds latest tag on main, AI changelog to PR head, creates pre-release patch tag (e.g. v3.1.13) to lock state; posts changelog comment |
 | `post-merge-tag.yml` | Push to `main` (merged PR) | Staging→main only: minor bump from latest tag (e.g. v3.1.13 → v3.2.0). No version in PR title |
 | `nightly-hotfix.yml` | Weekly cron, Mondays 02:00 US Eastern (opt-in `nightly_hotfix`) | API-only `gate` job exits in seconds when nothing relevant landed since the latest tag; otherwise collects commits since latest tag (incl. hotfix backports), ignores no-op/empty-tree commits, generates AI changelog, patch bump and tag |
-| `staging-theme-sync-check.yml` | After Build Pipeline on `staging` + `workflow_dispatch` (opt-in `staging_theme_sync_check`) | Waits ~2 min, pulls the changed files + compiled CSS from the GitHub-connected theme `STAGING_THEME_ID` and fails with the file list when Shopify missed the push. Opt-in repair (`repair: true` input or `STAGING_THEME_SYNC_REPAIR=true`) pushes only those files with `--nodelete` |
+| `staging-theme-sync-check.yml` | Push to `staging` + `workflow_dispatch` (opt-in `staging_theme_sync_check`) | Waits for that commit's Build Pipeline run, then ~2 min, pulls the changed files + compiled CSS from the GitHub-connected theme `STAGING_THEME_ID` and fails with the file list when Shopify missed the push. Opt-in repair (`repair: true` input or `STAGING_THEME_SYNC_REPAIR=true`) pushes only those files with `--nodelete` |
 
 ### Multi-store (additional)
 

@@ -8,10 +8,12 @@
 # that differ.
 #
 # Triggers:
-#   - workflow_run after "Build Pipeline" finishes on `staging` (so the bot
-#     `chore(assets)` commit, if any, is already on the branch). Waits ~2 minutes for
-#     Shopify's sync, then compares the files changed by the push + assets/style.css and
-#     assets/critical.css with the theme.
+#   - push to `staging` (same paths-ignore as Build Pipeline). Waits until the Build
+#     Pipeline run of that commit has finished (so the bot `chore(assets)` commit, if
+#     any, is on the branch), then ~2 minutes more for Shopify's sync, then compares the
+#     files changed by the push + assets/style.css and assets/critical.css with the theme.
+#     (`push`, not `workflow_run`: GitHub only fires workflow_run for workflow files on
+#     the default branch, and theme repos usually default to `main`.)
 #   - workflow_dispatch: run the check (or the repair) by hand. scope=all compares every
 #     theme file.
 #
@@ -29,10 +31,26 @@
 name: Staging Theme Sync Check
 
 on:
-  workflow_run:
-    workflows: ['Build Pipeline']
-    types: [completed]
+  push:
     branches: [staging]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - '.github/**'
+      - '.cursor/**'
+      - '.config/**'
+      - '.windsurf/**'
+      - '.clinerules/**'
+      - 'AGENTS.md'
+      - 'CLAUDE.md'
+      - 'init.sh'
+      - 'feature_list.json'
+      - '.claude/**'
+      - '.eser/**'
+      - 'README*'
+      - 'LICENSE*'
+      - 'CHANGELOG*'
+      - 'CONTRIBUTING*'
   workflow_dispatch:
     inputs:
       repair:
@@ -67,16 +85,15 @@ concurrency:
 
 jobs:
   check:
+    # The bot asset commit is checked by the run of the push that caused it.
     if: >
       github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.event == 'push' &&
-       github.event.workflow_run.head_branch == 'staging' &&
-       github.event.workflow_run.head_repository.full_name == github.repository)
+      !(contains(github.actor, '[bot]') && contains(github.event.head_commit.message, 'chore(assets): update compiled javascript and css'))
     runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     permissions:
       contents: read
+      actions: read
     steps:
       - name: Checkout staging
         uses: actions/checkout@v4
@@ -127,11 +144,13 @@ jobs:
         env:
           SYNC_BRANCH: staging
           EVENT_NAME: ${{ github.event_name }}
-          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_HEAD_SHA: ${{ github.event_name == 'push' && github.sha || '' }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
           WAIT_SECONDS: ${{ github.event_name == 'workflow_dispatch' && inputs.wait_seconds || '120' }}
           SCOPE: ${{ github.event_name == 'workflow_dispatch' && inputs.scope || 'changed' }}
           SINCE: ${{ inputs.since }}
-          REPAIR: ${{ (github.event_name == 'workflow_dispatch' && inputs.repair) || (github.event_name == 'workflow_run' && vars.STAGING_THEME_SYNC_REPAIR == 'true') }}
+          REPAIR: ${{ (github.event_name == 'workflow_dispatch' && inputs.repair) || (github.event_name == 'push' && vars.STAGING_THEME_SYNC_REPAIR == 'true') }}
           THEME_ID_VAR: ${{ vars.STAGING_THEME_ID }}
           THEME_ID_INPUT: ${{ inputs.theme_id }}
           SHOPIFY_STORE_URL: ${{ secrets.SHOPIFY_STORE_URL }}
@@ -166,7 +185,39 @@ jobs:
           case "$THEME_ID" in *[!0-9]*) fail "Theme id must be numeric.";; esac
           case "$SCOPE" in changed | all) ;; *) fail "scope must be changed or all.";; esac
 
-          # 2. Give Shopify's GitHub sync time, then compare against the branch tip.
+          # 2. Wait for this commit's Build Pipeline run (it may push the compiled CSS),
+          #    then give Shopify's GitHub sync time, then compare against the branch tip.
+          if [ "${EVENT_NAME:-}" = "push" ] && [ -n "${RUN_HEAD_SHA:-}" ]; then
+            START="$(date +%s)"
+            while :; do
+              STATE="$(gh api "repos/${REPO}/actions/runs?head_sha=${RUN_HEAD_SHA}&event=push&per_page=50" \
+                --jq '[.workflow_runs[] | select(.name == "Build Pipeline")] | sort_by(.created_at) | last
+                  | if . == null then "none" else "\(.status) \(.conclusion // "")" end' 2>/dev/null || echo "none")"
+              ELAPSED=$(( $(date +%s) - START ))
+              case "$STATE" in
+                "completed success" | "completed skipped")
+                  echo "Build Pipeline finished for ${RUN_HEAD_SHA:0:7}."
+                  break
+                  ;;
+                completed*)
+                  note "Skipped: Build Pipeline for ${RUN_HEAD_SHA:0:7} ended with \"${STATE#completed }\"; the compiled CSS is not final."
+                  exit 0
+                  ;;
+                none)
+                  if [ "$ELAPSED" -ge "${BUILD_APPEAR_SECONDS:-90}" ]; then
+                    echo "No Build Pipeline run for ${RUN_HEAD_SHA:0:7}; continuing."
+                    break
+                  fi
+                  ;;
+              esac
+              if [ "$ELAPSED" -ge "${BUILD_TIMEOUT_SECONDS:-900}" ]; then
+                echo "::warning::Build Pipeline for ${RUN_HEAD_SHA:0:7} still running after ${ELAPSED}s; skipping."
+                note "Skipped: Build Pipeline did not finish in time."
+                exit 0
+              fi
+              sleep "${POLL_SECONDS:-15}"
+            done
+          fi
           if [ "${WAIT_SECONDS:-0}" -gt 0 ] 2>/dev/null; then
             echo "Waiting ${WAIT_SECONDS}s for Shopify's GitHub sync..."
             sleep "$WAIT_SECONDS"

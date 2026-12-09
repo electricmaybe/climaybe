@@ -95,6 +95,16 @@ case "$sub" in
 esac
 `;
 
+// Fake gh: answers the Build Pipeline state for each call from $FAKE_GH_STATES
+// (one state per line; the last one repeats). Every call is appended to $FAKE_GH_LOG.
+const FAKE_GH = `#!/usr/bin/env bash
+echo "$*" >> "$FAKE_GH_LOG"
+n=$(grep -c . "$FAKE_GH_LOG")
+total=$(grep -c . "$FAKE_GH_STATES")
+[ "$n" -le "$total" ] || n=$total
+sed -n "\${n}p" "$FAKE_GH_STATES"
+`;
+
 const BASE_FILES = {
   'layout/theme.liquid': '<html>{{ content_for_layout }}</html>\n',
   'sections/hero.liquid': '<div>hero v1</div>\n',
@@ -121,6 +131,8 @@ describe('staging-theme-sync-check workflow', () => {
     mkdirSync(bin);
     writeFileSync(join(bin, 'shopify'), FAKE_SHOPIFY);
     chmodSync(join(bin, 'shopify'), 0o755);
+    writeFileSync(join(bin, 'gh'), FAKE_GH);
+    chmodSync(join(bin, 'gh'), 0o755);
   });
 
   after(() => rmSync(tmp, { recursive: true, force: true }));
@@ -131,7 +143,7 @@ describe('staging-theme-sync-check workflow', () => {
    * then optional extra commits. The fake theme starts as a copy of `themeFrom`
    * ('base' | 'tip') plus `themeEdits`.
    */
-  function scenario({ change = {}, extra = [], themeFrom = 'tip', themeEdits = {}, env = {} }) {
+  function scenario({ change = {}, extra = [], themeFrom = 'tip', themeEdits = {}, env = {}, buildStates = ['completed success'] }) {
     const root = join(tmp, `case-${n++}`);
     const seed = join(root, 'seed');
     const origin = join(root, 'origin.git');
@@ -160,6 +172,10 @@ describe('staging-theme-sync-check workflow', () => {
     writeFileSync(summary, '');
     const log = join(root, 'shopify.log');
     writeFileSync(log, '');
+    const ghStates = join(root, 'gh-states');
+    writeFileSync(ghStates, `${buildStates.join('\n')}\n`);
+    const ghLog = join(root, 'gh.log');
+    writeFileSync(ghLog, '');
     const runnerTemp = join(root, 'runner-temp');
     mkdirSync(runnerTemp);
     const res = spawnSync('bash', ['-c', step], {
@@ -173,7 +189,14 @@ describe('staging-theme-sync-check workflow', () => {
         FAKE_THEME: theme,
         FAKE_LOG: log,
         SYNC_BRANCH: 'staging',
-        EVENT_NAME: 'workflow_run',
+        FAKE_GH_STATES: ghStates,
+        FAKE_GH_LOG: ghLog,
+        REPO: 'electricmaybe/eisco',
+        GH_TOKEN: 'gh-token',
+        POLL_SECONDS: '0',
+        BUILD_APPEAR_SECONDS: '0',
+        BUILD_TIMEOUT_SECONDS: '60',
+        EVENT_NAME: 'push',
         RUN_HEAD_SHA: merge,
         WAIT_SECONDS: '0',
         SCOPE: 'changed',
@@ -200,6 +223,7 @@ describe('staging-theme-sync-check workflow', () => {
         .join('\n'),
       summary: readFileSync(summary, 'utf-8'),
       calls: readFileSync(log, 'utf-8').split('\n').filter(Boolean),
+      ghCalls: readFileSync(ghLog, 'utf-8').split('\n').filter(Boolean),
       theme,
     };
   }
@@ -218,7 +242,8 @@ describe('staging-theme-sync-check workflow', () => {
     scaffoldWorkflows('single', {}, dir);
     assert.ok(!existsSync(join(dir, '.github', 'workflows', 'staging-theme-sync-check.yml')), 'removed on opt-out');
 
-    assert.match(workflow, /workflows: \['Build Pipeline'\]\n\s+types: \[completed\]\n\s+branches: \[staging\]/);
+    assert.match(workflow, /on:\n  push:\n    branches: \[staging\]\n    paths-ignore:/);
+    assert.ok(!/workflow_run:/.test(workflow), 'workflow_run only fires from the default branch');
     assert.match(workflow, /workflow_dispatch:/);
     assert.match(workflow, /ref: staging\n/);
     assert.match(workflow, /THEME_ID_VAR: \$\{\{ vars\.STAGING_THEME_ID \}\}/);
@@ -273,6 +298,27 @@ describe('staging-theme-sync-check workflow', () => {
     assert.match(r.output, /::warning::Theme \d+ was out of sync with staging; repaired 2 file\(s\)/);
     assert.match(r.summary, /Repaired/);
     assert.ok(!r.visible.includes(TOKEN));
+  });
+
+  it('waits for the Build Pipeline run of the pushed commit before comparing', () => {
+    const r = scenario({ change: PR_101, buildStates: ['none', 'queued ', 'in_progress ', 'completed success'] });
+    assert.strictEqual(r.status, 0, r.output);
+    assert.strictEqual(r.ghCalls.length, 4);
+    assert.ok(r.ghCalls[0].includes('actions/runs?head_sha='));
+    assert.match(r.output, /Build Pipeline finished/);
+  });
+
+  it('skips when the Build Pipeline run failed or was cancelled', () => {
+    const r = scenario({ change: PR_101, themeFrom: 'base', buildStates: ['in_progress ', 'completed cancelled'] });
+    assert.strictEqual(r.status, 0, r.output);
+    assert.match(r.summary, /ended with "cancelled"/);
+    assert.deepStrictEqual(r.calls, []);
+  });
+
+  it('does not wait for Build Pipeline on a manual run', () => {
+    const r = scenario({ change: PR_101, env: { EVENT_NAME: 'workflow_dispatch', RUN_HEAD_SHA: '' } });
+    assert.strictEqual(r.status, 0, r.output);
+    assert.deepStrictEqual(r.ghCalls, []);
   });
 
   it('includes the bot asset commit pushed by Build Pipeline', () => {

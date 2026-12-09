@@ -60,7 +60,7 @@ Linear team workflow regexes remain configured in the Linear UI. This Action cov
 
 ## Staging theme sync check (optional)
 
-When enabled (`staging_theme_sync_check: true`), `staging-theme-sync-check.yml` checks the store theme that Shopify's GitHub integration keeps in sync with `staging` (repository variable `STAGING_THEME_ID`). It runs after **Build Pipeline** succeeds for a push to `staging` and on `workflow_dispatch`. It waits ~2 minutes, pulls the push's changed theme files plus `assets/style.css` / `assets/critical.css` with `shopify theme pull --only`, and fails with the list of files that differ. Repair is opt-in (`repair: true` input or `STAGING_THEME_SYNC_REPAIR=true`): `shopify theme push --theme <id> --only <files> --nodelete`, then a second check. It never touches another theme, `main` or `live-*`. Details: [WORKFLOW_UPDATES.md](../WORKFLOW_UPDATES.md).
+When enabled (`staging_theme_sync_check: true`), `staging-theme-sync-check.yml` checks the store theme that Shopify's GitHub integration keeps in sync with `staging` (repository variable `STAGING_THEME_ID`). It runs on push to `staging` and on `workflow_dispatch`. It waits for that commit's **Build Pipeline** run to finish, then ~2 minutes more, pulls the push's changed theme files plus `assets/style.css` / `assets/critical.css` with `shopify theme pull --only`, and fails with the list of files that differ. Repair is opt-in (`repair: true` input or `STAGING_THEME_SYNC_REPAIR=true`): `shopify theme push --theme <id> --only <files> --nodelete`, then a second check. It never touches another theme, `main` or `live-*`. Details: [WORKFLOW_UPDATES.md](../WORKFLOW_UPDATES.md).
 
 ## Store QA (optional)
 
