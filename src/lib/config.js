@@ -278,6 +278,16 @@ export function isNightlyHotfixEnabled(cwd = process.cwd()) {
 }
 
 /**
+ * Whether the Staging Theme Sync Check workflow is scaffolded.
+ * Opt-in (`"staging_theme_sync_check": true`) for repos whose `staging` theme is
+ * connected through Shopify's GitHub integration.
+ */
+export function isStagingThemeSyncCheckEnabled(cwd = process.cwd()) {
+  const config = readConfig(cwd);
+  return config?.staging_theme_sync_check === true;
+}
+
+/**
  * Whether optional Linear issue-status sync workflows are enabled.
  */
 export function isLinearWorkflowsEnabled(cwd = process.cwd()) {

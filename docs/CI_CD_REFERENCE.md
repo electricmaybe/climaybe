@@ -58,6 +58,10 @@ When enabled (`linear_workflows: true`), `linear-status-sync.yml` runs on pushes
 
 Linear team workflow regexes remain configured in the Linear UI. This Action covers store-alias hops Linear’s native git automations cannot see (`main-to-staging-stores` and generic live deploy PRs). Do not store the API key in git or `climaybe.config.json`. Set or rotate it with `climaybe update:linear-key`.
 
+## Staging theme sync check (optional)
+
+When enabled (`staging_theme_sync_check: true`), `staging-theme-sync-check.yml` checks the store theme that Shopify's GitHub integration keeps in sync with `staging` (repository variable `STAGING_THEME_ID`). It runs on push to `staging` and on `workflow_dispatch`. It waits for that commit's **Build Pipeline** run to finish, then ~2 minutes more, pulls the push's changed theme files plus `assets/style.css` / `assets/critical.css` with `shopify theme pull --only`, and fails with the list of files that differ. Repair is opt-in (`repair: true` input or `STAGING_THEME_SYNC_REPAIR=true`): `shopify theme push --theme <id> --only <files> --nodelete`, then a second check. It never touches another theme, `main` or `live-*`. Details: [WORKFLOW_UPDATES.md](../WORKFLOW_UPDATES.md).
+
 ## Store QA (optional)
 
 When enabled (`store_qa_workflows: true`), climaybe scaffolds `store-qa.yml` and `store-qa-manual.yml`. Theme repos also add a `qa/` folder — see `src/qa/README.md` for the contract (`config.yml`, optional `manual.yml`, optional `specs/`).

@@ -1,0 +1,520 @@
+# climaybe — Staging Theme Sync Check (optional)
+# Opt in: "staging_theme_sync_check": true in climaybe.config.json.
+#
+# For repos whose store theme is connected to `staging` through Shopify's GitHub
+# integration (no CI deploy). That integration can skip a push without telling anyone:
+# the theme keeps old liquid / CSS until the next push lands. This job compares the
+# connected theme with the branch after each push and fails with the list of files
+# that differ.
+#
+# Triggers:
+#   - push to `staging` (same paths-ignore as Build Pipeline). Waits until the Build
+#     Pipeline run of that commit has finished (so the bot `chore(assets)` commit, if
+#     any, is on the branch), then ~2 minutes more for Shopify's sync, then compares the
+#     files changed by the push + assets/style.css and assets/critical.css with the theme.
+#     (`push`, not `workflow_run`: GitHub only fires workflow_run for workflow files on
+#     the default branch, and theme repos usually default to `main`.)
+#   - workflow_dispatch: run the check (or the repair) by hand. scope=all compares every
+#     theme file.
+#
+# Repair (opt-in): dispatch input `repair: true`, or repository variable
+# STAGING_THEME_SYNC_REPAIR=true for automatic runs. It runs
+#   shopify theme push --theme <STAGING_THEME_ID> --only <differing files> --nodelete
+# then checks again. Files deleted in the branch are reported, never deleted from the theme.
+#
+# Only the theme id in the repository variable STAGING_THEME_ID is read or written.
+# No other theme, and never `main` / `live-*`.
+#
+# Secrets: SHOPIFY_STORE_URL + SHOP_CLIENT_ID/SHOP_CLIENT_SECRET (preferred) or
+# SHOPIFY_THEME_ACCESS_TOKEN / SHOP_ACCESS_TOKEN. Token values are never printed.
+
+name: Staging Theme Sync Check
+
+on:
+  push:
+    branches: [staging]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - '.github/**'
+      - '.cursor/**'
+      - '.config/**'
+      - '.windsurf/**'
+      - '.clinerules/**'
+      - 'AGENTS.md'
+      - 'CLAUDE.md'
+      - 'init.sh'
+      - 'feature_list.json'
+      - '.claude/**'
+      - '.eser/**'
+      - 'README*'
+      - 'LICENSE*'
+      - 'CHANGELOG*'
+      - 'CONTRIBUTING*'
+  workflow_dispatch:
+    inputs:
+      repair:
+        description: 'Push the differing files to the theme (shopify theme push --only ... --nodelete)'
+        type: boolean
+        default: false
+      scope:
+        description: 'changed = files of the last push + compiled CSS; all = every theme file'
+        type: choice
+        options: [changed, all]
+        default: changed
+      since:
+        description: 'scope=changed only: compare files changed since this commit/ref (default: parent of the staging head)'
+        required: false
+        default: ''
+      theme_id:
+        description: 'Theme id (default: vars.STAGING_THEME_ID; must equal it when that is set)'
+        required: false
+        default: ''
+      wait_seconds:
+        description: 'Seconds to wait before comparing'
+        required: false
+        default: '0'
+
+permissions:
+  contents: read
+
+# A newer staging push supersedes an in-flight check.
+concurrency:
+  group: staging-theme-sync-check
+  cancel-in-progress: true
+
+jobs:
+  check:
+    # The bot asset commit is checked by the run of the push that caused it.
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      !(contains(github.actor, '[bot]') && contains(github.event.head_commit.message, 'chore(assets): update compiled javascript and css'))
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout staging
+        uses: actions/checkout@v4
+        with:
+          ref: staging
+          fetch-depth: 0
+
+      - name: Detect preinstalled Shopify CLI
+        id: shopify-cli-pre
+        run: |
+          set -euo pipefail
+          PIN="5.2.1"
+          if command -v shopify >/dev/null 2>&1; then
+            CUR="$(shopify version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
+            echo "Runner Shopify CLI: ${CUR:-unknown}"
+            if [ "$CUR" = "$PIN" ]; then
+              echo "hit=true" >> "$GITHUB_OUTPUT"
+              echo "Using preinstalled Shopify CLI $CUR"
+              exit 0
+            fi
+          fi
+          echo "hit=false" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Shopify CLI
+        id: shopify-cli-cache
+        if: steps.shopify-cli-pre.outputs.hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/shopify-cli
+          key: shopify-cli-${{ runner.os }}-${{ runner.arch }}-5.2.1
+
+      - name: Install Shopify CLI
+        if: steps.shopify-cli-pre.outputs.hit != 'true' && steps.shopify-cli-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/shopify-cli"
+          npm install -g --prefix "$HOME/shopify-cli" @shopify/cli@5.2.1
+
+      - name: Shopify CLI on PATH
+        if: steps.shopify-cli-pre.outputs.hit != 'true'
+        run: |
+          set -euo pipefail
+          echo "$HOME/shopify-cli/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/shopify-cli/bin:$PATH"
+          shopify version
+
+      - name: Compare the connected theme with staging
+        env:
+          SYNC_BRANCH: staging
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_HEAD_SHA: ${{ github.event_name == 'push' && github.sha || '' }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          WAIT_SECONDS: ${{ github.event_name == 'workflow_dispatch' && inputs.wait_seconds || '120' }}
+          SCOPE: ${{ github.event_name == 'workflow_dispatch' && inputs.scope || 'changed' }}
+          SINCE: ${{ inputs.since }}
+          REPAIR: ${{ (github.event_name == 'workflow_dispatch' && inputs.repair) || (github.event_name == 'push' && vars.STAGING_THEME_SYNC_REPAIR == 'true') }}
+          THEME_ID_VAR: ${{ vars.STAGING_THEME_ID }}
+          THEME_ID_INPUT: ${{ inputs.theme_id }}
+          SHOPIFY_STORE_URL: ${{ secrets.SHOPIFY_STORE_URL }}
+          SHOP_CLIENT_ID: ${{ secrets.SHOP_CLIENT_ID }}
+          SHOP_CLIENT_SECRET: ${{ secrets.SHOP_CLIENT_SECRET }}
+          SHOPIFY_THEME_ACCESS_TOKEN: ${{ secrets.SHOPIFY_THEME_ACCESS_TOKEN }}
+          SHOP_ACCESS_TOKEN: ${{ secrets.SHOP_ACCESS_TOKEN }}
+        run: |
+          set -euo pipefail
+          SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          BRANCH="${SYNC_BRANCH:-staging}"
+          SCOPE="${SCOPE:-changed}"
+          WORK="${RUNNER_TEMP:-$(mktemp -d)}/theme-sync"
+          rm -rf "$WORK"; mkdir -p "$WORK"
+          note() { echo "$1"; printf '%s\n\n' "$1" >> "$SUMMARY"; }
+          fail() { echo "::error::$1"; printf '**%s**\n\n' "$1" >> "$SUMMARY"; exit 1; }
+          printf '## Staging theme sync check\n\n' >> "$SUMMARY"
+
+          # 1. Which theme: only STAGING_THEME_ID (or an explicit dispatch input equal to it).
+          THEME_ID="${THEME_ID_VAR:-}"
+          if [ -n "${THEME_ID_INPUT:-}" ]; then
+            if [ -n "$THEME_ID" ] && [ "$THEME_ID_INPUT" != "$THEME_ID" ]; then
+              fail "theme_id input ${THEME_ID_INPUT} is not STAGING_THEME_ID ${THEME_ID}. Refusing to touch another theme."
+            fi
+            THEME_ID="$THEME_ID_INPUT"
+          fi
+          if [ -z "$THEME_ID" ]; then
+            echo "::warning::STAGING_THEME_ID is not set; skipping."
+            note "Skipped: set the repository variable STAGING_THEME_ID to the id of the theme connected to \`${BRANCH}\`."
+            exit 0
+          fi
+          case "$THEME_ID" in *[!0-9]*) fail "Theme id must be numeric.";; esac
+          case "$SCOPE" in changed | all) ;; *) fail "scope must be changed or all.";; esac
+
+          # 2. Wait for this commit's Build Pipeline run (it may push the compiled CSS),
+          #    then give Shopify's GitHub sync time, then compare against the branch tip.
+          if [ "${EVENT_NAME:-}" = "push" ] && [ -n "${RUN_HEAD_SHA:-}" ]; then
+            START="$(date +%s)"
+            while :; do
+              STATE="$(gh api "repos/${REPO}/actions/runs?head_sha=${RUN_HEAD_SHA}&event=push&per_page=50" \
+                --jq '[.workflow_runs[] | select(.name == "Build Pipeline")] | sort_by(.created_at) | last
+                  | if . == null then "none" else "\(.status) \(.conclusion // "")" end' 2>/dev/null || echo "none")"
+              ELAPSED=$(( $(date +%s) - START ))
+              case "$STATE" in
+                "completed success" | "completed skipped")
+                  echo "Build Pipeline finished for ${RUN_HEAD_SHA:0:7}."
+                  break
+                  ;;
+                completed*)
+                  note "Skipped: Build Pipeline for ${RUN_HEAD_SHA:0:7} ended with \"${STATE#completed }\"; the compiled CSS is not final."
+                  exit 0
+                  ;;
+                none)
+                  if [ "$ELAPSED" -ge "${BUILD_APPEAR_SECONDS:-90}" ]; then
+                    echo "No Build Pipeline run for ${RUN_HEAD_SHA:0:7}; continuing."
+                    break
+                  fi
+                  ;;
+              esac
+              if [ "$ELAPSED" -ge "${BUILD_TIMEOUT_SECONDS:-900}" ]; then
+                echo "::warning::Build Pipeline for ${RUN_HEAD_SHA:0:7} still running after ${ELAPSED}s; skipping."
+                note "Skipped: Build Pipeline did not finish in time."
+                exit 0
+              fi
+              sleep "${POLL_SECONDS:-15}"
+            done
+          fi
+          if [ "${WAIT_SECONDS:-0}" -gt 0 ] 2>/dev/null; then
+            echo "Waiting ${WAIT_SECONDS}s for Shopify's GitHub sync..."
+            sleep "$WAIT_SECONDS"
+          fi
+          git fetch --quiet origin "$BRANCH"
+          git checkout --quiet --detach "origin/${BRANCH}"
+          TIP="$(git rev-parse HEAD)"
+
+          # 3. Newer pushes are checked by their own run. The bot asset commit is expected.
+          if [ -n "${RUN_HEAD_SHA:-}" ] && [ "$RUN_HEAD_SHA" != "$TIP" ]; then
+            if ! git merge-base --is-ancestor "$RUN_HEAD_SHA" "$TIP" 2>/dev/null; then
+              note "Skipped: ${BRANCH} no longer contains ${RUN_HEAD_SHA:0:7}; a newer run checks it."
+              exit 0
+            fi
+            OTHER="$(git log --format=%s "${RUN_HEAD_SHA}..${TIP}" | grep -vxF 'chore(assets): update compiled javascript and css' || true)"
+            if [ -n "$OTHER" ]; then
+              note "Skipped: newer commits landed on ${BRANCH} after ${RUN_HEAD_SHA:0:7}; their own run checks the theme."
+              exit 0
+            fi
+          fi
+
+          # 4. Files to compare (theme folders only; settings_data.json is edited in the theme editor).
+          theme_files() {
+            grep -E '^(assets|blocks|config|layout|locales|sections|snippets|templates)/' | grep -vxF 'config/settings_data.json' || true
+          }
+          LIST="$WORK/files.txt"
+          if [ "$SCOPE" = "all" ]; then
+            git ls-files | theme_files | sort -u > "$LIST"
+            RANGE="every theme file"
+          else
+            if [ -n "${SINCE:-}" ]; then
+              BASE="$(git rev-parse --verify --quiet "${SINCE}^{commit}" || true)"
+              [ -n "$BASE" ] || fail "since=${SINCE} is not a commit in this repository."
+            else
+              BASE="$(git rev-parse --verify --quiet "${RUN_HEAD_SHA:-$TIP}^1" || true)"
+            fi
+            {
+              if [ -n "$BASE" ]; then git diff --name-only --no-renames "$BASE" "$TIP"; fi
+              for f in assets/style.css assets/critical.css; do
+                if [ -f "$f" ]; then echo "$f"; fi
+              done
+            } | theme_files | sort -u > "$LIST"
+            RANGE="files changed in ${BASE:0:7}..${TIP:0:7} + compiled CSS"
+          fi
+          COUNT="$(grep -c . "$LIST" || true)"
+          note "Branch \`${BRANCH}\` at \`${TIP:0:7}\`, theme \`${THEME_ID}\`: comparing ${COUNT} file(s) (${RANGE})."
+          if [ "$COUNT" -eq 0 ]; then
+            note "No theme files to compare."
+            exit 0
+          fi
+
+          # 5. Shopify auth. Token values are never printed.
+          [ -n "${SHOPIFY_STORE_URL:-}" ] || fail "Missing SHOPIFY_STORE_URL secret."
+          STORE_HOST="${SHOPIFY_STORE_URL#https://}"; STORE_HOST="${STORE_HOST#http://}"; STORE_HOST="${STORE_HOST%%/*}"
+          SHOPIFY_TOKEN_ERROR_FILE="$(mktemp)"
+          # Shopify token for the CLI. Return codes: 0 = token on stdout; 1 = the client-credentials
+          # request failed or was refused (status + redacted error body on stderr and in
+          # $SHOPIFY_TOKEN_ERROR_FILE); 2 = no Shopify credentials are set at all.
+          # Never prints the client id, the client secret, the request body or a token.
+          resolve_shopify_cli_token() {
+            local err_file="${SHOPIFY_TOKEN_ERROR_FILE:-/dev/null}"
+            : > "$err_file"
+            if [ -n "${SHOP_CLIENT_ID:-}" ] && [ -n "${SHOP_CLIENT_SECRET:-}" ]; then
+              local body_file hdr_file http_code token err_body request_id msg
+              body_file="$(mktemp)"
+              hdr_file="$(mktemp)"
+              if ! http_code="$(curl -sS -o "$body_file" -D "$hdr_file" -w '%{http_code}' -X POST "https://${STORE_HOST}/admin/oauth/access_token" \
+                -H "Content-Type: application/x-www-form-urlencoded" \
+                -H "Accept: application/json" \
+                --data-urlencode "grant_type=client_credentials" \
+                --data-urlencode "client_id=${SHOP_CLIENT_ID}" \
+                --data-urlencode "client_secret=${SHOP_CLIENT_SECRET}")"; then
+                rm -f "$body_file" "$hdr_file"
+                msg="Shopify client-credentials token request failed before Shopify answered (see the curl error above)."
+                echo "::error::${msg}" >&2
+                printf '%s\n' "$msg" > "$err_file"
+                return 1
+              fi
+              case "$http_code" in
+                2??)
+                  token="$(jq -r '.access_token // empty' "$body_file" 2>/dev/null || true)"
+                  rm -f "$body_file" "$hdr_file"
+                  if [ -n "$token" ] && [ "$token" != "null" ]; then
+                    printf '%s' "$token"
+                    return 0
+                  fi
+                  # Never print the body of a 2xx answer: it can contain a token.
+                  msg="Shopify answered the client-credentials token request with HTTP ${http_code} but without an access_token (body not printed)."
+                  echo "::error::${msg}" >&2
+                  printf '%s\n' "$msg" > "$err_file"
+                  return 1
+                  ;;
+              esac
+              # Only Shopify's x-request-id header is read; no other header is printed.
+              request_id="$(grep -i '^x-request-id:' "$hdr_file" 2>/dev/null | head -n 1 | cut -d: -f2- | tr -cd 'A-Za-z0-9._-' || true)"
+              err_body="$(head -c 65536 "$body_file" | tr '\r\n\t' '   ')"
+              rm -f "$body_file" "$hdr_file"
+              err_body="${err_body//"$SHOP_CLIENT_SECRET"/[REDACTED]}"
+              err_body="${err_body//"$SHOP_CLIENT_ID"/[REDACTED]}"
+              case "${err_body,,}" in *'<!doctype'* | *'<html'* | *'<head'* | *'<body'*)
+                # HTML error page: drop <style>/<script> blocks and tags so the title and the
+                # explanation survive the 500-character cut.
+                err_body="$(printf '%s' "$err_body" | sed -E \
+                  -e 's#</[Ss][Tt][Yy][Ll][Ee][[:space:]]*>#\x01#g' -e 's#<[Ss][Tt][Yy][Ll][Ee]([[:space:]][^>]*)?>[^\x01]*\x01# #g' \
+                  -e 's#</[Ss][Cc][Rr][Ii][Pp][Tt][[:space:]]*>#\x02#g' -e 's#<[Ss][Cc][Rr][Ii][Pp][Tt]([[:space:]][^>]*)?>[^\x02]*\x02# #g' \
+                  -e 's#<!--[^>]*-->##g' -e 's#<[^>]*># #g' \
+                  -e 's#&nbsp;# #g; s#&lt;#<#g; s#&gt;#>#g; s#&quot;#"#g; s#&\#39;#'"'"'#g; s#&amp;#\&#g' \
+                  -e 's#[[:space:]]+# #g; s#^ ##; s# $##')"
+                ;;
+              esac
+              err_body="$(printf '%s' "$err_body" | sed -E 's/("?(access_token|refresh_token|client_secret|client_id)"?[[:space:]]*[:=][[:space:]]*"?)[^",&[:space:]}]+/\1[REDACTED]/g' | cut -c1-500)"
+              msg="Shopify refused the client-credentials token request (HTTP ${http_code}). SHOP_CLIENT_ID and SHOP_CLIENT_SECRET are set; the legacy token is not used."
+              echo "::error::${msg}" >&2
+              echo "Shopify error body: ${err_body:-<empty>}" >&2
+              printf '%s\n%s\n' "$msg" "Shopify error body: ${err_body:-<empty>}" > "$err_file"
+              if [ -n "$request_id" ]; then
+                echo "Shopify x-request-id: ${request_id}" >&2
+                printf '%s\n' "Shopify x-request-id: ${request_id}" >> "$err_file"
+              fi
+              return 1
+            fi
+            if [ -n "${SHOPIFY_THEME_ACCESS_TOKEN:-}" ]; then
+              printf '%s' "$SHOPIFY_THEME_ACCESS_TOKEN"
+              return 0
+            fi
+            if [ -n "${SHOP_ACCESS_TOKEN:-}" ]; then
+              printf '%s' "$SHOP_ACCESS_TOKEN"
+              return 0
+            fi
+            return 2
+          }
+
+          # Log + step summary for a non-zero resolve_shopify_cli_token return code.
+          report_shopify_token_failure() {
+            local rc="$1" label="${2:-}"
+            local summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
+            if [ "$rc" -eq 2 ]; then
+              echo "Missing Shopify auth${label:+ for ${label}}: set SHOP_CLIENT_ID+SHOP_CLIENT_SECRET (preferred), or legacy SHOPIFY_THEME_ACCESS_TOKEN / SHOP_ACCESS_TOKEN."
+              {
+                echo ""
+                echo "**Missing Shopify auth${label:+ for ${label}}**: set SHOP_CLIENT_ID+SHOP_CLIENT_SECRET (preferred), or legacy SHOPIFY_THEME_ACCESS_TOKEN / SHOP_ACCESS_TOKEN."
+              } >> "$summary"
+              return 0
+            fi
+            {
+              echo ""
+              echo "#### ❌ Shopify token request failed${label:+ (${label})}"
+              echo ""
+              echo '```text'
+              cat "${SHOPIFY_TOKEN_ERROR_FILE:-/dev/null}" 2>/dev/null || true
+              echo '```'
+            } >> "$summary"
+          }
+          TOKEN_RC=0
+          CLI_TOKEN="$(resolve_shopify_cli_token)" || TOKEN_RC=$?
+          if [ "$TOKEN_RC" -ne 0 ]; then
+            report_shopify_token_failure "$TOKEN_RC"
+            exit 1
+          fi
+          echo "::add-mask::${CLI_TOKEN}"
+
+          # 6. The theme must exist on this store. Print its name and role, never the token.
+          if ! THEMES="$(shopify theme list --store "$SHOPIFY_STORE_URL" --password "$CLI_TOKEN" --json 2>"$WORK/list-err")"; then
+            cat "$WORK/list-err" || true
+            fail "shopify theme list failed."
+          fi
+          THEME_NAME="$(printf '%s' "$THEMES" | jq -r --arg id "$THEME_ID" \
+            '[ .. | objects | select(has("id") and has("name")) | select((.id | tostring) == $id) ] | first // empty | .name' 2>/dev/null || true)"
+          THEME_ROLE="$(printf '%s' "$THEMES" | jq -r --arg id "$THEME_ID" \
+            '[ .. | objects | select(has("id") and has("name")) | select((.id | tostring) == $id) ] | first // empty | (.role // "") | ascii_downcase' 2>/dev/null || true)"
+          [ -n "$THEME_NAME" ] || fail "Theme ${THEME_ID} was not found on ${STORE_HOST}."
+          note "Theme: ${THEME_NAME} (id ${THEME_ID}, role ${THEME_ROLE:-unknown}) on ${STORE_HOST}."
+
+          pull_theme() {
+            local dest="$1" f
+            local args=()
+            rm -rf "$dest"; mkdir -p "$dest"
+            if [ "$SCOPE" != "all" ]; then
+              while IFS= read -r f; do args+=(--only "$f"); done < "$LIST"
+            fi
+            if ! shopify theme pull --store "$SHOPIFY_STORE_URL" --password "$CLI_TOKEN" --theme "$THEME_ID" \
+              --path "$dest" --no-color "${args[@]}" > "$WORK/pull.log" 2>&1; then
+              cat "$WORK/pull.log" || true
+              return 1
+            fi
+          }
+
+          # Writes "<status>\t<file>" lines: missing (in branch, not on theme), differs,
+          # deleted (removed in branch, still on theme), extra (scope=all: only on theme).
+          # JSON is compared by value (Shopify adds a /* ... */ header and reformats it);
+          # text files ignore CRLF and trailing whitespace at the end of the file.
+          compare_theme() {
+            node - "$1" "$LIST" "$SCOPE" > "$WORK/diff.txt" <<'NODE'
+          const fs = require('fs');
+          const path = require('path');
+          const [themeDir, listFile, scope] = process.argv.slice(2);
+          const list = fs.readFileSync(listFile, 'utf8').split('\n').filter(Boolean);
+          const read = (p) => (fs.existsSync(p) && fs.statSync(p).isFile() ? fs.readFileSync(p) : null);
+          const stripHeader = (s) => s.replace(/^﻿?\s*\/\*[\s\S]*?\*\/\s*/, '');
+          const canon = (v) =>
+            Array.isArray(v)
+              ? v.map(canon)
+              : v && typeof v === 'object'
+                ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon(v[k])]))
+                : v;
+          const text = (b) => b.toString('utf8').replace(/\r\n/g, '\n').replace(/\s+$/, '');
+          function same(file, a, b) {
+            if (a.equals(b)) return true;
+            if (file.endsWith('.json')) {
+              try {
+                const pa = JSON.stringify(canon(JSON.parse(stripHeader(a.toString('utf8')))));
+                const pb = JSON.stringify(canon(JSON.parse(stripHeader(b.toString('utf8')))));
+                return pa === pb;
+              } catch {
+                // not plain JSON: fall through to the text comparison
+              }
+            }
+            if (/\.(liquid|css|js|json|svg|txt)$/i.test(file)) return text(a) === text(b);
+            return false;
+          }
+          const out = [];
+          for (const f of list) {
+            const local = read(f);
+            const remote = read(path.join(themeDir, f));
+            if (local && !remote) out.push(`missing\t${f}`);
+            else if (!local && remote) out.push(`deleted\t${f}`);
+            else if (local && remote && !same(f, local, remote)) out.push(`differs\t${f}`);
+          }
+          if (scope === 'all') {
+            const known = new Set(list);
+            const walk = (dir) => {
+              for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, e.name);
+                if (e.isDirectory()) walk(full);
+                else {
+                  const rel = path.relative(themeDir, full).split(path.sep).join('/');
+                  if (!known.has(rel) && rel !== 'config/settings_data.json' &&
+                    /^(assets|blocks|config|layout|locales|sections|snippets|templates)\//.test(rel)) {
+                    out.push(`extra\t${rel}`);
+                  }
+                }
+              }
+            };
+            walk(themeDir);
+          }
+          process.stdout.write(out.map((l) => `${l}\n`).join(''));
+          NODE
+          }
+
+          report() {
+            local title="$1"
+            {
+              echo "### ${title}"
+              echo ""
+              echo "| Status | File |"
+              echo "| --- | --- |"
+              awk -F'\t' '{ printf "| %s | `%s` |\n", $1, $2 }' "$WORK/diff.txt"
+              echo ""
+            } >> "$SUMMARY"
+            awk -F'\t' '{ printf "  %-8s %s\n", $1, $2 }' "$WORK/diff.txt"
+          }
+
+          # 7. Compare.
+          pull_theme "$WORK/theme" || fail "shopify theme pull failed."
+          compare_theme "$WORK/theme"
+          if [ -s "$WORK/diff.txt" ]; then report "Theme vs \`${BRANCH}\`"; fi
+          MISMATCH="$(grep -v '^extra' "$WORK/diff.txt" || true)"
+          if [ -z "$MISMATCH" ]; then
+            note "✅ Theme ${THEME_ID} matches \`${BRANCH}\` at \`${TIP:0:7}\`."
+            exit 0
+          fi
+          N="$(printf '%s\n' "$MISMATCH" | grep -c .)"
+          if [ "$REPAIR" != "true" ]; then
+            fail "Theme ${THEME_ID} is out of sync with ${BRANCH} at ${TIP:0:7}: ${N} file(s) differ (listed above). Shopify's GitHub sync probably missed a push. Repair: run this workflow by hand with repair=true, or push any commit to ${BRANCH}."
+          fi
+
+          # 8. Repair: push only the differing files to this one theme, never delete anything.
+          PUSH_ARGS=()
+          while IFS=$'\t' read -r status f; do
+            case "$status" in missing | differs) PUSH_ARGS+=(--only "$f") ;; esac
+          done <<< "$MISMATCH"
+          if [ "${#PUSH_ARGS[@]}" -gt 0 ]; then
+            LIVE_ARGS=()
+            if [ "$THEME_ROLE" = "live" ] || [ "$THEME_ROLE" = "main" ]; then LIVE_ARGS=(--allow-live); fi
+            echo "Repair: pushing $(( ${#PUSH_ARGS[@]} / 2 )) file(s) to theme ${THEME_ID} (--nodelete)."
+            if ! shopify theme push --store "$SHOPIFY_STORE_URL" --password "$CLI_TOKEN" --theme "$THEME_ID" \
+              --path . --nodelete --no-color "${LIVE_ARGS[@]}" "${PUSH_ARGS[@]}" > "$WORK/push.log" 2>&1; then
+              cat "$WORK/push.log" || true
+              fail "shopify theme push failed; theme ${THEME_ID} is still out of sync."
+            fi
+          fi
+          pull_theme "$WORK/theme-after" || fail "shopify theme pull after the repair failed."
+          compare_theme "$WORK/theme-after"
+          MISMATCH="$(grep -v '^extra' "$WORK/diff.txt" || true)"
+          if [ -n "$MISMATCH" ]; then
+            report "Still different after the repair"
+            fail "Theme ${THEME_ID} still differs after the repair. Files deleted in ${BRANCH} are never deleted by this job (--nodelete); remove them in the theme editor."
+          fi
+          echo "::warning::Theme ${THEME_ID} was out of sync with ${BRANCH}; repaired ${N} file(s)."
+          note "🔧 Repaired: theme ${THEME_ID} now matches \`${BRANCH}\` at \`${TIP:0:7}\`."
