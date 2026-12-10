@@ -601,8 +601,8 @@ describe('workflows', () => {
       includeStoreQa: true,
       includeNightlyHotfix: true,
     };
-    // Jobs that must stay GitHub-hosted: Docker action / Playwright browser deps.
-    const HOSTED_ONLY = new Set(['lighthouse.yml:lighthouse-ci', 'store-qa.yml:qa-auto']);
+    // Jobs that must stay GitHub-hosted: Playwright browser deps.
+    const HOSTED_ONLY = new Set(['store-qa.yml:qa-auto']);
 
     /** Return [{ file, job, runsOn }] for every job in every generated workflow. */
     function collectRunsOn(dir) {
@@ -656,13 +656,13 @@ describe('workflows', () => {
       assert.strictEqual(RUNNER_RUNS_ON, "${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}");
     });
 
-    it('keeps lighthouse-ci (Docker action) on ubuntu-latest while the gate uses the runner', () => {
+    it('runs lighthouse-ci (Docker action) and the gate on the runner', () => {
       const dir = setup();
       try {
         scaffoldWorkflows('single', { includeBuild: true }, dir);
         const entries = collectRunsOn(dir).filter((e) => e.file === 'lighthouse.yml');
         const byJob = Object.fromEntries(entries.map((e) => [e.job, e.runsOn]));
-        assert.strictEqual(byJob['lighthouse-ci'], 'ubuntu-latest');
+        assert.strictEqual(byJob['lighthouse-ci'], RUNNER_RUNS_ON);
         assert.strictEqual(byJob['lighthouse-gate'], RUNNER_RUNS_ON);
       } finally {
         teardown();
