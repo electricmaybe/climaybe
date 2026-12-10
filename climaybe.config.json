@@ -1,9 +1,0 @@
-{
-  "project_type": "theme",
-  "stores": {
-    "main": "main.myshopify.com"
-  },
-  "default_store": "main.myshopify.com",
-  "preview_workflows": false,
-  "build_workflows": false
-}
