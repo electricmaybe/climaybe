@@ -196,6 +196,51 @@ describe('workflows', () => {
       }
     });
 
+    it('lighthouse picks one Shopify auth mode and falls back to the Theme Access token', () => {
+      const dir = setup();
+      try {
+        scaffoldWorkflows('single', { includeBuild: true }, dir);
+        const lh = readFileSync(join(dir, '.github', 'workflows', 'lighthouse.yml'), 'utf-8');
+        // Manual runs on staging; concurrency works without a PR number.
+        assert.match(lh, /^  workflow_dispatch:/m);
+        assert.match(lh, /github\.event_name == 'workflow_dispatch' && github\.ref_name == 'staging'/);
+        assert.match(lh, /group: lighthouse-\$\{\{ github\.event\.pull_request\.number \|\| github\.ref \}\}/);
+        // Gate accepts the Theme Access token and no longer requires LHCI_GITHUB_APP_TOKEN.
+        assert.match(lh, /elif \[ -n "\$SHOPIFY_THEME_ACCESS_TOKEN" \]; then\n\s*HAS_SHOP_AUTH=true/);
+        assert.doesNotMatch(lh, /-z "\$LHCI_GITHUB_APP_TOKEN"/);
+        // The repo's own .lighthouserc.* must not override the action's config.
+        assert.match(lh, /name: Remove local Lighthouse CI config\n\s*run: rm -f \.lighthouserc\.\* lighthouserc\.\*/);
+        assert.ok(
+          lh.indexOf('Remove local Lighthouse CI config') < lh.indexOf('uses: shopify/lighthouse-ci-action@v1'),
+          'config removal must run before the Lighthouse step'
+        );
+        // Auth step tests the client pair silently and falls through in order.
+        assert.match(lh, /id: auth/);
+        assert.match(lh, /curl -s -o "\$RESP"[\s\S]*admin\/oauth\/access_token[\s\S]*grant_type=client_credentials/);
+        assert.match(lh, /MODE=client[\s\S]*MODE=legacy[\s\S]*MODE=theme/);
+        assert.match(
+          lh,
+          /access_token: \$\{\{ \(steps\.auth\.outputs\.mode == 'legacy' && secrets\.SHOP_ACCESS_TOKEN\) \|\| \(steps\.auth\.outputs\.mode == 'theme' && secrets\.SHOPIFY_THEME_ACCESS_TOKEN\) \|\| '' \}\}/
+        );
+        // Theme mode reads handles from vars or the storefront.
+        assert.match(lh, /vars\.LHCI_PRODUCT_HANDLE/);
+        assert.match(lh, /vars\.LHCI_COLLECTION_HANDLE/);
+        assert.match(lh, /\/products\.json\?limit=1/);
+        assert.match(lh, /\/collections\.json/);
+        assert.match(lh, /form_type=storefront_password/);
+        assert.match(lh, /product_handle: \$\{\{ steps\.handles\.outputs\.product \}\}/);
+        assert.match(lh, /collection_handle: \$\{\{ steps\.handles\.outputs\.collection \}\}/);
+        // Kept: thresholds, opt-out, password, optional LHCI token.
+        assert.match(lh, /lhci_min_score_performance: 0\.9/);
+        assert.match(lh, /lhci_min_score_accessibility: 0\.9/);
+        assert.match(lh, /lighthouse_workflows===false/);
+        assert.match(lh, /password: \$\{\{ secrets\.SHOP_PASSWORD \}\}/);
+        assert.match(lh, /lhci_github_app_token: \$\{\{ secrets\.LHCI_GITHUB_APP_TOKEN \}\}/);
+      } finally {
+        teardown();
+      }
+    });
+
     it('includes preview workflows when includePreview is true', () => {
       const dir = setup();
       try {
@@ -478,8 +523,8 @@ describe('workflows', () => {
         assert.match(buildPipeline, /startsWith\(github\.ref_name, 'live-'\)/);
         assert.match(buildPipeline, /contains\(github\.actor, '\[bot\]'\)/);
         const lighthouse = readFileSync(join(workflowsDir, 'lighthouse.yml'), 'utf-8');
-        assert.match(lighthouse, /client_id:\s*\$\{\{\s*secrets\.SHOP_CLIENT_ID\s*\}\}/);
-        assert.match(lighthouse, /client_secret:\s*\$\{\{\s*secrets\.SHOP_CLIENT_SECRET\s*\}\}/);
+        assert.match(lighthouse, /client_id:\s*\$\{\{\s*steps\.auth\.outputs\.mode == 'client' && secrets\.SHOP_CLIENT_ID/);
+        assert.match(lighthouse, /client_secret:\s*\$\{\{\s*steps\.auth\.outputs\.mode == 'client' && secrets\.SHOP_CLIENT_SECRET/);
         assert.match(lighthouse, /SHOP_CLIENT_ID\+SHOP_CLIENT_SECRET/);
         assert.match(buildPipeline, /paths-ignore:[\s\S]*init\.sh/);
         assert.match(buildPipeline, /paths-ignore:[\s\S]*feature_list\.json/);
