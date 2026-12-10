@@ -1,16 +1,7 @@
 # climaybe — Lighthouse CI (Optional Build Package)
-# Release gate: runs on pull requests from `staging` into `main` (never drafts),
-# or by hand (workflow_dispatch) on `staging`.
+# Release gate only: runs ONLY on pull requests from `staging` into `main` (never drafts).
 # Previously embedded in build-pipeline.yml and run on every push to `staging`.
 # Opt out with `"lighthouse_workflows": false` in climaybe.config.json.
-#
-# Shopify auth, first match wins:
-#   1. SHOP_CLIENT_ID + SHOP_CLIENT_SECRET (Dev Dashboard app), only if Shopify accepts them
-#   2. SHOP_ACCESS_TOKEN (legacy Admin custom app)
-#   3. SHOPIFY_THEME_ACCESS_TOKEN (Theme Access password; no Admin API, so product and
-#      collection handles come from vars.LHCI_PRODUCT_HANDLE / vars.LHCI_COLLECTION_HANDLE
-#      or the storefront /products.json and /collections.json)
-# LHCI_GITHUB_APP_TOKEN is optional (adds the Lighthouse status check to the pull request).
 
 name: Lighthouse CI
 
@@ -18,18 +9,15 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
-  workflow_dispatch:
 
 concurrency:
-  group: lighthouse-${{ github.event.pull_request.number || github.ref }}
+  group: lighthouse-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
   lighthouse-gate:
-    # Release gate: PR staging -> main (never drafts), or a manual run on staging.
-    if: >-
-      (github.event_name == 'pull_request' && github.event.pull_request.head.ref == 'staging' && github.event.pull_request.draft == false) ||
-      (github.event_name == 'workflow_dispatch' && github.ref_name == 'staging')
+    # Release gate only: PR staging -> main, never drafts.
+    if: github.event.pull_request.head.ref == 'staging' && github.event.pull_request.draft == false
     runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     outputs:
       run_lighthouse: ${{ steps.check.outputs.run_lighthouse }}
@@ -38,7 +26,7 @@ jobs:
       SHOP_CLIENT_ID: ${{ secrets.SHOP_CLIENT_ID }}
       SHOP_CLIENT_SECRET: ${{ secrets.SHOP_CLIENT_SECRET }}
       SHOP_ACCESS_TOKEN: ${{ secrets.SHOP_ACCESS_TOKEN }}
-      SHOPIFY_THEME_ACCESS_TOKEN: ${{ secrets.SHOPIFY_THEME_ACCESS_TOKEN }}
+      LHCI_GITHUB_APP_TOKEN: ${{ secrets.LHCI_GITHUB_APP_TOKEN }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -53,24 +41,22 @@ jobs:
           if [[ "$LH_ENABLED" != "true" ]]; then
             SKIP_REASONS+=("Lighthouse disabled in climaybe.config.json (lighthouse_workflows: false)")
           fi
-          # Any of: Dev Dashboard client pair, legacy Admin token, or Theme Access password.
+          # Prefer Dev Dashboard client credentials; fall back to legacy Admin custom-app token.
           HAS_SHOP_AUTH=false
           if [ -n "$SHOP_CLIENT_ID" ] && [ -n "$SHOP_CLIENT_SECRET" ]; then
             HAS_SHOP_AUTH=true
           elif [ -n "$SHOP_ACCESS_TOKEN" ]; then
             HAS_SHOP_AUTH=true
-          elif [ -n "$SHOPIFY_THEME_ACCESS_TOKEN" ]; then
-            HAS_SHOP_AUTH=true
           fi
-          if [ -z "$SHOPIFY_STORE_URL" ] || [ "$HAS_SHOP_AUTH" != "true" ]; then
-            SKIP_REASONS+=("Missing required secrets: SHOPIFY_STORE_URL and one of SHOP_CLIENT_ID+SHOP_CLIENT_SECRET (Dev Dashboard), SHOP_ACCESS_TOKEN (legacy) or SHOPIFY_THEME_ACCESS_TOKEN (Theme Access)")
+          if [ -z "$SHOPIFY_STORE_URL" ] || [ "$HAS_SHOP_AUTH" != "true" ] || [ -z "$LHCI_GITHUB_APP_TOKEN" ]; then
+            SKIP_REASONS+=("Missing required secrets: SHOPIFY_STORE_URL, LHCI_GITHUB_APP_TOKEN, and either SHOP_CLIENT_ID+SHOP_CLIENT_SECRET (Dev Dashboard) or legacy SHOP_ACCESS_TOKEN")
           fi
           if [ ${#SKIP_REASONS[@]} -gt 0 ]; then
-            echo "run_lighthouse=false" >> "$GITHUB_OUTPUT"
+            echo "run_lighthouse=false" >> $GITHUB_OUTPUT
             echo "Lighthouse CI skipped:"
             for reason in "${SKIP_REASONS[@]}"; do echo "  - $reason"; done
           else
-            echo "run_lighthouse=true" >> "$GITHUB_OUTPUT"
+            echo "run_lighthouse=true" >> $GITHUB_OUTPUT
           fi
 
   lighthouse-ci:
@@ -81,131 +67,14 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Choose Shopify auth
-        id: auth
-        env:
-          SHOPIFY_STORE_URL: ${{ secrets.SHOPIFY_STORE_URL }}
-          SHOP_CLIENT_ID: ${{ secrets.SHOP_CLIENT_ID }}
-          SHOP_CLIENT_SECRET: ${{ secrets.SHOP_CLIENT_SECRET }}
-          SHOP_ACCESS_TOKEN: ${{ secrets.SHOP_ACCESS_TOKEN }}
-          SHOPIFY_THEME_ACCESS_TOKEN: ${{ secrets.SHOPIFY_THEME_ACCESS_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -z "$SHOPIFY_STORE_URL" ]; then
-            echo "::error::Missing secret SHOPIFY_STORE_URL."
-            exit 1
-          fi
-          STORE="${SHOPIFY_STORE_URL#https://}"
-          STORE="${STORE#http://}"
-          STORE="${STORE%%/*}"
-          MODE=""
-          if [ -n "$SHOP_CLIENT_ID" ] && [ -n "$SHOP_CLIENT_SECRET" ]; then
-            # Test the client pair. Response body and curl errors stay out of the log.
-            RESP="$(mktemp)"
-            CODE=$(curl -s -o "$RESP" -w '%{http_code}' -X POST \
-              "https://${STORE}/admin/oauth/access_token" \
-              -H "Content-Type: application/x-www-form-urlencoded" \
-              --data-urlencode "grant_type=client_credentials" \
-              --data-urlencode "client_id=${SHOP_CLIENT_ID}" \
-              --data-urlencode "client_secret=${SHOP_CLIENT_SECRET}" 2>/dev/null) || CODE="000"
-            if [ "$CODE" = "200" ] && grep -q '"access_token"' "$RESP"; then
-              MODE=client
-            else
-              echo "::warning::Shopify rejected SHOP_CLIENT_ID/SHOP_CLIENT_SECRET (HTTP ${CODE}). Trying the next auth option."
-            fi
-            rm -f "$RESP"
-          fi
-          if [ -z "$MODE" ] && [ -n "$SHOP_ACCESS_TOKEN" ]; then
-            MODE=legacy
-          fi
-          if [ -z "$MODE" ] && [ -n "$SHOPIFY_THEME_ACCESS_TOKEN" ]; then
-            MODE=theme
-          fi
-          if [ -z "$MODE" ]; then
-            echo "::error::No usable Shopify auth. Set SHOP_CLIENT_ID + SHOP_CLIENT_SECRET (Dev Dashboard app, accepted by Shopify), SHOP_ACCESS_TOKEN (legacy Admin custom app) or SHOPIFY_THEME_ACCESS_TOKEN (Theme Access password)."
-            exit 1
-          fi
-          echo "Shopify auth mode: ${MODE}"
-          echo "mode=${MODE}" >> "$GITHUB_OUTPUT"
-          echo "store=${STORE}" >> "$GITHUB_OUTPUT"
-
-      - name: Find product and collection handles
-        id: handles
-        env:
-          MODE: ${{ steps.auth.outputs.mode }}
-          STORE: ${{ steps.auth.outputs.store }}
-          SHOP_PASSWORD: ${{ secrets.SHOP_PASSWORD }}
-          VAR_PRODUCT_HANDLE: ${{ vars.LHCI_PRODUCT_HANDLE }}
-          VAR_COLLECTION_HANDLE: ${{ vars.LHCI_COLLECTION_HANDLE }}
-        run: |
-          set -euo pipefail
-          PRODUCT="$VAR_PRODUCT_HANDLE"
-          COLLECTION="$VAR_COLLECTION_HANDLE"
-          # client/legacy modes: empty handles let the action look them up via the Admin API.
-          # theme mode has no Admin API, so read the storefront for any handle not set as a variable.
-          if [ "$MODE" = "theme" ] && { [ -z "$PRODUCT" ] || [ -z "$COLLECTION" ]; }; then
-            # json_eval <file> <js-expression on `d`> ; prints the result or nothing.
-            json_eval() {
-              if command -v node >/dev/null 2>&1; then
-                node -e "const d=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'));const v=($2);if(v)process.stdout.write(String(v))" "$1" 2>/dev/null || true
-              elif command -v python3 >/dev/null 2>&1; then
-                python3 - "$1" "$3" <<'PY' 2>/dev/null || true
-          import json, sys
-          d = json.load(open(sys.argv[1]))
-          v = eval(sys.argv[2])
-          if v: sys.stdout.write(str(v))
-          PY
-              else
-                echo "::error::Need node or python3 on the runner to read storefront JSON." >&2
-                exit 1
-              fi
-            }
-            JAR="$(mktemp)"
-            BASE="https://${STORE}"
-            if [ -n "$SHOP_PASSWORD" ]; then
-              curl -s -o /dev/null -c "$JAR" -b "$JAR" -X POST "${BASE}/password" \
-                --data-urlencode "form_type=storefront_password" \
-                --data-urlencode "utf8=✓" \
-                --data-urlencode "password=${SHOP_PASSWORD}" 2>/dev/null || true
-            fi
-            if [ -z "$PRODUCT" ]; then
-              P_JSON="$(mktemp)"
-              curl -s -L -b "$JAR" -o "$P_JSON" "${BASE}/products.json?limit=1" 2>/dev/null || true
-              PRODUCT="$(json_eval "$P_JSON" \
-                "(d.products||[])[0]&&d.products[0].handle" \
-                "(d.get('products') or [{}])[0].get('handle')")"
-              echo "Product handle from storefront: ${PRODUCT:-none}"
-            fi
-            if [ -z "$COLLECTION" ]; then
-              C_JSON="$(mktemp)"
-              curl -s -L -b "$JAR" -o "$C_JSON" "${BASE}/collections.json?limit=250" 2>/dev/null || true
-              COLLECTION="$(json_eval "$C_JSON" \
-                "((d.collections||[]).find(c=>c.products_count>0)||{}).handle" \
-                "next((c.get('handle') for c in d.get('collections', []) if (c.get('products_count') or 0) > 0), None)")"
-              echo "Collection handle from storefront: ${COLLECTION:-none}"
-            fi
-            rm -f "$JAR"
-            if [ -z "$PRODUCT" ] || [ -z "$COLLECTION" ]; then
-              echo "::error::Could not find a product and a collection handle on the storefront (product: '${PRODUCT}', collection: '${COLLECTION}'). Set repo variables LHCI_PRODUCT_HANDLE and LHCI_COLLECTION_HANDLE, or check SHOP_PASSWORD."
-              exit 1
-            fi
-          fi
-          echo "Product handle: ${PRODUCT:-<Admin API lookup>}"
-          echo "Collection handle: ${COLLECTION:-<Admin API lookup>}"
-          echo "product=${PRODUCT}" >> "$GITHUB_OUTPUT"
-          echo "collection=${COLLECTION}" >> "$GITHUB_OUTPUT"
-
       - name: Lighthouse
         uses: shopify/lighthouse-ci-action@v1
         with:
           store: ${{ secrets.SHOPIFY_STORE_URL }}
-          # Only the chosen auth mode's inputs are set, so a rejected client pair cannot win.
-          client_id: ${{ steps.auth.outputs.mode == 'client' && secrets.SHOP_CLIENT_ID || '' }}
-          client_secret: ${{ steps.auth.outputs.mode == 'client' && secrets.SHOP_CLIENT_SECRET || '' }}
-          access_token: ${{ (steps.auth.outputs.mode == 'legacy' && secrets.SHOP_ACCESS_TOKEN) || (steps.auth.outputs.mode == 'theme' && secrets.SHOPIFY_THEME_ACCESS_TOKEN) || '' }}
+          client_id: ${{ secrets.SHOP_CLIENT_ID }}
+          client_secret: ${{ secrets.SHOP_CLIENT_SECRET }}
+          access_token: ${{ secrets.SHOP_ACCESS_TOKEN }}
           password: ${{ secrets.SHOP_PASSWORD }}
-          product_handle: ${{ steps.handles.outputs.product }}
-          collection_handle: ${{ steps.handles.outputs.collection }}
           lhci_github_app_token: ${{ secrets.LHCI_GITHUB_APP_TOKEN }}
           lhci_min_score_performance: 0.9
           lhci_min_score_accessibility: 0.9
