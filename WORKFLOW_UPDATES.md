@@ -310,6 +310,12 @@ Version is normalized to three parts (e.g. `1.0` → `v1.0.0`). If schema is mis
 - **`reusable-cleanup-themes.yml`:** deletes only roles `unpublished` and `development` (the latter covers leftover development previews from older climaybe versions with the same names). `main`/`live` and other roles are never touched.
 - **`reusable-liquid-profile.yml`:** still uses a development theme (it is deleted at the end of the run), but each profiling request retries up to 5 times on HTTP 422 with the "Theme cannot be previewed" body, so the timings are not taken from Shopify's error page.
 
+## 23) Shopify token request: show Shopify's status and error body
+
+- **Problem:** The client-credentials token request used `curl -f`, which drops Shopify's answer. A refused request logged only `curl: (22) ... error: 400` followed by "Missing Shopify auth", although the secrets were set.
+- **Fix:** `resolve_shopify_cli_token` (in `pr-update.yml`, `reusable-publish-pr-preview-store.yml`, `reusable-cleanup-themes.yml`, `reusable-liquid-profile.yml`) sends `Accept: application/json` and reads the HTTP status and body separately. When Shopify refuses the request, the job log and step summary show the HTTP status, Shopify's `x-request-id` header (no other header) and Shopify's error body (an HTML error page is reduced to text without `<style>`/`<script>` blocks first; cut to 500 characters, with `access_token`, `refresh_token`, `client_secret`, `client_id` values and the secrets themselves redacted). The body of a 2xx answer is never printed. "Missing Shopify auth" is only used when no credential is set; a refused request does not fall back to the legacy token.
+- **Cleanup:** `reusable-cleanup-themes.yml` reports a refused request as an error (`skipped_reason=token_request_failed`, job fails) instead of "Skipped: missing Shopify secrets".
+
 ## Why these changes were made
 
 - Prevent recurring CI failures caused by unsafe output interpolation and shell parsing edge cases.

@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync, existsSync, readdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, existsSync, readdirSync, readFileSync, writeFileSync, chmodSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, it } from 'node:test';
@@ -737,6 +738,270 @@ describe('workflows', () => {
           (e) => e.runsOn === 'ubuntu-latest' && !HOSTED_ONLY.has(`${e.file}:${e.job}`)
         );
         assert.deepStrictEqual(bare, []);
+      } finally {
+        teardown();
+      }
+    });
+  });
+
+  describe('Shopify client-credentials token request', () => {
+    const TOKEN_FILES = [
+      'pr-update.yml',
+      'reusable-publish-pr-preview-store.yml',
+      'reusable-cleanup-themes.yml',
+      'reusable-liquid-profile.yml',
+    ];
+
+    // Each copy of the helpers starts at SHOPIFY_TOKEN_ERROR_FILE="$(mktemp)" and ends with the
+    // closing brace of report_shopify_token_failure(). Returns dedented shell snippets.
+    function extractTokenHelpers(content) {
+      const lines = content.split('\n');
+      const snippets = [];
+      for (let i = 0; i < lines.length; i++) {
+        const m = lines[i].match(/^( *)SHOPIFY_TOKEN_ERROR_FILE="\$\(mktemp\)"$/);
+        if (!m) continue;
+        const indent = m[1];
+        let j = lines.findIndex((l, k) => k > i && l === `${indent}report_shopify_token_failure() {`);
+        assert.ok(j > i, 'report_shopify_token_failure() follows resolve_shopify_cli_token()');
+        while (lines[j] !== `${indent}}`) j++;
+        snippets.push(lines.slice(i, j + 1).map((l) => l.slice(indent.length)).join('\n'));
+        i = j;
+      }
+      return snippets;
+    }
+
+    function scaffoldAll(dir) {
+      scaffoldWorkflows('multi', { includePreview: true, includeProfile: true }, dir);
+      const workflowsDir = join(dir, '.github', 'workflows');
+      return Object.fromEntries(TOKEN_FILES.map((f) => [f, readFileSync(join(workflowsDir, f), 'utf-8')]));
+    }
+
+    // Runs the extracted helpers with a fake curl that answers FAKE_CODE / FAKE_BODY.
+    function runHelpers(dir, snippet, env) {
+      const bin = join(dir, 'fakebin');
+      if (!existsSync(bin)) {
+        mkdirSync(bin, { recursive: true });
+        writeFileSync(
+          join(bin, 'curl'),
+          [
+            '#!/usr/bin/env bash',
+            'out=""; hdr=""',
+            'while [ $# -gt 0 ]; do case "$1" in',
+            '  -o) out="$2"; shift;;',
+            '  -D) hdr="$2"; shift;;',
+            '  -H) [ -n "${FAKE_HDR_LOG:-}" ] && echo "$2" >> "$FAKE_HDR_LOG"; shift;;',
+            'esac; shift; done',
+            '[ -n "$hdr" ] && printf \'HTTP/2 %s\\r\\ncontent-type: text/html\\r\\nset-cookie: _fake_session=cookie-value\\r\\nx-request-id: %s\\r\\n\\r\\n\' "$FAKE_CODE" "${FAKE_REQID:-}" > "$hdr"',
+            'printf \'%s\' "$FAKE_BODY" > "$out"',
+            'printf \'%s\' "$FAKE_CODE"',
+            '',
+          ].join('\n')
+        );
+        chmodSync(join(bin, 'curl'), 0o755);
+      }
+      const summary = join(dir, 'summary.md');
+      writeFileSync(summary, '');
+      const script = `set -euo pipefail\nSTORE_HOST=store.invalid\n${snippet}\nrc=0\nT="$(resolve_shopify_cli_token)" || rc=$?\necho "rc=$rc"\nif [ "$rc" -ne 0 ]; then report_shopify_token_failure "$rc" store-a; fi\n`;
+      const res = spawnSync('bash', ['-c', script], {
+        encoding: 'utf-8',
+        env: { PATH: `${bin}:${process.env.PATH}`, GITHUB_STEP_SUMMARY: summary, ...env },
+      });
+      return { out: res.stdout + res.stderr, summary: readFileSync(summary, 'utf-8') };
+    }
+
+    it('does not use curl -f and keeps every copy of the helpers identical', () => {
+      const dir = setup();
+      try {
+        const files = scaffoldAll(dir);
+        const all = [];
+        for (const [name, content] of Object.entries(files)) {
+          assert.ok(!/curl\s[^\n]*-f\s[^\n]*oauth\/access_token/.test(content), `${name}: token request must not use curl -f`);
+          assert.match(content, /-w '%\{http_code\}' -X POST "https:\/\/\$\{STORE_HOST\}\/admin\/oauth\/access_token"/);
+          assert.match(content, /oauth\/access_token" \\\n\s+-H "Content-Type: application\/x-www-form-urlencoded" \\\n\s+-H "Accept: application\/json" \\/);
+          assert.ok(!/^\s*set -x/m.test(content), `${name}: no set -x`);
+          const snippets = extractTokenHelpers(content);
+          assert.ok(snippets.length >= 1, `${name}: has token helpers`);
+          all.push(...snippets);
+        }
+        assert.ok(all.every((s) => s === all[0]), 'all copies of the token helpers are the same');
+      } finally {
+        teardown();
+      }
+    });
+
+    it('prints HTTP status and redacted Shopify error body when the request is refused', () => {
+      const dir = setup();
+      try {
+        const [snippet] = extractTokenHelpers(scaffoldAll(dir)['reusable-cleanup-themes.yml']);
+        const { out, summary } = runHelpers(dir, snippet, {
+          SHOP_CLIENT_ID: 'cid-123',
+          SHOP_CLIENT_SECRET: 'secret-xyz',
+          FAKE_CODE: '400',
+          FAKE_BODY:
+            '{"error":"invalid_client","error_description":"bad secret-xyz","access_token":"tok-leak","refresh_token":"ref-leak"}',
+        });
+        assert.match(out, /rc=1/);
+        assert.match(out, /Shopify refused the client-credentials token request \(HTTP 400\)/);
+        assert.match(out, /Shopify error body: .*invalid_client/);
+        assert.ok(!/Missing Shopify auth/.test(out), 'refused request is not reported as missing auth');
+        for (const leak of ['secret-xyz', 'cid-123', 'tok-leak', 'ref-leak']) {
+          assert.ok(!out.includes(leak), `log must not contain ${leak}`);
+          assert.ok(!summary.includes(leak), `summary must not contain ${leak}`);
+        }
+        assert.match(summary, /HTTP 400/);
+        assert.match(summary, /invalid_client/);
+      } finally {
+        teardown();
+      }
+    });
+
+    it('cuts the error body to about 500 characters', () => {
+      const dir = setup();
+      try {
+        const [snippet] = extractTokenHelpers(scaffoldAll(dir)['pr-update.yml']);
+        const { out } = runHelpers(dir, snippet, {
+          SHOP_CLIENT_ID: 'fake-client-id-0000',
+          SHOP_CLIENT_SECRET: 'fake-client-secret-0000',
+          FAKE_CODE: '503',
+          FAKE_BODY: 'x'.repeat(5000),
+        });
+        const line = out.split('\n').find((l) => l.startsWith('Shopify error body: '));
+        assert.ok(line, 'error body line printed');
+        assert.ok(line.length <= 'Shopify error body: '.length + 500);
+      } finally {
+        teardown();
+      }
+    });
+
+    it('never prints the body of a successful answer', () => {
+      const dir = setup();
+      try {
+        const [snippet] = extractTokenHelpers(scaffoldAll(dir)['reusable-publish-pr-preview-store.yml']);
+        const ok = runHelpers(dir, snippet, {
+          SHOP_CLIENT_ID: 'fake-client-id-0000',
+          SHOP_CLIENT_SECRET: 'fake-client-secret-0000',
+          FAKE_CODE: '200',
+          FAKE_BODY: '{"access_token":"shpat_secret_token","scope":"write_themes"}',
+        });
+        assert.match(ok.out, /rc=0/);
+        assert.ok(!ok.out.includes('shpat_secret_token'));
+        assert.ok(!ok.out.includes('write_themes'));
+        assert.strictEqual(ok.summary, '');
+
+        const noToken = runHelpers(dir, snippet, {
+          SHOP_CLIENT_ID: 'fake-client-id-0000',
+          SHOP_CLIENT_SECRET: 'fake-client-secret-0000',
+          FAKE_CODE: '200',
+          FAKE_BODY: '{"scope":"write_themes","refresh":"private-value"}',
+        });
+        assert.match(noToken.out, /rc=1/);
+        assert.match(noToken.out, /HTTP 200 but without an access_token/);
+        assert.ok(!noToken.out.includes('private-value'));
+        assert.ok(!noToken.summary.includes('private-value'));
+      } finally {
+        teardown();
+      }
+    });
+
+    it('keeps "Missing Shopify auth" only for the case where no credential is set', () => {
+      const dir = setup();
+      try {
+        const [snippet] = extractTokenHelpers(scaffoldAll(dir)['reusable-liquid-profile.yml']);
+        const { out } = runHelpers(dir, snippet, {});
+        assert.match(out, /rc=2/);
+        assert.match(out, /Missing Shopify auth for store-a/);
+      } finally {
+        teardown();
+      }
+    });
+
+    it('sends Accept: application/json on the token request', () => {
+      const dir = setup();
+      try {
+        const [snippet] = extractTokenHelpers(scaffoldAll(dir)['pr-update.yml']);
+        const hdrLog = join(dir, 'headers.log');
+        runHelpers(dir, snippet, {
+          SHOP_CLIENT_ID: 'fake-client-id-0000',
+          SHOP_CLIENT_SECRET: 'fake-client-secret-0000',
+          FAKE_CODE: '200',
+          FAKE_BODY: '{"access_token":"shpat_fake"}',
+          FAKE_HDR_LOG: hdrLog,
+        });
+        const headers = readFileSync(hdrLog, 'utf-8').split('\n');
+        assert.ok(headers.includes('Accept: application/json'), `headers sent: ${headers.join(', ')}`);
+      } finally {
+        teardown();
+      }
+    });
+
+    it('prints error and error_description of a JSON refusal, with the api_key redacted', () => {
+      const dir = setup();
+      try {
+        const [snippet] = extractTokenHelpers(scaffoldAll(dir)['reusable-cleanup-themes.yml']);
+        const { out, summary } = runHelpers(dir, snippet, {
+          SHOP_CLIENT_ID: '0a1b2c3d4e5f60718293a4b5c6d7e8f9',
+          SHOP_CLIENT_SECRET: 'fake-client-secret-0000',
+          FAKE_CODE: '400',
+          FAKE_REQID: 'fake-req-1234',
+          FAKE_BODY:
+            '{"error":"application_cannot_be_found","error_description":"Could not find Shopify API application with api_key 0a1b2c3d4e5f60718293a4b5c6d7e8f9"}',
+        });
+        assert.match(out, /"error":"application_cannot_be_found"/);
+        assert.match(out, /"error_description":"Could not find Shopify API application with api_key \[REDACTED\]"/);
+        assert.ok(!out.includes('0a1b2c3d4e5f60718293a4b5c6d7e8f9'));
+        assert.ok(!summary.includes('0a1b2c3d4e5f60718293a4b5c6d7e8f9'));
+        assert.match(out, /Shopify x-request-id: fake-req-1234/);
+        assert.match(summary, /Shopify x-request-id: fake-req-1234/);
+        // Only x-request-id is taken from the response headers.
+        assert.ok(!out.includes('cookie-value') && !out.includes('content-type'));
+      } finally {
+        teardown();
+      }
+    });
+
+    it('turns an HTML refusal into text so the message after a long <style> block survives', () => {
+      const dir = setup();
+      try {
+        const [snippet] = extractTokenHelpers(scaffoldAll(dir)['reusable-publish-pr-preview-store.yml']);
+        const css = Array.from({ length: 60 }, (_, i) => `.rule-${i} { color: #333; margin: 0 auto; }`).join('\n');
+        assert.ok(css.length > 500);
+        const html = [
+          '<!DOCTYPE html>',
+          '<html lang="en"><head><meta charset="utf-8">',
+          '<title>400 - Oauth error application_cannot_be_found</title>',
+          `<style type="text/css">\n${css}\n</style>`,
+          '<script>window.fakeTracking = "<b>not a tag</b>";</script>',
+          '</head><body><h1>Oauth error application_cannot_be_found</h1>',
+          '<p>What happened? Could not find Shopify API application with api_key fake-client-id-0000</p>',
+          '<p>Request ID: fake-req-5678</p>',
+          '</body></html>',
+        ].join('\n');
+        const { out, summary } = runHelpers(dir, snippet, {
+          SHOP_CLIENT_ID: 'fake-client-id-0000',
+          SHOP_CLIENT_SECRET: 'fake-client-secret-0000',
+          FAKE_CODE: '400',
+          FAKE_BODY: html,
+        });
+        const line = out.split('\n').find((l) => l.startsWith('Shopify error body: '));
+        assert.ok(line, 'error body line printed');
+        assert.match(line, /400 - Oauth error application_cannot_be_found/);
+        assert.match(line, /What happened\? Could not find Shopify API application with api_key \[REDACTED\]/);
+        assert.match(line, /Request ID: fake-req-5678/);
+        assert.ok(!/color|margin|rule-|fakeTracking|<[a-z]/i.test(line), `no CSS, script or tags: ${line}`);
+        assert.ok(!out.includes('fake-client-id-0000') && !summary.includes('fake-client-id-0000'));
+        assert.match(summary, /What happened\?/);
+      } finally {
+        teardown();
+      }
+    });
+
+    it('cleanup reports a refused token request as an error, not as skipped', () => {
+      const dir = setup();
+      try {
+        const cleanup = scaffoldAll(dir)['reusable-cleanup-themes.yml'];
+        assert.match(cleanup, /skipped_reason=token_request_failed/);
+        assert.match(cleanup, /- \*\*Error\*\*: Shopify token request failed/);
+        assert.match(cleanup, /if \[ "\$TOKEN_RC" -eq 2 \]; then\n\s+echo "Missing Shopify secrets; skipping theme cleanup/);
       } finally {
         teardown();
       }
