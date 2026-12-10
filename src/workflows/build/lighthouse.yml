@@ -60,9 +60,7 @@ jobs:
           fi
 
   lighthouse-ci:
-    # Always GitHub-hosted: shopify/lighthouse-ci-action is a Docker action and
-    # the self-hosted CLIMAYBE_RUNNER has no Docker.
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     needs: [lighthouse-gate]
     if: needs.lighthouse-gate.outputs.run_lighthouse == 'true'
     steps:
