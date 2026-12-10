@@ -1,4 +1,4 @@
-# CI: run tests and validate conventional commits on every PR and push to main.
+# CI: run tests and validate conventional commits on every PR (into main or staging) and push to main.
 name: CI
 
 concurrency:
@@ -9,11 +9,11 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, staging]
 
 jobs:
   changes:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     outputs:
       code: ${{ steps.filter.outputs.code }}
     steps:
@@ -34,7 +34,7 @@ jobs:
     name: Test
     needs: [changes]
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     strategy:
       matrix:
         node: ['20', '22']
@@ -56,7 +56,7 @@ jobs:
   commitlint:
     name: Commit messages
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v7
         with:
