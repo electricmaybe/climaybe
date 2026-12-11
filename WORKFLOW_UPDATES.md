@@ -4,6 +4,13 @@
 
 ---
 
+## Linear status sync writes as the OpenBot app (EM-4534)
+
+- `linear-status-sync.yml` accepts two new optional secrets: `LINEAR_OPENBOT_CLIENT_ID` and `LINEAR_OPENBOT_CLIENT_SECRET`. With both set, a client repo's Linear moves show the OpenBot app instead of a person. The `sync` job mints one OAuth `client_credentials` token per run (scope exactly `read,write`), masks it, reads `viewer { id app }` and continues only when `app` is `true` (a person's account is refused), and sends it as `Bearer`.
+- **Nothing changes until both secrets are set.** With one or none, the job uses `LINEAR_API_KEY` exactly as before. A failed mint or refused viewer check writes nothing, never falls back to the personal key, and shows one `::warning::`; the job still succeeds. Unreachable issues (e.g. "Entity not found" for a team the app cannot access) are a warning each; the others still move.
+- A client repo gets this with `climaybe update` (refreshes the workflow). Set the secrets with `climaybe update:linear-key` (both optional; values never printed or written to config).
+- Covered by `tests/workflows/linear-status-sync.test.js` (runs the workflow's gate and Node step against a mocked Linear).
+
 ## Self-hosted runner via `CLIMAYBE_RUNNER`
 
 - Every generated job now uses `runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}`. With the repository variable unset, nothing changes: jobs run on `ubuntu-latest`.
@@ -66,7 +73,7 @@ When skipped, path-filter publish/comment jobs do not run; job summary records t
 
 ## Linear issue status sync
 
-Optional `linear-status-sync.yml` (scaffolded when `linear_workflows` is true) updates Linear issues from pushes to `staging`, `main`, `staging-*`, and `live-*`. Mapping (overridable via `linear_statuses`): exact `staging` → `Staged @staging`; `staging-*` or multi-store `main` → literal `Staged @staging-<alias>`; `live-*` or single-store `main` → `Done`. Covers store-alias hops Linear’s native git automations cannot see. Secret: `LINEAR_API_KEY` (never stored in config). Command: `climaybe update:linear-key`.
+Optional `linear-status-sync.yml` (scaffolded when `linear_workflows` is true) updates Linear issues from pushes to `staging`, `main`, `staging-*`, and `live-*`. Mapping (overridable via `linear_statuses`): exact `staging` → `Staged @staging`; `staging-*` or multi-store `main` → literal `Staged @staging-<alias>`; `live-*` or single-store `main` → `Done`. Covers store-alias hops Linear’s native git automations cannot see. Secret: `LINEAR_API_KEY`, or both `LINEAR_OPENBOT_CLIENT_ID` + `LINEAR_OPENBOT_CLIENT_SECRET` to write as the OpenBot app (never stored in config). Command: `climaybe update:linear-key`.
 
 ## Orphan script asset cleanup
 
