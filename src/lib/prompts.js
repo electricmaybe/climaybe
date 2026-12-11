@@ -254,6 +254,26 @@ export async function promptLinearApiKey() {
 }
 
 /**
+ * Hidden prompts for the OpenBot app OAuth client (LINEAR_OPENBOT_CLIENT_ID /
+ * LINEAR_OPENBOT_CLIENT_SECRET). Both optional; blank skips. Never logs a value.
+ * @returns {Promise<{ clientId: string | null, clientSecret: string | null }>}
+ */
+export async function promptLinearOpenbotCredentials() {
+  const clean = (value) => (typeof value === 'string' && value.trim() ? value.trim() : null);
+  const { clientId } = await prompts({
+    type: 'password',
+    name: 'clientId',
+    message: 'LINEAR_OPENBOT_CLIENT_ID (optional — leave blank to skip)',
+  });
+  const { clientSecret } = await prompts({
+    type: 'password',
+    name: 'clientSecret',
+    message: 'LINEAR_OPENBOT_CLIENT_SECRET (optional — leave blank to skip)',
+  });
+  return { clientId: clean(clientId), clientSecret: clean(clientSecret) };
+}
+
+/**
  * Ask whether Lighthouse CI should run as part of the build pipeline.
  * Only meaningful when build workflows are enabled (Lighthouse runs after the build).
  */
