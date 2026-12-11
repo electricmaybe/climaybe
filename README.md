@@ -190,7 +190,7 @@ npx climaybe check --write-baseline   # deterministic, sorted baseline JSON
 
 ### `climaybe update:linear-key` / `climaybe theme update:linear-key`
 
-Set or rotate the GitHub secret `LINEAR_API_KEY` (or GitLab CI/CD variable) and enable Linear issue status sync. Hyphen form `update-linear-key` works as an alias. This is a one-shot command: it does not re-run the rest of init.
+Set or rotate the GitHub secret `LINEAR_API_KEY` (or GitLab CI/CD variable), optionally the OpenBot app secrets `LINEAR_OPENBOT_CLIENT_ID` + `LINEAR_OPENBOT_CLIENT_SECRET`, and enable Linear issue status sync. Hyphen form `update-linear-key` works as an alias. This is a one-shot command: it does not re-run the rest of init.
 
 ```bash
 npx climaybe update:linear-key
@@ -198,9 +198,10 @@ npx climaybe update:linear-key --team VOL
 ```
 
 - Prompts (hidden) for a Linear personal API key; leave blank to skip uploading the secret
+- Then prompts (hidden, optional) for `LINEAR_OPENBOT_CLIENT_ID` and `LINEAR_OPENBOT_CLIENT_SECRET`; leave blank to keep writing with the personal key
 - Optionally updates `linear_team` in `climaybe.config.json` (or pass `--team`)
 - Sets `linear_workflows: true` and scaffolds `.github/workflows/linear-status-sync.yml`
-- Never prints or writes the key to git/config
+- Never prints or writes a key or secret to git/config
 
 Get a key at [Linear → Settings → Account → Security & access → Personal API keys](https://linear.app/settings/account/security).
 
@@ -391,15 +392,17 @@ Linear’s native git automations do not fire on climaybe’s second hop: `main-
 | `live-<alias>` | `Done` |
 | `main` in single-store | `Done` (main is production) |
 
-Status names are overridable via `linear_statuses` in `climaybe.config.json`. Issues are never moved backward (for example `Done` will not return to a Staged state). Loop commits (`[skip-store-sync]`, `[stores-to-root]`, `[root-to-stores]`, `[hotfix-backport]`, `chore(release)`) are skipped. If `LINEAR_API_KEY` is missing, the job succeeds as a no-op. Linear API errors fail per issue only; the GitHub job still succeeds.
+Status names are overridable via `linear_statuses` in `climaybe.config.json`. Issues are never moved backward (for example `Done` will not return to a Staged state). Loop commits (`[skip-store-sync]`, `[stores-to-root]`, `[root-to-stores]`, `[hotfix-backport]`, `chore(release)`) are skipped. If no Linear credentials are set, the job succeeds as a no-op. Linear problems never fail the GitHub job: a failed app token, a refused viewer check or an unreachable issue shows as one `::warning::`, and the other issues still move.
+
+**Who writes to Linear.** When both secrets `LINEAR_OPENBOT_CLIENT_ID` and `LINEAR_OPENBOT_CLIENT_SECRET` are set, the job writes as the OpenBot app: it mints one OAuth `client_credentials` token per run (scope `read,write`), masks it in the log and sends it as `Bearer`. If the token cannot be minted, or its viewer is a person's account, nothing is written and the job does **not** fall back to `LINEAR_API_KEY`. If only one of the two is set, or neither, the personal `LINEAR_API_KEY` is used exactly as before. The app can only reach Linear teams it has access to; other issues answer "Entity not found" and are reported as a warning.
 
 Configure Linear team workflow **regexes** in the Linear UI as usual; this Action only covers the store-alias hops Linear cannot see.
 
 | Workflow | Trigger | What it does |
 |----------|---------|-------------|
-| `linear-status-sync.yml` | Push to `staging`, `main`, `staging-*`, `live-*` | Gate on `LINEAR_API_KEY`, scan `git log` (+ associated PR titles) for Linear IDs, `issueUpdate` to the mapped workflow state |
+| `linear-status-sync.yml` | Push to `staging`, `main`, `staging-*`, `live-*` | Gate on `LINEAR_OPENBOT_CLIENT_ID` + `LINEAR_OPENBOT_CLIENT_SECRET` or `LINEAR_API_KEY`, scan `git log` (+ associated PR titles) for Linear IDs, `issueUpdate` to the mapped workflow state |
 
-Requires secret `LINEAR_API_KEY` (Linear personal API key). Do not store the key in `climaybe.config.json`.
+Requires secret `LINEAR_API_KEY` (Linear personal API key), or both `LINEAR_OPENBOT_CLIENT_ID` and `LINEAR_OPENBOT_CLIENT_SECRET` (OpenBot app). Do not store any of them in `climaybe.config.json`.
 
 ### Store QA (optional)
 
@@ -608,6 +611,8 @@ Add the following secrets to your GitHub repository (or use **GitLab CI/CD varia
 |--------|----------|-------------|
 | `GEMINI_API_KEY` | Optional | Google Gemini API key for AI-generated release notes fallback |
 | `LINEAR_API_KEY` | Optional* | Linear personal API key for issue status sync (needed when `linear_workflows` is enabled). Create one at Linear → Settings → Account → Security & access → Personal API keys. Rotate with `climaybe update:linear-key`. |
+| `LINEAR_OPENBOT_CLIENT_ID` | Optional | OpenBot app OAuth client ID. With `LINEAR_OPENBOT_CLIENT_SECRET`, status sync writes as the app instead of the personal key. Set with `climaybe update:linear-key`. |
+| `LINEAR_OPENBOT_CLIENT_SECRET` | Optional | OpenBot app OAuth client secret. Used only when `LINEAR_OPENBOT_CLIENT_ID` is set too. |
 | `SHOPIFY_STORE_URL` | Set from config | Store URL is set automatically from the store domain(s) you add during init (no prompt). |
 | `SHOPIFY_THEME_ACCESS_TOKEN` | Optional* | Legacy Theme Access password for preview (prefer `SHOP_CLIENT_ID` / `SHOP_CLIENT_SECRET`) |
 | `SHOP_CLIENT_ID` | Optional* | Dev Dashboard / agency app client ID for **preview + Lighthouse** (with `SHOP_CLIENT_SECRET`) |

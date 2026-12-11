@@ -37,6 +37,24 @@ export const SECRET_DEFINITIONS = [
       'Linear → Settings → Account → Security & access → Personal API keys: https://linear.app/settings/account/security',
   },
   {
+    name: 'LINEAR_OPENBOT_CLIENT_ID',
+    required: false,
+    condition: 'linear',
+    description:
+      'OpenBot app OAuth client ID — with LINEAR_OPENBOT_CLIENT_SECRET, Linear status sync writes as the app instead of LINEAR_API_KEY',
+    whereToGet:
+      'Linear → Settings → API → OAuth applications → OpenBot (client ID). Leave blank to keep using LINEAR_API_KEY.',
+  },
+  {
+    name: 'LINEAR_OPENBOT_CLIENT_SECRET',
+    required: false,
+    condition: 'linear',
+    description:
+      'OpenBot app OAuth client secret — used only together with LINEAR_OPENBOT_CLIENT_ID; both must be set',
+    whereToGet:
+      'Linear → Settings → API → OAuth applications → OpenBot (client secret). Leave blank to keep using LINEAR_API_KEY.',
+  },
+  {
     name: 'SHOPIFY_STORE_URL',
     required: false,
     condition: 'preview_or_build',

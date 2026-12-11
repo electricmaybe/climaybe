@@ -6,7 +6,7 @@ Full workflow and versioning specification for climaybe. For a quick overview, s
 
 - **Theme CI/CD** (workflows, stores, branches): `climaybe theme <command>` or the same command at the top level (e.g. `climaybe init` = `climaybe theme init`).
 - **App repos**: `climaybe app init` sets `config.project_type: "app"` and optional commitlint/Cursor only; theme workflows and store commands are disabled when `project_type` is `app`.
-- **Shared**: `climaybe setup-commitlint`, `climaybe add-cursor` (top level only). Theme also has `climaybe update:linear-key` (alias `update-linear-key`) to set `LINEAR_API_KEY` and enable Linear status sync, and `climaybe update:runner` (alias `update-runner`) to set or clear the `CLIMAYBE_RUNNER` repository variable (see [Actions runner](#actions-runner-climaybe_runner)).
+- **Shared**: `climaybe setup-commitlint`, `climaybe add-cursor` (top level only). Theme also has `climaybe update:linear-key` (alias `update-linear-key`) to set `LINEAR_API_KEY` (and optionally `LINEAR_OPENBOT_CLIENT_ID` + `LINEAR_OPENBOT_CLIENT_SECRET`) and enable Linear status sync, and `climaybe update:runner` (alias `update-runner`) to set or clear the `CLIMAYBE_RUNNER` repository variable (see [Actions runner](#actions-runner-climaybe_runner)).
 - **Coding-agent harness (themes)**: `climaybe harness` / `climaybe theme harness` scaffolds `AGENTS.md`, `init.sh`, and session state (never overwrites existing files). Generated `init.sh` is token-cheap by default (lockfile stamp skip, quiet install/check/test; `--verbose` for full logs). `climaybe check` / `climaybe theme check` runs Theme Check against `docs/harness/theme-check-baseline.json` and fails only on **new** errors (`--write-baseline` refreshes the baseline; `--quiet` prints a one-line summary for agents). Config keys: `harness`, optional `base_branch` (default `staging`), optional `dev_store`.
 
 ## Versioning
@@ -50,13 +50,15 @@ Required secrets: `SHOPIFY_STORE_URL` and Shopify auth (`SHOP_CLIENT_ID`+`SHOP_C
 
 When enabled (`linear_workflows: true`), `linear-status-sync.yml` runs on pushes to `staging`, `main`, `staging-*`, and `live-*` (excluding climaybe loop commits). It:
 
-1. **Skips** when `LINEAR_API_KEY` is missing (success, no failure).
+1. **Skips** when neither both `LINEAR_OPENBOT_CLIENT_ID` + `LINEAR_OPENBOT_CLIENT_SECRET` nor `LINEAR_API_KEY` is set (success, no failure).
 2. **Reads** `climaybe.config.json` for store count (single vs multi), optional `linear_team`, and optional `linear_statuses` (defaults: `Staged @staging`, literal `Staged @staging-<alias>`, `Done`).
 3. **Scans** `git log ${{ github.event.before }}..${{ github.sha }}` (new branches fall back to recent commits on the SHA) plus associated PR titles for Linear IDs (`\b[A-Z]{2,10}-\d+\b`).
 4. **Maps** the branch to a Linear workflow state: exact `staging` → staging status; `staging-*` or multi-store `main` → store status; `live-*` or single-store `main` → live status (`Done`).
-5. **Updates** each issue via Linear GraphQL (`issue` lookup + `issueUpdate`). Never moves backward (`Done` stays `Done`). Soft-fails per issue.
+5. **Updates** each issue via Linear GraphQL (`issue` lookup + `issueUpdate`). Never moves backward (`Done` stays `Done`). Soft-fails per issue with one `::warning::` per unreachable issue; the job still succeeds.
 
-Linear team workflow regexes remain configured in the Linear UI. This Action covers store-alias hops Linear’s native git automations cannot see (`main-to-staging-stores` and generic live deploy PRs). Do not store the API key in git or `climaybe.config.json`. Set or rotate it with `climaybe update:linear-key`.
+**Auth.** Both `LINEAR_OPENBOT_CLIENT_ID` and `LINEAR_OPENBOT_CLIENT_SECRET` set (non-empty) → the `sync` job's Node step mints one OAuth `client_credentials` token on `https://api.linear.app/oauth/token` with scope exactly `read,write` (another scope set would revoke the app tokens other services use), masks it with `::add-mask::`, reads `viewer { id app }` and continues only when `app` is `true` (any person's account, or a missing field, is refused with the warning "the Linear token is not an app token"), then sends the token as `Bearer`. The token never leaves the step (no job output, file or `$GITHUB_OUTPUT`). A failed mint or refused viewer writes nothing, logs one `::warning::` and never falls back to `LINEAR_API_KEY`. Otherwise (one or none of the two set) the personal `LINEAR_API_KEY` is sent as before, without `Bearer`. The app only reaches teams it has access to; other teams answer "Entity not found".
+
+Linear team workflow regexes remain configured in the Linear UI. This Action covers store-alias hops Linear’s native git automations cannot see (`main-to-staging-stores` and generic live deploy PRs). Do not store the API key or the OpenBot secrets in git or `climaybe.config.json`. Set or rotate them with `climaybe update:linear-key`.
 
 ## Store QA (optional)
 
@@ -181,7 +183,7 @@ When the implementation changes, update the external “CI/CD – Developer Comm
 | **Yapılacaklar – komut** | Use `climaybe add-store` (not “setup add-store”). |
 | **Yapılacaklar – prompt** | Optional: “Store URL” and “Alias” as prompt labels; alias default from subdomain. |
 | **Yapılacaklar – workflow/store list** | main-to-staging-<store> uses `climaybe.config.json` `stores` for matrix; other workflows derive alias from branch name. New store = config update + `climaybe add-store` (branch + dir creation). |
-| **Linear status sync** | Optional `linear-status-sync.yml` moves Linear issues on staging / store / live pushes. Status names default to `Staged @staging`, literal `Staged @staging-<alias>`, and `Done`. Secret `LINEAR_API_KEY` is not stored in config. Linear UI regexes still apply for the first hop; this Action covers store-alias hops. |
+| **Linear status sync** | Optional `linear-status-sync.yml` moves Linear issues on staging / store / live pushes. Status names default to `Staged @staging`, literal `Staged @staging-<alias>`, and `Done`. Secret `LINEAR_API_KEY` (or OpenBot app secrets `LINEAR_OPENBOT_CLIENT_ID` + `LINEAR_OPENBOT_CLIENT_SECRET`) is not stored in config. Linear UI regexes still apply for the first hop; this Action covers store-alias hops. |
 | **Lighthouse auth** | Prefer Dev Dashboard `SHOP_CLIENT_ID` + `SHOP_CLIENT_SECRET` (`read_products`, `write_themes`); legacy `SHOP_ACCESS_TOKEN` only for pre-2026 Admin custom apps; `SHOPIFY_THEME_ACCESS_TOKEN` as the last fallback (handles from `LHCI_PRODUCT_HANDLE` / `LHCI_COLLECTION_HANDLE` or the storefront). |
 | **PR preview themes** | Unpublished themes `climaybe-pr-<n>[-<alias>]` (one per PR and store, updated in place; count against the theme limit and show in the admin theme list); `/redeploy` comment to push again; prefer same client credentials as Lighthouse. |
 | **Coding-agent harness** | Optional `climaybe harness` / `climaybe check`; config `harness`, `base_branch`, `dev_store`. Never overwrite existing harness files. Theme Check baseline at `docs/harness/theme-check-baseline.json`. |

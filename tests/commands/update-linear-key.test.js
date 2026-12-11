@@ -36,7 +36,7 @@ describe('update:linear-key command', () => {
   it('enables linear_workflows, writes team, and scaffolds the workflow without storing the key', async () => {
     setup();
     try {
-      prompts.inject([true, 'vol', 'lin_api_should_not_be_written']);
+      prompts.inject([true, 'vol', 'lin_api_should_not_be_written', '', '']);
       await updateLinearKeyCommand();
 
       const config = readConfig(cwd);
@@ -56,7 +56,7 @@ describe('update:linear-key command', () => {
   it('accepts --team without prompting to change it', async () => {
     setup();
     try {
-      prompts.inject(['']);
+      prompts.inject(['', '', '']);
       await updateLinearKeyCommand({ team: 'ENG' });
       const config = readConfig(cwd);
       assert.strictEqual(config.linear_team, 'ENG');
@@ -64,6 +64,47 @@ describe('update:linear-key command', () => {
     } finally {
       teardown();
     }
+  });
+
+  it('offers the OpenBot client secrets and never writes or prints them', async () => {
+    setup();
+    const logs = [];
+    const origLog = console.log;
+    console.log = (...args) => logs.push(args.join(' '));
+    try {
+      prompts.inject(['lin_api_secret_value', 'openbot_id_secret_value', 'openbot_secret_secret_value']);
+      await updateLinearKeyCommand({ team: 'EM' });
+    } finally {
+      console.log = origLog;
+    }
+    try {
+      const raw = readFileSync(join(cwd, 'climaybe.config.json'), 'utf-8');
+      const out = logs.join('\n');
+      for (const value of ['lin_api_secret_value', 'openbot_id_secret_value', 'openbot_secret_secret_value']) {
+        assert.ok(!raw.includes(value), `${value} must not be in config`);
+        assert.ok(!out.includes(value), `${value} must not be printed`);
+      }
+      assert.match(out, /LINEAR_OPENBOT_CLIENT_ID/);
+      assert.match(out, /LINEAR_OPENBOT_CLIENT_SECRET/);
+      assert.match(out, /LINEAR_API_KEY/);
+    } finally {
+      teardown();
+    }
+  });
+
+  it('warns when only one OpenBot value is entered', async () => {
+    setup();
+    const logs = [];
+    const origLog = console.log;
+    console.log = (...args) => logs.push(args.join(' '));
+    try {
+      prompts.inject(['', 'openbot_id_only', '']);
+      await updateLinearKeyCommand({ team: 'EM' });
+    } finally {
+      console.log = origLog;
+      teardown();
+    }
+    assert.match(logs.join('\n'), /keeps using LINEAR_API_KEY until both are set/);
   });
 
   it('refuses to run on app projects', async () => {

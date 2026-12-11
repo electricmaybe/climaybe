@@ -11,8 +11,18 @@
 #   main (single-store)          → Done   (main is production)
 #
 # Keep mapping in sync with src/lib/linear-status.js.
-# LINEAR_API_KEY is never logged. Missing secret → skip (success).
-# Linear API blips fail per issue only; the job still succeeds.
+#
+# Auth (EM-4534):
+#   LINEAR_OPENBOT_CLIENT_ID + LINEAR_OPENBOT_CLIENT_SECRET both set → write as
+#     the OpenBot app: one OAuth client_credentials token per run (scope
+#     exactly read,write), sent as Bearer, masked in the log, kept in memory.
+#     Its viewer must be an app (viewer.app === true); a person's account is
+#     refused. A failed mint or viewer check writes nothing and never falls
+#     back to LINEAR_API_KEY.
+#   Otherwise → LINEAR_API_KEY (personal key) exactly as before.
+#   Nothing set → skip (success).
+# Secrets and the token are never logged. Linear problems never fail the job;
+# they show as one ::warning:: (mint, viewer check, unreachable issue).
 
 name: Linear Status Sync
 
@@ -41,15 +51,20 @@ jobs:
       should_run: ${{ steps.check.outputs.should_run }}
     env:
       LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+      LINEAR_OPENBOT_CLIENT_ID: ${{ secrets.LINEAR_OPENBOT_CLIENT_ID }}
+      LINEAR_OPENBOT_CLIENT_SECRET: ${{ secrets.LINEAR_OPENBOT_CLIENT_SECRET }}
     steps:
       - name: Check if Linear sync should run
         id: check
         run: |
-          if [ -z "$LINEAR_API_KEY" ]; then
-            echo "should_run=false" >> "$GITHUB_OUTPUT"
-            echo "Linear status sync skipped: LINEAR_API_KEY is not set."
-          else
+          if [ -n "$LINEAR_OPENBOT_CLIENT_ID" ] && [ -n "$LINEAR_OPENBOT_CLIENT_SECRET" ]; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
+            echo "Linear status sync will write as the OpenBot app."
+          elif [ -n "$LINEAR_API_KEY" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            echo "Linear status sync skipped: neither LINEAR_OPENBOT_CLIENT_ID + LINEAR_OPENBOT_CLIENT_SECRET nor LINEAR_API_KEY is set."
           fi
 
   sync:
@@ -58,6 +73,8 @@ jobs:
     runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     env:
       LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+      LINEAR_OPENBOT_CLIENT_ID: ${{ secrets.LINEAR_OPENBOT_CLIENT_ID }}
+      LINEAR_OPENBOT_CLIENT_SECRET: ${{ secrets.LINEAR_OPENBOT_CLIENT_SECRET }}
       BRANCH: ${{ github.ref_name }}
       BEFORE_SHA: ${{ github.event.before }}
       HEAD_SHA: ${{ github.sha }}
@@ -155,11 +172,105 @@ jobs:
             return unique.filter((id) => id.startsWith(prefix));
           }
 
+          const LINEAR_GRAPHQL_URL = 'https://api.linear.app/graphql';
+          const LINEAR_OAUTH_TOKEN_URL = 'https://api.linear.app/oauth/token';
+          // Exactly read,write: another scope set revokes the app tokens other services use.
+          const LINEAR_APP_TOKEN_SCOPE = 'read,write';
+
+          function warn(message) {
+            console.log(`::warning title=Linear status sync::${String(message).replace(/\r?\n/g, ' ')}`);
+          }
+
+          function appCredentials() {
+            const clientId = String(process.env.LINEAR_OPENBOT_CLIENT_ID || '').trim();
+            const clientSecret = String(process.env.LINEAR_OPENBOT_CLIENT_SECRET || '').trim();
+            if (!clientId || !clientSecret) return null;
+            return { clientId, clientSecret };
+          }
+
+          // Mints one app token for this run. Never logs, stores or returns
+          // anything but the Authorization header value.
+          async function mintAppAuthorization(creds) {
+            let res;
+            try {
+              res = await fetch(LINEAR_OAUTH_TOKEN_URL, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: new URLSearchParams({
+                  grant_type: 'client_credentials',
+                  client_id: creds.clientId,
+                  client_secret: creds.clientSecret,
+                  scope: LINEAR_APP_TOKEN_SCOPE,
+                }).toString(),
+              });
+            } catch {
+              throw new Error('Linear app token request failed (network error)');
+            }
+            if (!res.ok) {
+              // Status only: the body may echo request fields.
+              throw new Error(`Linear app token request failed (HTTP ${res.status})`);
+            }
+            const json = await res.json().catch(() => null);
+            const token = json && typeof json.access_token === 'string' ? json.access_token.trim() : '';
+            if (!token) throw new Error('Linear app token response had no access_token');
+            console.log(`::add-mask::${token}`);
+            const authorization = `Bearer ${token}`;
+
+            // The token must act as an app (User.app === true), never as a person.
+            let viewer = null;
+            let viewerStatus = 0;
+            try {
+              const res = await fetch(LINEAR_GRAPHQL_URL, {
+                method: 'POST',
+                headers: { Authorization: authorization, 'Content-Type': 'application/json' },
+                body: JSON.stringify({ query: 'query { viewer { id app } }' }),
+              });
+              viewerStatus = res.status;
+              const body = await res.json().catch(() => null);
+              const v = res.ok && body && body.data && body.data.viewer;
+              viewer = v && typeof v.id === 'string' && v.id ? v : null;
+            } catch {
+              viewer = null;
+            }
+            if (!viewer) {
+              throw new Error(`Linear app token viewer check failed (HTTP ${viewerStatus || 'network error'})`);
+            }
+            if (viewer.app !== true) {
+              throw new Error('Refusing to write: the Linear token is not an app token');
+            }
+            return authorization;
+          }
+
+          // Authorization header for this run, or null (with one warning) when
+          // nothing may be written. The personal key is used only when the app
+          // credentials are not both set — never as a fallback for a failed mint.
+          async function resolveAuthorization() {
+            const creds = appCredentials();
+            if (creds) {
+              try {
+                const authorization = await mintAppAuthorization(creds);
+                console.log('Writing to Linear as the OpenBot app.');
+                return authorization;
+              } catch (err) {
+                warn(`${err && err.message ? err.message : 'Linear app token failed'}. No Linear issue was updated.`);
+                return null;
+              }
+            }
+            const key = process.env.LINEAR_API_KEY;
+            if (!key) {
+              console.log('Linear status sync skipped: no Linear credentials are set.');
+              return null;
+            }
+            return key;
+          }
+
+          let linearAuthorization = null;
+
           async function linearGraphql(query, variables) {
-            const res = await fetch('https://api.linear.app/graphql', {
+            const res = await fetch(LINEAR_GRAPHQL_URL, {
               method: 'POST',
               headers: {
-                Authorization: process.env.LINEAR_API_KEY,
+                Authorization: linearAuthorization,
                 'Content-Type': 'application/json',
               },
               body: JSON.stringify({ query, variables }),
@@ -226,6 +337,10 @@ jobs:
               return;
             }
 
+            linearAuthorization = await resolveAuthorization();
+            if (!linearAuthorization) return;
+            const asApp = linearAuthorization.startsWith('Bearer ');
+
             console.log(`Updating ${issueIds.length} Linear issue(s) → "${targetName}" on ${branch}`);
 
             const issueQuery = `
@@ -255,7 +370,7 @@ jobs:
                 const data = await linearGraphql(issueQuery, { id: identifier });
                 const issue = data && data.issue;
                 if (!issue) {
-                  console.log(`  ${identifier}: not found, skipping.`);
+                  warn(`${identifier} could not be reached in Linear (not found); skipped.`);
                   continue;
                 }
                 const currentName = issue.state && issue.state.name;
@@ -272,7 +387,12 @@ jobs:
                 await linearGraphql(updateMutation, { id: issue.id, stateId: state.id });
                 console.log(`  ${identifier}: ${currentName} → ${targetName}`);
               } catch (err) {
-                console.log(`  ${identifier}: Linear API error (${err && err.message ? err.message : 'unknown'}), skipping.`);
+                const message = err && err.message ? err.message : 'unknown';
+                const hint =
+                  asApp && /entity not found/i.test(message)
+                    ? ' The OpenBot app may not have access to this team.'
+                    : '';
+                warn(`${identifier} could not be reached in Linear (${message}); skipped.${hint}`);
               }
             }
           })().catch((err) => {
