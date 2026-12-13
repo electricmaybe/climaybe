@@ -29,6 +29,22 @@ describe('github-secrets prompting behavior', () => {
     assert.ok(!without.some((s) => s.name === 'LINEAR_API_KEY'));
     assert.ok(withLinear.some((s) => s.name === 'LINEAR_API_KEY'));
   });
+  it('offers the OpenBot client secrets as optional linear-gated secrets next to LINEAR_API_KEY', () => {
+    for (const name of ['LINEAR_OPENBOT_CLIENT_ID', 'LINEAR_OPENBOT_CLIENT_SECRET']) {
+      const def = SECRET_DEFINITIONS.find((s) => s.name === name);
+      assert.ok(def, name);
+      assert.strictEqual(def.required, false);
+      assert.strictEqual(def.condition, 'linear');
+    }
+    const args = { enablePreviewWorkflows: false, enableBuildWorkflows: false, mode: 'single', stores: [] };
+    const names = getSecretsToPrompt({ ...args, enableLinearWorkflows: true }).map((s) => s.name);
+    for (const name of ['LINEAR_API_KEY', 'LINEAR_OPENBOT_CLIENT_ID', 'LINEAR_OPENBOT_CLIENT_SECRET']) {
+      assert.ok(names.includes(name), name);
+    }
+    const without = getSecretsToPrompt({ ...args, enableLinearWorkflows: false }).map((s) => s.name);
+    assert.ok(!without.some((n) => n.startsWith('LINEAR_')));
+  });
+
   it('marks all single-store init prompts as optional', () => {
     const secrets = getSecretsToPrompt({
       enablePreviewWorkflows: true,
