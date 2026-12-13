@@ -73,6 +73,9 @@ globalThis.fetch = async (url, init = {}) => {
       ] } },
     } } });
   }
+  if (String(url).startsWith('https://api.github.com/') && scenario.pulls) {
+    return json(200, scenario.pulls);
+  }
   throw new Error('unexpected fetch ' + url);
 };
 `;
@@ -101,11 +104,11 @@ let runCount = 0;
  * Run the sync script with the given secrets, commits and Linear state.
  * @returns {{ status: number, stdout: string, requests: object[] }}
  */
-function runSync({ env = {}, commits = 'feat: thing EM-1\n', issues = { 'EM-1': { state: 'In Review' } }, viewer = APP_VIEWER, mintStatus = 0 } = {}) {
+function runSync({ env = {}, commits = 'feat: thing EM-1\n', issues = { 'EM-1': { state: 'In Review' } }, viewer = APP_VIEWER, mintStatus = 0, pulls = null } = {}) {
   runCount += 1;
   const scenarioPath = join(dir, `scenario-${runCount}.json`);
   const logPath = join(dir, `requests-${runCount}.log`);
-  writeFileSync(scenarioPath, JSON.stringify({ issues, viewer, mintStatus, token: APP_TOKEN }));
+  writeFileSync(scenarioPath, JSON.stringify({ issues, viewer, mintStatus, token: APP_TOKEN, pulls }));
   writeFileSync(join(dir, 'commits.txt'), commits);
   writeFileSync(logPath, '');
   const res = spawnSync(process.execPath, ['--require', mockPath, scriptPath], {
@@ -259,6 +262,40 @@ describe('linear-status-sync.yml sync script', () => {
   it('keeps never-backward: Done is not moved back to staging', () => {
     const { requests } = runSync({ env: APP_ENV, issues: { 'EM-1': { state: 'Done' } } });
     assert.strictEqual(updates(requests).length, 0);
+  });
+});
+
+describe('linear-status-sync.yml PR titles of the pushed commit', () => {
+  const GH_ENV = { ...APP_ENV, GH_TOKEN: 'gh-test-token', GITHUB_REPOSITORY: 'owner/repo' };
+  const OPEN_PR = { number: 1, title: 'feat: still open EM-1', state: 'open', merged_at: null };
+  const MERGED_PR = { number: 2, title: 'feat: merged EM-2', state: 'closed', merged_at: '2026-12-13T10:00:00Z' };
+  const ISSUES = { 'EM-1': { state: 'Todo' }, 'EM-2': { state: 'Todo' } };
+  const moved = (requests) => updates(requests).map((r) => JSON.parse(r.body).variables.id);
+
+  function runWithPulls(pulls) {
+    const res = runSync({ env: GH_ENV, commits: 'chore: no issue id here\n', issues: ISSUES, pulls });
+    const gh = res.requests.filter((r) => r.url.startsWith('https://api.github.com/'));
+    assert.deepStrictEqual(gh.map((r) => r.url), ['https://api.github.com/repos/owner/repo/commits/abc123/pulls']);
+    assert.strictEqual(res.status, 0);
+    return res;
+  }
+
+  it('an open PR on the commit gives no issue id', () => {
+    const { requests, stdout } = runWithPulls([OPEN_PR]);
+    assert.deepStrictEqual(moved(requests), []);
+    assert.ok(!requests.some((r) => r.url === 'https://api.linear.app/graphql'), 'Linear is not contacted');
+    assert.match(stdout, /No Linear issue IDs found/);
+  });
+
+  it('a merged PR on the commit gives its issue id', () => {
+    const { requests } = runWithPulls([MERGED_PR]);
+    assert.deepStrictEqual(moved(requests), ['uuid-EM-2']);
+  });
+
+  it('open and merged PR together: only the merged one counts', () => {
+    const { requests } = runWithPulls([OPEN_PR, MERGED_PR]);
+    assert.deepStrictEqual(moved(requests), ['uuid-EM-2']);
+    assert.ok(!requests.some((r) => r.body.includes('"EM-1"')), 'the open PR issue is never looked up');
   });
 });
 
