@@ -301,7 +301,10 @@ jobs:
               });
               if (!res.ok) return [];
               const data = await res.json();
-              return Array.isArray(data) ? data.map((pr) => pr.title).filter(Boolean) : [];
+              // GitHub also lists open PRs that merely contain this commit; only merged PRs count.
+              return Array.isArray(data)
+                ? data.filter((pr) => pr && pr.merged_at).map((pr) => pr.title).filter(Boolean)
+                : [];
             } catch {
               return [];
             }
