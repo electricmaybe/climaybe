@@ -919,6 +919,9 @@ export function pageData(lookHere) {
  * Runs in the browser (serialized into the snippet). Plain DOM, no outside files, no tracking.
  * Starts only when the address ends with #climaybe-look. Outlines are fixed overlays, so the
  * page layout never moves. The only storage is the on/off choice for this tab.
+ * A section without visible size counts as missing (the note shows). Outlines follow the page
+ * (scroll, resize, load, ResizeObserver). Without a path match (e.g. a redirect to a translated
+ * handle) the links with the same ?view= are used, and the note shows only when nothing is visible.
  * @returns {null | { found: Element[], missing: object[], setOn: (on: boolean) => void, isOn: () => boolean }}
  */
 export function lookScript(data, win, doc) {
@@ -955,8 +958,31 @@ export function lookScript(data, win, doc) {
     keys = link.sections || [];
     needs = link.needs || '';
   } else {
-    // Not one of the "Look here" pages (redirect, locale, other handle): use all keys.
-    for (var j = 0; j < data.links.length; j += 1) keys = keys.concat(data.links[j].sections || []);
+    // No path matches (redirect to a translated handle, locale, other page). Prefer the links
+    // with the same non-empty ?view=, else all links. Their keys may belong to another page.
+    var pool = [];
+    if (hereView) {
+      for (var v = 0; v < data.links.length; v += 1) {
+        var lp = String(data.links[v].path);
+        var lq = lp.indexOf('?');
+        if (lq >= 0 && viewOf(lp.slice(lq)) === hereView) pool.push(data.links[v]);
+      }
+    }
+    if (!pool.length) pool = data.links;
+    var seenKey = {};
+    for (var j = 0; j < pool.length; j += 1) {
+      var ks = pool[j].sections || [];
+      for (var jk = 0; jk < ks.length; jk += 1) {
+        var id0 = ks[jk].t + ':' + ks[jk].k;
+        if (seenKey[id0]) continue;
+        seenKey[id0] = true;
+        keys.push(ks[jk]);
+      }
+    }
+    needs = pool[0].needs || '';
+    for (var jn = 1; jn < pool.length; jn += 1) {
+      if ((pool[jn].needs || '') !== needs) needs = '';
+    }
   }
   if (!keys.length) return null;
 
@@ -968,21 +994,25 @@ export function lookScript(data, win, doc) {
     if (s.t === 'group') return !!m && m[1] === 'sections' && m[2] === s.k;
     return !m && id === 'shopify-section-' + s.k;
   };
-  var found = [];
-  var missing = [];
+  // Every section element of the keys (also empty ones), per key. Whether it counts as found
+  // depends on its size, decided again on load and when a size changes.
+  var targets = [];
+  var all = [];
   var seen = {};
   for (var k = 0; k < keys.length; k += 1) {
-    var hit = false;
+    var els = [];
     for (var n = 0; n < sectionEls.length; n += 1) {
       if (!matches(sectionEls[n], keys[k])) continue;
-      hit = true;
+      els.push(sectionEls[n]);
       if (!seen[sectionEls[n].id]) {
         seen[sectionEls[n].id] = true;
-        found.push(sectionEls[n]);
+        all.push(sectionEls[n]);
       }
     }
-    if (!hit) missing.push(keys[k]);
+    targets.push({ key: keys[k], els: els });
   }
+  var found = [];
+  var missing = [];
 
   var store = null;
   try {
@@ -1005,10 +1035,11 @@ export function lookScript(data, win, doc) {
 
   var COLOR = '#c2185b';
   var style = doc.createElement('style');
+  // The ui sits above Shopify's preview bar (fixed at the bottom, 68px, in the top layer).
   style.textContent =
     '.climaybe-look-box{position:fixed;pointer-events:none;box-sizing:border-box;outline:3px solid ' + COLOR + ';outline-offset:-3px;z-index:2147483000}' +
     '.climaybe-look-tag{position:absolute;top:3px;left:3px;background:' + COLOR + ';color:#fff;font:600 12px/1.4 system-ui,sans-serif;padding:2px 6px;border-radius:0 0 4px 0}' +
-    '.climaybe-look-ui{position:fixed;left:8px;right:8px;bottom:8px;z-index:2147483001;display:flex;flex-direction:column;align-items:center;gap:6px;pointer-events:none;font:14px/1.4 system-ui,sans-serif}' +
+    '.climaybe-look-ui{position:fixed;left:8px;right:8px;bottom:calc(80px + env(safe-area-inset-bottom, 0px));z-index:2147483001;display:flex;flex-direction:column;align-items:center;gap:6px;pointer-events:none;font:14px/1.4 system-ui,sans-serif}' +
     '.climaybe-look-note{pointer-events:auto;max-width:420px;background:#fff;color:#111;border:2px solid ' + COLOR + ';border-radius:6px;padding:8px 10px;box-shadow:0 2px 8px rgba(0,0,0,.2)}' +
     '.climaybe-look-btn{pointer-events:auto;min-height:44px;background:#111;color:#fff;border:0;border-radius:22px;padding:8px 16px;font:600 14px/1.2 system-ui,sans-serif;cursor:pointer}' +
     '.climaybe-look-btn:focus-visible{outline:3px solid ' + COLOR + ';outline-offset:2px}' +
@@ -1016,10 +1047,11 @@ export function lookScript(data, win, doc) {
   (doc.head || doc.body).appendChild(style);
 
   var boxes = [];
-  for (var b = 0; b < found.length; b += 1) {
+  for (var b = 0; b < all.length; b += 1) {
     var box = doc.createElement('div');
     box.className = 'climaybe-look-box';
     box.setAttribute('aria-hidden', 'true');
+    box.hidden = true;
     var tag = doc.createElement('span');
     tag.className = 'climaybe-look-tag';
     tag.textContent = 'Changed';
@@ -1030,29 +1062,53 @@ export function lookScript(data, win, doc) {
 
   var ui = doc.createElement('div');
   ui.className = 'climaybe-look-ui';
-  var note = null;
-  if (missing.length) {
-    note = doc.createElement('p');
-    note.className = 'climaybe-look-note';
-    note.setAttribute('role', 'status');
-    note.textContent = needs ? NOTE + ' ' + needs : NOTE;
-    ui.appendChild(note);
-  }
+  var note = doc.createElement('p');
+  note.className = 'climaybe-look-note';
+  note.setAttribute('role', 'status');
+  note.textContent = needs ? NOTE + ' ' + needs : NOTE;
+  note.hidden = true;
+  ui.appendChild(note);
   var btn = doc.createElement('button');
   btn.type = 'button';
   btn.className = 'climaybe-look-btn';
   ui.appendChild(btn);
   doc.body.appendChild(ui);
 
-  var place = function () {
-    for (var x = 0; x < boxes.length; x += 1) {
-      var r = found[x].getBoundingClientRect();
-      var s = boxes[x].style;
-      s.top = r.top + 'px';
-      s.left = r.left + 'px';
-      s.width = r.width + 'px';
-      s.height = r.height + 'px';
+  // An element without visible size (empty section, closed drawer) counts as missing.
+  var rects = [];
+  var update = function () {
+    found.length = 0;
+    missing.length = 0;
+    rects.length = 0;
+    var shown = {};
+    for (var a = 0; a < all.length; a += 1) {
+      var r = all[a].getBoundingClientRect();
+      rects.push(r);
+      shown[all[a].id] = !!r && r.width > 0 && r.height > 0;
     }
+    for (var t = 0; t < targets.length; t += 1) {
+      var any = false;
+      for (var e = 0; e < targets[t].els.length; e += 1) {
+        var el = targets[t].els[e];
+        if (!shown[el.id]) continue;
+        any = true;
+        if (found.indexOf(el) < 0) found.push(el);
+      }
+      if (!any) missing.push(targets[t].key);
+    }
+    for (var x = 0; x < boxes.length; x += 1) {
+      var vis = shown[all[x].id];
+      boxes[x].hidden = !on || !vis;
+      if (!on || !vis) continue;
+      var s = boxes[x].style;
+      s.top = rects[x].top + 'px';
+      s.left = rects[x].left + 'px';
+      s.width = rects[x].width + 'px';
+      s.height = rects[x].height + 'px';
+    }
+    // On a matched page every key should be there; otherwise the keys may be of another page.
+    var needNote = link ? missing.length > 0 : found.length === 0;
+    note.hidden = !on || !needNote;
   };
   var queued = false;
   var schedule = function () {
@@ -1060,15 +1116,13 @@ export function lookScript(data, win, doc) {
     queued = true;
     var run = function () {
       queued = false;
-      place();
+      update();
     };
     if (win.requestAnimationFrame) win.requestAnimationFrame(run);
     else run();
   };
   var setOn = function (value) {
     on = !!value;
-    for (var y = 0; y < boxes.length; y += 1) boxes[y].hidden = !on;
-    if (note) note.hidden = !on;
     btn.textContent = on ? 'Highlight: on' : 'Highlight: off';
     btn.setAttribute('aria-pressed', on ? 'true' : 'false');
     try {
@@ -1076,18 +1130,43 @@ export function lookScript(data, win, doc) {
     } catch (e) {
       /* storage blocked: the choice lasts until reload */
     }
-    if (on) place();
+    update();
   };
+  var scrollToFirst = function () {
+    if (on && found.length && found[0].scrollIntoView) {
+      found[0].scrollIntoView({ block: 'start', behavior: reduced ? 'auto' : 'smooth' });
+    }
+  };
+  // The reader scrolled by hand: never scroll for them again. (Our own scrollIntoView also fires
+  // "scroll", so only input events count.)
+  var readerScrolled = false;
+  var byReader = function () {
+    readerScrolled = true;
+  };
+  win.addEventListener('wheel', byReader, { passive: true });
+  win.addEventListener('touchmove', byReader, { passive: true });
+  win.addEventListener('keydown', byReader);
   btn.addEventListener('click', function () {
     setOn(!on);
   });
   win.addEventListener('scroll', schedule, { passive: true });
   win.addEventListener('resize', schedule, { passive: true });
-  win.addEventListener('load', schedule);
-  setOn(on);
-  if (on && found.length && found[0].scrollIntoView) {
-    found[0].scrollIntoView({ block: 'start', behavior: reduced ? 'auto' : 'smooth' });
+  win.addEventListener('load', function () {
+    update();
+    // Late images move the page: scroll once more, unless the reader already scrolled.
+    if (!readerScrolled) scrollToFirst();
+  });
+  if (typeof win.ResizeObserver === 'function') {
+    try {
+      var ro = new win.ResizeObserver(schedule);
+      for (var o = 0; o < all.length; o += 1) ro.observe(all[o]);
+      ro.observe(doc.body);
+    } catch (e) {
+      /* no observer: scroll, resize and load still place the outline */
+    }
   }
+  setOn(on);
+  scrollToFirst();
   return {
     found: found,
     missing: missing,

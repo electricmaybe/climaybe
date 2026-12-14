@@ -354,6 +354,7 @@ class El {
     this.className = '';
     this.listeners = {};
     this.scrolled = null;
+    this.rect = { top: 10, left: 0, width: 100, height: 50 };
   }
   appendChild(c) {
     this.children.push(c);
@@ -369,14 +370,14 @@ class El {
     for (const f of this.listeners.click || []) f();
   }
   getBoundingClientRect() {
-    return { top: 10, left: 0, width: 100, height: 50 };
+    return { ...this.rect };
   }
   scrollIntoView(o) {
     this.scrolled = o;
   }
 }
 
-function page({ path = '/products/sample', search = '', hash = '#climaybe-look', ids = [], storage = {}, reduced = false } = {}) {
+function page({ path = '/products/sample', search = '', hash = '#climaybe-look', ids = [], storage = {}, reduced = false, observer = true } = {}) {
   const body = new El('body');
   const head = new El('head');
   const sections = ids.map((id) => body.appendChild(new El('div', id)));
@@ -387,16 +388,41 @@ function page({ path = '/products/sample', search = '', hash = '#climaybe-look',
     querySelectorAll: (sel) => (sel === '[id^="shopify-section-"]' ? sections : []),
     getElementById: () => null,
   };
+  const listeners = {};
+  const observers = [];
   const win = {
     location: { pathname: path, search, hash },
     sessionStorage: { getItem: (k) => (k in storage ? storage[k] : null), setItem: (k, v) => (storage[k] = v) },
     matchMedia: () => ({ matches: reduced }),
-    addEventListener() {},
+    addEventListener(t, f) {
+      (listeners[t] ||= []).push(f);
+    },
     requestAnimationFrame: (f) => f(),
+  };
+  if (observer) {
+    win.ResizeObserver = class {
+      constructor(cb) {
+        this.cb = cb;
+        this.targets = [];
+        observers.push(this);
+      }
+      observe(el) {
+        this.targets.push(el);
+      }
+    };
+  }
+  const fire = (t) => {
+    for (const f of listeners[t] || []) f({ type: t });
+  };
+  /** The browser tells the observer that sizes changed. */
+  const resized = () => {
+    for (const o of observers) o.cb([]);
   };
   const ui = () => body.children.find((c) => c.className === 'climaybe-look-ui');
   const boxes = () => body.children.filter((c) => c.className === 'climaybe-look-box');
-  return { win, doc, body, sections, storage, ui, boxes };
+  const note = () => ui().children.find((c) => c.className === 'climaybe-look-note');
+  const shownBoxes = () => boxes().filter((b) => !b.hidden);
+  return { win, doc, body, sections, storage, ui, boxes, note, shownBoxes, fire, resized, observers, listeners };
 }
 
 const data = (sections, needs = '', path = '/products/sample') => ({ links: [{ path, needs, sections }] });
@@ -410,7 +436,7 @@ describe('look-highlight: page script (DOM)', () => {
     assert.strictEqual(p.boxes()[0].children[0].textContent, 'Changed');
     assert.strictEqual(p.boxes()[0].style.height, '50px');
     assert.deepStrictEqual(p.sections[0].scrolled, { block: 'start', behavior: 'smooth' });
-    assert.ok(!p.ui().children.some((c) => c.className === 'climaybe-look-note'));
+    assert.ok(p.note().hidden, 'no note');
     const btn = p.ui().children.find((c) => c.tagName === 'button');
     assert.strictEqual(btn.textContent, 'Highlight: on');
     assert.strictEqual(btn.attrs['aria-pressed'], 'true');
@@ -468,6 +494,170 @@ describe('look-highlight: page script (DOM)', () => {
     assert.deepStrictEqual(lookScript(d, p.win, p.doc).found.map((e) => e.id), ['shopify-section-template--1__a']);
     const other = page({ path: '/collections/all', ids: ['shopify-section-template--1__b'] });
     assert.deepStrictEqual(lookScript(d, other.win, other.doc).found.map((e) => e.id), ['shopify-section-template--1__b']);
+  });
+
+  it('point 1: the on/off button and the note sit above the preview bar (68px, fixed at the bottom)', () => {
+    const p = page({ ids: ['shopify-section-template--1__main'] });
+    lookScript(data([{ t: 'template', k: 'main' }]), p.win, p.doc);
+    const css = p.doc.head.children[0].textContent;
+    const rule = css.match(/\.climaybe-look-ui\{([^}]*)\}/)[1];
+    assert.match(rule, /bottom:calc\(80px \+ env\(safe-area-inset-bottom, 0px\)\)/);
+    assert.ok(!/bottom:8px/.test(rule));
+    const px = Number(rule.match(/bottom:calc\((\d+)px/)[1]);
+    assert.ok(px > 68, 'clears the 68px preview bar');
+  });
+
+  it('point 2: a section without visible size counts as missing; decided again on load and on size change', () => {
+    const p = page({ ids: ['shopify-section-template--1__main'] });
+    p.sections[0].rect = { top: 0, left: 0, width: 0, height: 0 }; // empty section / closed drawer
+    const api = lookScript(data([{ t: 'template', k: 'main' }], 'Open the drawer.'), p.win, p.doc);
+    assert.strictEqual(api.found.length, 0);
+    assert.deepStrictEqual(api.missing, [{ t: 'template', k: 'main' }]);
+    assert.strictEqual(p.shownBoxes().length, 0);
+    assert.ok(!p.note().hidden);
+    assert.strictEqual(p.note().textContent, `${LOOK_NOTE} Open the drawer.`);
+    assert.strictEqual(p.sections[0].scrolled, null, 'nothing to scroll to');
+
+    // Width without height is still not visible.
+    p.sections[0].rect = { top: 0, left: 0, width: 300, height: 0 };
+    p.fire('load');
+    assert.strictEqual(api.found.length, 0);
+
+    // A script fills the section: the size change makes it found, outlined, and the note goes.
+    p.sections[0].rect = { top: 40, left: 0, width: 300, height: 120 };
+    p.resized();
+    assert.deepStrictEqual(api.found.map((e) => e.id), ['shopify-section-template--1__main']);
+    assert.strictEqual(api.missing.length, 0);
+    assert.strictEqual(p.shownBoxes().length, 1);
+    assert.strictEqual(p.boxes()[0].style.height, '120px');
+    assert.ok(p.note().hidden);
+
+    // And emptied again (closed): missing again.
+    p.sections[0].rect = { top: 0, left: 0, width: 0, height: 0 };
+    p.fire('load');
+    assert.strictEqual(p.shownBoxes().length, 0);
+    assert.ok(!p.note().hidden);
+  });
+
+  it('point 2: the turned-off highlight keeps the note hidden after a size change', () => {
+    const p = page({ ids: ['shopify-section-template--1__main'], storage: { 'climaybe-look': 'off' } });
+    p.sections[0].rect = { top: 0, left: 0, width: 0, height: 0 };
+    lookScript(data([{ t: 'template', k: 'main' }]), p.win, p.doc);
+    p.resized();
+    p.fire('load');
+    assert.ok(p.note().hidden);
+    assert.strictEqual(p.shownBoxes().length, 0);
+  });
+
+  it('point 3: after a redirect to a translated handle, the links with the same ?view= are used', () => {
+    const d = {
+      links: [
+        { path: '/pages/contact?view=quick-order', needs: 'Only with a B2B login.', sections: [{ t: 'template', k: 'form' }] },
+        { path: '/products/sample', needs: 'Other text.', sections: [{ t: 'template', k: 'main' }] },
+      ],
+    };
+    // The path does not match (translated handle, trailing slash); the view does.
+    const p = page({ path: '/nb/pages/kontakt/', search: '?view=quick-order', ids: ['shopify-section-template--1__main'] });
+    const api = lookScript(d, p.win, p.doc);
+    assert.deepStrictEqual(api.missing, [{ t: 'template', k: 'form' }], 'only the keys of the quick-order link');
+    assert.strictEqual(api.found.length, 0, 'the product key is not used here');
+    assert.ok(!p.note().hidden, 'nothing visible → note');
+    assert.strictEqual(p.note().textContent, `${LOOK_NOTE} Only with a B2B login.`);
+
+    const shown = page({ path: '/nb/pages/kontakt/', search: '?view=quick-order', ids: ['shopify-section-template--1__form'] });
+    assert.deepStrictEqual(lookScript(d, shown.win, shown.doc).found.map((e) => e.id), ['shopify-section-template--1__form']);
+    assert.ok(shown.note().hidden);
+  });
+
+  it('point 3: no path and no view match → all links; same "what is needed" text only; note only when none is visible', () => {
+    const same = {
+      links: [
+        { path: '/pages/a', needs: 'Only with a B2B login.', sections: [{ t: 'template', k: 'a' }] },
+        { path: '/pages/b', needs: 'Only with a B2B login.', sections: [{ t: 'template', k: 'b' }, { t: 'template', k: 'a' }] },
+      ],
+    };
+    const p = page({ path: '/nb/pages/oversatt', ids: ['shopify-section-template--1__other'] });
+    const api = lookScript(same, p.win, p.doc);
+    assert.deepStrictEqual(api.missing, [{ t: 'template', k: 'a' }, { t: 'template', k: 'b' }], 'keys of all links, once each');
+    assert.strictEqual(p.note().textContent, `${LOOK_NOTE} Only with a B2B login.`);
+    assert.ok(!p.note().hidden);
+
+    const differ = { links: [{ ...same.links[0] }, { ...same.links[1], needs: 'Something else.' }] };
+    const q = page({ path: '/nb/pages/oversatt', ids: [] });
+    lookScript(differ, q.win, q.doc);
+    assert.strictEqual(q.note().textContent, LOOK_NOTE, 'different texts → no text');
+
+    // One key visible, the other not: the keys may be of another page, so no note.
+    const r = page({ path: '/nb/pages/oversatt', ids: ['shopify-section-template--1__b'] });
+    const apiR = lookScript(same, r.win, r.doc);
+    assert.strictEqual(apiR.found.length, 1);
+    assert.strictEqual(apiR.missing.length, 1);
+    assert.ok(r.note().hidden);
+
+    // A view that no link has → all links.
+    const s = page({ path: '/nb/pages/oversatt', search: '?view=other', ids: ['shopify-section-template--1__a'] });
+    assert.deepStrictEqual(lookScript(same, s.win, s.doc).found.map((e) => e.id), ['shopify-section-template--1__a']);
+  });
+
+  it('point 3: a matched page still shows the note when one of its keys is missing', () => {
+    const p = page({ ids: ['shopify-section-template--1__main'] });
+    lookScript(data([{ t: 'template', k: 'main' }, { t: 'template', k: 'gone' }]), p.win, p.doc);
+    assert.ok(!p.note().hidden);
+  });
+
+  it('point 4: a ResizeObserver on the sections and on body moves the outline with the page', () => {
+    const p = page({ ids: ['shopify-section-template--1__main', 'shopify-section-template--1__x'] });
+    lookScript(data([{ t: 'template', k: 'main' }]), p.win, p.doc);
+    assert.strictEqual(p.observers.length, 1);
+    assert.deepStrictEqual(p.observers[0].targets.map((e) => e.id || e.tagName), ['shopify-section-template--1__main', 'body']);
+    // A late image above pushes the section down.
+    p.sections[0].rect = { top: 400, left: 0, width: 100, height: 50 };
+    p.resized();
+    assert.strictEqual(p.boxes()[0].style.top, '400px');
+  });
+
+  it('point 4: without ResizeObserver it still works (scroll, resize, load)', () => {
+    const p = page({ observer: false, ids: ['shopify-section-template--1__main'] });
+    assert.strictEqual(lookScript(data([{ t: 'template', k: 'main' }]), p.win, p.doc).found.length, 1);
+    p.sections[0].rect = { top: 200, left: 0, width: 100, height: 50 };
+    p.fire('scroll');
+    assert.strictEqual(p.boxes()[0].style.top, '200px');
+    p.sections[0].rect = { top: 250, left: 0, width: 100, height: 50 };
+    p.fire('resize');
+    assert.strictEqual(p.boxes()[0].style.top, '250px');
+  });
+
+  it('point 4: on load the scroll to the section is repeated once, only when the reader has not scrolled', () => {
+    const p = page({ ids: ['shopify-section-template--1__main'] });
+    lookScript(data([{ t: 'template', k: 'main' }]), p.win, p.doc);
+    p.sections[0].scrolled = null;
+    p.fire('scroll'); // our own scrollIntoView also fires "scroll": that is not the reader
+    p.fire('load');
+    assert.deepStrictEqual(p.sections[0].scrolled, { block: 'start', behavior: 'smooth' });
+
+    for (const input of ['wheel', 'touchmove', 'keydown']) {
+      const q = page({ ids: ['shopify-section-template--1__main'] });
+      lookScript(data([{ t: 'template', k: 'main' }]), q.win, q.doc);
+      q.sections[0].scrolled = null;
+      q.fire(input);
+      q.fire('load');
+      assert.strictEqual(q.sections[0].scrolled, null, `${input}: the reader scrolled, so no jump`);
+    }
+
+    // Filled only by load (empty at first): scrolled to on load.
+    const r = page({ ids: ['shopify-section-template--1__main'] });
+    r.sections[0].rect = { top: 0, left: 0, width: 0, height: 0 };
+    lookScript(data([{ t: 'template', k: 'main' }]), r.win, r.doc);
+    assert.strictEqual(r.sections[0].scrolled, null);
+    r.sections[0].rect = { top: 900, left: 0, width: 100, height: 50 };
+    r.fire('load');
+    assert.ok(r.sections[0].scrolled);
+
+    // Highlight off: no scroll on load either.
+    const s = page({ ids: ['shopify-section-template--1__main'], storage: { 'climaybe-look': 'off' } });
+    lookScript(data([{ t: 'template', k: 'main' }]), s.win, s.doc);
+    s.fire('load');
+    assert.strictEqual(s.sections[0].scrolled, null);
   });
 
   it('the serialized snippet script runs and reads its own data', () => {
