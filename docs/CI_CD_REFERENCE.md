@@ -60,6 +60,17 @@ When enabled (`linear_workflows: true`), `linear-status-sync.yml` runs on pushes
 
 Linear team workflow regexes remain configured in the Linear UI. This Action covers store-alias hops Linear’s native git automations cannot see (`main-to-staging-stores` and generic live deploy PRs). Do not store the API key or the OpenBot secrets in git or `climaybe.config.json`. Set or rotate them with `climaybe update:linear-key`.
 
+## PR preview comment: "Look here" links
+
+The preview comment (`reusable-comment-on-pr.yml`) shows, above the general `[<alias> preview]` / `[<alias> editor preview]` links, up to 3 links per store to the exact page the PR changed.
+
+1. **Helper:** `.github/climaybe/look-here.mjs`, a plain Node file without dependencies. climaybe installs, updates and removes it together with the preview workflows (`src/workflows/helpers/`, copied by `scaffoldWorkflows`).
+2. **Where it runs:** its own step `Find the changed pages (look here)` in `pr-update.yml` (job `preview`) and in `reusable-publish-pr-preview-store.yml` (used by `pr-preview-redeploy.yml`), before the theme push and before the `stores/<alias>/` overlay. The step has **no** `SECRETS_JSON` and no store secret, only `github.token` to read the PR. It runs with `GITHUB_ENV`, `GITHUB_PATH`, `GITHUB_OUTPUT` and `GITHUB_STEP_SUMMARY` unset, and with `continue-on-error: true`.
+3. **Data flow:** the helper writes `$RUNNER_TEMP/look-here/look-here-<alias>.json`; the push step adds it as `look_here` to the existing `fragment-*.json` (through `jq` / `JSON.parse`, never a shell expression). The comment job (no checkout) renders it and checks every value again: path rules, plain host name, numeric theme id, text escaped (Markdown, HTML, links, `@`). The block sits between `<!-- climaybe-look-here:start -->` and `<!-- climaybe-look-here:end -->`; Store QA's `pickPreviewUrlFromComment` ignores it.
+4. **Sources:** a ```` ```look-here ```` block in the PR description (read through the GitHub API at run time, so `/redeploy` takes a later edit), else the changed files (templates, sections, snippets, theme blocks → the templates that use them; section groups and layout → home page). Samples: `preview_links.<alias>.samples` → `qa/config.yml` → `/`, `/cart`, `/search?q=a`, `/collections/all`. No known sample → no link.
+5. **Untrusted PR text:** path starts with one `/`; only `A-Z a-z 0-9 / _ - . = & ? %`; no `..`, `//`, backslash, control characters; max 200 characters; `/admin`, `/account/logout`, `/cart/add`, `/cart/clear`, `/checkout` and `preview_theme_id` refused. Domain only from `preview_links.<alias>.domains`; store alias only from the publish targets; `view` only when that template exists in the PR. Text: plain, max 140 characters. Refused lines are skipped with a note in the job log.
+6. **Failure:** helper missing, failing or finding nothing → the comment is exactly as before.
+
 ## Store QA (optional)
 
 When enabled (`store_qa_workflows: true`), climaybe scaffolds `store-qa.yml` and `store-qa-manual.yml`. Theme repos also add a `qa/` folder — see `src/qa/README.md` for the contract (`config.yml`, optional `manual.yml`, optional `specs/`).

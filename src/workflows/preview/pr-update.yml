@@ -193,6 +193,27 @@ jobs:
           console.log(`store_alias_secret=${targets[0].alias_secret}`);
           NODE
 
+      # "Look here" lines for the preview comment: the pages this PR changed, per store.
+      # Runs the managed helper .github/climaybe/look-here.mjs WITHOUT SECRETS_JSON or any
+      # store secret; it only reads the PR (GitHub API) and the checkout, and writes one JSON
+      # file per store. PR text never reaches a shell command or $GITHUB_OUTPUT.
+      # A failure only drops the "Look here" lines; the preview continues as before.
+      - name: Find the changed pages (look here)
+        if: steps.decide.outputs.theme == 'true'
+        continue-on-error: true
+        env:
+          LOOK_HERE_TARGETS: ${{ steps.resolve.outputs.preview_targets_json }}
+          LOOK_HERE_OUT: ${{ runner.temp }}/look-here
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f .github/climaybe/look-here.mjs ]; then
+            echo "look-here: .github/climaybe/look-here.mjs not installed (run climaybe update-workflows); skipping."
+            exit 0
+          fi
+          env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY \
+            node .github/climaybe/look-here.mjs || echo "look-here: helper failed; the comment keeps the general links only."
+
       - name: Detect preinstalled Shopify CLI
         if: steps.decide.outputs.theme == 'true'
         id: shopify-cli-pre
@@ -427,8 +448,15 @@ jobs:
               echo "Theme push (unpublished) failed for ${ALIAS}. If the store reached its theme limit, delete unused themes in Online Store → Themes."
               FAILED=1; echo "::endgroup::"; continue
             fi
+            FRAGMENT="$RUNNER_TEMP/fragments/fragment-${ALIAS_SAFE:-store}.json"
             jq -cn --arg alias "$ALIAS" --arg id "$THEME_ID" --arg host "$STORE_HOST" \
-              '{alias:$alias, theme_id:$id, store_host:$host}' > "$RUNNER_TEMP/fragments/fragment-${ALIAS_SAFE:-store}.json"
+              '{alias:$alias, theme_id:$id, store_host:$host}' > "$FRAGMENT"
+            # Add the "Look here" data (data only, through jq; checked again when the comment is rendered).
+            LOOK_HERE_FILE="$RUNNER_TEMP/look-here/look-here-${ALIAS_SAFE:-store}.json"
+            if [ -f "$LOOK_HERE_FILE" ] && [ "$(wc -c < "$LOOK_HERE_FILE")" -le 65536 ]; then
+              jq -c --slurpfile lh "$LOOK_HERE_FILE" '. + {look_here: ($lh[0] | if type == "object" then . else null end)}' \
+                "$FRAGMENT" > "$FRAGMENT.tmp" 2>/dev/null && mv "$FRAGMENT.tmp" "$FRAGMENT" || rm -f "$FRAGMENT.tmp"
+            fi
             if [ -z "$FIRST_ID" ]; then FIRST_ID="$THEME_ID"; FIRST_OUT="$OUTPUT"; fi
             rm -rf "$DIR"
             echo "::endgroup::"

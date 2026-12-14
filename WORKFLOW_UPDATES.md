@@ -4,6 +4,18 @@
 
 ---
 
+## Preview comment links to the changed page (EM-4620)
+
+- The PR preview comment now shows, per store, up to 3 **"Look here"** links that open the exact page the PR changed (with `?view=<suffix>` for alternate templates), above the general preview links. The general `[<alias> preview]` and `[<alias> editor preview]` links are unchanged.
+- New managed helper **`.github/climaybe/look-here.mjs`** (plain Node, no dependencies). It is installed, updated and removed together with the preview workflows. It runs in its own step in `pr-update.yml` and `reusable-publish-pr-preview-store.yml`, **without any store secret**; the push step only adds its data to `fragment-*.json`, and `reusable-comment-on-pr.yml` renders it.
+- Source 1: a ```` ```look-here ```` block in the PR description (`store | path | what to look at | what is needed`). Source 2 (fallback): the changed templates, sections, snippets and blocks.
+- New optional `climaybe.config.json` key **`preview_links`** (per store: `domains`, `samples`). Without it, sample pages come from `qa/config.yml` or safe defaults (`/`, `/cart`, `/search?q=a`, `/collections/all`).
+- `reusable-publish-pr-preview-store.yml` job permissions gain `pull-requests: read` (the helper reads the PR description and file list).
+- Store QA: `pickPreviewUrlFromComment` ignores the "Look here" block.
+- Agent rule (`branch-and-pr-rules.mdc`): every theme PR with a visible change has a `look-here` block.
+- A theme repo gets this with `climaybe update-workflows`. Without the new key, nothing changes except better links. If the helper fails or finds nothing, the comment is the same as before.
+- Covered by `tests/workflows/look-here.test.js`.
+
 ## Linear status sync writes as the OpenBot app (EM-4534)
 
 - `linear-status-sync.yml` accepts two new optional secrets: `LINEAR_OPENBOT_CLIENT_ID` and `LINEAR_OPENBOT_CLIENT_SECRET`. With both set, a client repo's Linear moves show the OpenBot app instead of a person. The `sync` job mints one OAuth `client_credentials` token per run (scope exactly `read,write`), masks it, reads `viewer { id app }` and continues only when `app` is `true` (a person's account is refused), and sends it as `Bearer`.

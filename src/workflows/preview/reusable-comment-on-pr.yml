@@ -97,6 +97,83 @@ jobs:
               fragments = walkJsonFiles('preview-fragments');
             }
 
+            // look-here-render:start
+            // "Look here" lines: the pages this PR changed, per store (data from the publish job's
+            // fragment-*.json, written by .github/climaybe/look-here.mjs). That data comes from PR
+            // text, so every value is checked again here: path rules, host, plain text only.
+            const LOOK_HERE_MAX_LINKS = 3;
+            const LOOK_HERE_REFUSED = ['/admin', '/account/logout', '/cart/add', '/cart/clear', '/cart/change', '/cart/update', '/checkout'];
+            // A plain host name only; anything else (path, @, port, spaces) is refused, not repaired.
+            const lhHost = (raw) => {
+              const v = String(raw || '').trim().toLowerCase();
+              if (v.length > 253) return '';
+              return /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(v) ? v : '';
+            };
+            const lhPath = (raw) => {
+              if (typeof raw !== 'string') return '';
+              const p = raw.trim();
+              if (!p || p.length > 200 || !p.startsWith('/') || p.startsWith('//')) return '';
+              if (!/^[A-Za-z0-9/_\-.=&?%]+$/.test(p)) return '';
+              let d;
+              try { d = decodeURIComponent(p); } catch { return ''; }
+              for (const x of [p, d]) {
+                if (x.includes('..') || x.includes('\\') || /[\u0000-\u001f\u007f]/.test(x)) return '';
+                if (x.includes('//') || /preview_theme_id/i.test(x)) return '';
+              }
+              const pathname = d.split(/[?#]/)[0].toLowerCase();
+              const bare = pathname.replace(/^\/[a-z]{2}(?:-[a-z]{2})?(?=\/)/, '');
+              if (LOOK_HERE_REFUSED.some((r) => pathname.startsWith(r) || bare.startsWith(r))) return '';
+              return p;
+            };
+            const lhText = (raw, max) => {
+              let t = String(raw ?? '');
+              t = t.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g, ' ');
+              t = t.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+              if (t.length > max) t = `${t.slice(0, max - 1).trimEnd()}\u2026`;
+              // Plain text: escape Markdown/HTML, break @mentions and autolinks.
+              return t
+                .replace(/[\\`*_{}\[\]()<>#!|~&]/g, (c) => `\\${c}`)
+                .replace(/@/g, '@&#8203;')
+                .replace(/:\/\//g, ':&#8203;//')
+                .replace(/www\./gi, (m) => `${m.slice(0, 3)}&#8203;.`);
+            };
+            const lhSentence = (raw) => {
+              const t = lhText(raw, 140);
+              return t && !/[.!?\u2026]$/.test(t) ? `${t}.` : t;
+            };
+            const renderLookHere = (frags) => {
+              const out = [];
+              const list = [...frags].sort((a, b) => String(a?.alias).localeCompare(String(b?.alias)));
+              for (const f of list) {
+                const lh = f && f.look_here;
+                if (!lh || typeof lh !== 'object' || !Array.isArray(lh.links)) continue;
+                const tid = String(f.theme_id || '');
+                if (!/^\d+$/.test(tid)) continue;
+                const defaultHost = lhHost(lh.domain) || lhHost(String(f.store_host || '').replace(/^https?:\/\//, '').replace(/\/$/, ''));
+                const lines = [];
+                for (const link of lh.links) {
+                  if (lines.length >= LOOK_HERE_MAX_LINKS) break;
+                  if (!link || typeof link !== 'object') continue;
+                  const host = lhHost(link.domain) || defaultHost;
+                  const path = lhPath(link.path);
+                  if (!host || !path) continue;
+                  let url;
+                  try { url = new URL(path, `https://${host}`); } catch { continue; }
+                  if (url.protocol !== 'https:' || url.host !== host) continue;
+                  url.searchParams.set('preview_theme_id', tid);
+                  const label = lhText(link.label, 60) || 'Page';
+                  const what = lhSentence(link.what);
+                  const needs = lhSentence(link.needs);
+                  lines.push(`- [${label}](${url.toString()})${what ? ` : ${what}` : ''}${needs ? ` ${needs}` : ''}`);
+                }
+                if (lines.length) out.push('', `**Look here (${lhText(f.alias || 'store', 64)})**`, '', ...lines);
+              }
+              if (!out.length) return [];
+              // Markers let Store QA skip these links (pickPreviewUrlFromComment).
+              return ['', '<!-- climaybe-look-here:start -->', ...out, '', '<!-- climaybe-look-here:end -->'];
+            };
+            // look-here-render:end
+
             const fullSha = process.env.HEAD_SHA_INPUT || context.payload.pull_request?.head?.sha || context.sha || '';
             const parts = [
               marker,
@@ -109,13 +186,19 @@ jobs:
             ].filter(Boolean);
 
             if (fragments.length > 0) {
-              parts.push('', '### Preview links (per store)');
               const uniqueByAlias = new Map();
               for (const f of fragments) {
                 const alias = String(f.alias || '').trim() || 'store';
                 uniqueByAlias.set(alias, f);
               }
               const byAlias = [...uniqueByAlias.values()].sort((a, b) => String(a.alias).localeCompare(String(b.alias)));
+              // "Look here" lines above the general links; any problem only drops them.
+              try {
+                parts.push(...renderLookHere(byAlias));
+              } catch (err) {
+                core.info(`look-here: not rendered (${err.message})`);
+              }
+              parts.push('', '### Preview links (per store)');
               for (const f of byAlias) {
                 const host = (f.store_host || '').replace(/\/$/, '');
                 const tid = f.theme_id || '';
