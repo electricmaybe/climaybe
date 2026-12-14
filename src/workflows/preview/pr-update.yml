@@ -420,6 +420,15 @@ jobs:
             ALIAS_SAFE="$(printf '%s' "$ALIAS" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g')"
             if [ -n "$ALIAS_SAFE" ] && [ "$ALIAS_SAFE" != "default" ]; then PREVIEW_THEME_NAME="${PREVIEW_THEME_NAME}-${ALIAS_SAFE}"; fi
 
+            # Highlight of the changed sections ("Look here" links, #climaybe-look): only into the
+            # copy in $DIR, after the overlay and before the push. Never into the checkout, never
+            # committed. No store secret is passed to the helper. A problem only drops the highlight.
+            if [ -f .github/climaybe/look-here.mjs ]; then
+              env -u SECRETS_JSON -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY \
+                node .github/climaybe/look-here.mjs inject "$DIR" "$RUNNER_TEMP/look-here/look-here-${ALIAS_SAFE:-store}.json" \
+                || echo "look-here inject: helper failed; the preview goes out without the highlight."
+            fi
+
             # One unpublished theme per PR and store: reuse it by exact name, create only if missing.
             # (Development themes are not used: Shopify's storefront intermittently answers 422
             # "Theme cannot be previewed" for ?preview_theme_id=<development theme>.)

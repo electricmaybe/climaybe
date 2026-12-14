@@ -161,6 +161,8 @@ jobs:
                   try { url = new URL(path, `https://${host}`); } catch { continue; }
                   if (url.protocol !== 'https:' || url.host !== host) continue;
                   url.searchParams.set('preview_theme_id', tid);
+                  // Turns on the changed-section highlight on the preview page (off without it).
+                  url.hash = 'climaybe-look';
                   const label = lhText(link.label, 60) || 'Page';
                   const what = lhSentence(link.what);
                   const needs = lhSentence(link.needs);

@@ -246,7 +246,8 @@ describe('workflows', () => {
         assert.match(cleanup, /climaybe-pr-\$\{UNPADDED\}\(\\\$\|-\[a-z\]\)/);
         assert.match(orphanCleanup, /pull_request:\s*\n\s*types:\s*\[closed\]/m);
         assert.match(publishPreview, /path:\s*fragment-\*\.json/);
-        assert.match(publishPreview, /Sync stores\/<alias>\/ JSON to root for preview/);
+        assert.match(publishPreview, /Prepare the preview copy \(stores\/<alias>\/ overlay, highlight\)/);
+        assert.match(publishPreview, /--path "\$RUNNER_TEMP\/preview-theme"/);
         assert.match(publishPreview, /Overlaying stores\/\$\{ALIAS\}\//);
         assert.match(publishPreview, /theme push/);
         assert.doesNotMatch(publishPreview, /--development/);
