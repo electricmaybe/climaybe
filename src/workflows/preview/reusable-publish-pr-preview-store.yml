@@ -79,35 +79,42 @@ jobs:
             exit 1
           fi
 
-      - name: Sync stores/<alias>/ JSON to root for preview
+      # The preview is pushed from an isolated copy ($RUNNER_TEMP/preview-theme): the
+      # stores/<alias>/ overlay and the "Look here" highlight go into that copy only.
+      # The checkout is never changed, so nothing preview-only can be committed.
+      - name: Prepare the preview copy (stores/<alias>/ overlay, highlight)
         env:
           STORE_ALIAS: ${{ inputs.store_alias }}
         run: |
+          set -euo pipefail
+          DIR="$RUNNER_TEMP/preview-theme"
+          rm -rf "$DIR"; mkdir -p "$DIR"
+          tar --exclude=./.git -cf - . | tar -xf - -C "$DIR"
           ALIAS="${STORE_ALIAS}"
+          STORE_DIR="$DIR/stores/${ALIAS}"
           if [ -z "$ALIAS" ]; then
             echo "No store alias provided; using root JSON as-is."
-            exit 0
-          fi
-          STORE_DIR="stores/${ALIAS}"
-          if [ ! -d "$STORE_DIR" ]; then
-            echo "Store directory $STORE_DIR does not exist; using root JSON as-is."
-            exit 0
-          fi
-          echo "Overlaying stores/${ALIAS}/ config, templates, and sections onto root..."
-          for DIR in config templates sections; do
-            SRC="${STORE_DIR}/${DIR}"
-            if [ -d "$SRC" ]; then
-              find "$SRC" -name "*.json" | while read -r FILE; do
-                REL_PATH="${FILE#$STORE_DIR/}"
-                if [ "$REL_PATH" = "config/settings_schema.json" ]; then
-                  continue
-                fi
-                mkdir -p "$(dirname "$REL_PATH")"
-                cp "$FILE" "$REL_PATH"
+          elif [ ! -d "$STORE_DIR" ]; then
+            echo "Store directory stores/${ALIAS} does not exist; using root JSON as-is."
+          else
+            echo "Overlaying stores/${ALIAS}/ config, templates, and sections onto root (preview copy)..."
+            for SUB in config templates sections; do
+              [ -d "$STORE_DIR/$SUB" ] || continue
+              (cd "$STORE_DIR" && find "$SUB" -name "*.json") | while read -r REL_PATH; do
+                [ "$REL_PATH" = "config/settings_schema.json" ] && continue
+                mkdir -p "$DIR/$(dirname "$REL_PATH")"
+                cp "$STORE_DIR/$REL_PATH" "$DIR/$REL_PATH"
                 echo "  Copied: $REL_PATH"
               done
-            fi
-          done
+            done
+          fi
+          # Highlight of the changed sections: only into $DIR, after the overlay, before the push.
+          if [ -f .github/climaybe/look-here.mjs ]; then
+            ALIAS_SAFE="$(printf '%s' "$ALIAS" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g')"
+            env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY \
+              node .github/climaybe/look-here.mjs inject "$DIR" "$RUNNER_TEMP/look-here/look-here-${ALIAS_SAFE:-store}.json" \
+              || echo "look-here inject: helper failed; the preview goes out without the highlight."
+          fi
 
       - name: Detect preinstalled Shopify CLI
         id: shopify-cli-pre
@@ -302,6 +309,7 @@ jobs:
           if [ -n "$EXISTING_ID" ]; then
             echo "Updating unpublished theme ${PREVIEW_THEME_NAME} (id ${EXISTING_ID})"
             shopify theme push \
+              --path "$RUNNER_TEMP/preview-theme" \
               --store "$SHOPIFY_STORE_URL" \
               --password "$CLI_TOKEN" \
               --theme "$EXISTING_ID" \
@@ -310,6 +318,7 @@ jobs:
           else
             echo "Creating unpublished theme ${PREVIEW_THEME_NAME}"
             shopify theme push \
+              --path "$RUNNER_TEMP/preview-theme" \
               --store "$SHOPIFY_STORE_URL" \
               --password "$CLI_TOKEN" \
               --unpublished \

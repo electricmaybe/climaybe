@@ -4,6 +4,20 @@
 
 ---
 
+## Highlight the changed sections on PR previews (EM-4621)
+
+- "Look here" links now end in `#climaybe-look`. On that page the preview scrolls to the first changed section and outlines each changed section with a small "Changed" label. A button at the bottom turns the highlight on or off (remembered for the browser tab). A changed section that is not on the page shows a note: "The changed part is not visible here. It may need a login, or it is empty." plus the "what is needed" text, when there is one. The general preview links have no `#climaybe-look`, so clients and Store QA see a clean page.
+- **Only in the preview copy, never committed.** `look-here.mjs inject <copy> <data>` adds `snippets/climaybe-look.liquid` and one render line before the last `</body>` of `layout/theme.liquid`, in the temporary copy that is pushed (`$RUNNER_TEMP/theme-<i>` in `pr-update.yml`), after the `stores/<alias>/` overlay. It refuses a directory with `.git`. No `</body>` → skipped with a log line; the preview still goes out. A second run does not add it twice.
+- `reusable-publish-pr-preview-store.yml` (used by `/redeploy`) no longer changes the checkout: the step `Prepare the preview copy (stores/<alias>/ overlay, highlight)` builds `$RUNNER_TEMP/preview-theme`, and both `shopify theme push` calls use `--path` on it.
+- Second lock: the render line is wrapped in `{% if theme.role != 'main' %}` and `{% unless request.design_mode %}`, so it stays silent if the preview theme is published by hand and in the theme editor.
+- The helper data has `sections: [{ t, k }]` per link: section keys from the JSON template (`shopify-section-template--<n>__<k>`), section groups (`shopify-section-sections--<n>__<k>`) and fixed sections (`shopify-section-<k>`). Data goes into the page as JSON with `< > & { } %` escaped in strings.
+- The on/off button and the note sit above Shopify's preview bar (`bottom: calc(80px + env(safe-area-inset-bottom, 0px))`).
+- A section without visible size (empty, closed drawer) counts as missing, so the note shows. This is decided again on `load` and when a size changes (sections filled by script). Outlines follow the page: scroll, resize, load and a `ResizeObserver` on the sections and `body` (when the browser has it). On `load` the scroll to the section is repeated once, only when the reader has not scrolled yet.
+- After a redirect (e.g. to a translated handle on a second domain) no path matches: the links with the same non-empty `?view=` are used, else all links. Their "what is needed" text is used only when they all have the same one, and the note shows only when none of the sections is visible.
+- When one store's "Look here" links go to more than one domain, the link text gets the domain: `[Quick order page (example.no)](...)`.
+- Helper fixes: `content_for "block"` is found also when other arguments come before `type:`; a section with `"disabled": true` gives no link and no highlight key.
+- No workflow for staging, main, live or release calls the inject step. Covered by `tests/workflows/look-highlight.test.js`.
+
 ## Preview comment links to the changed page (EM-4620)
 
 - The PR preview comment now shows, per store, up to 3 **"Look here"** links that open the exact page the PR changed (with `?view=<suffix>` for alternate templates), above the general preview links. The general `[<alias> preview]` and `[<alias> editor preview]` links are unchanged.

@@ -383,7 +383,7 @@ Above the general preview links, the preview comment shows up to 3 links per sto
 
 > **Look here (store-a)**
 >
-> - [Quick order page](https://example.com/pages/contact?view=quick-order&preview_theme_id=123) : The heading is now translated. Only with a B2B login.
+> - [Quick order page](https://example.com/pages/contact?view=quick-order&preview_theme_id=123#climaybe-look) : The heading is now translated. Only with a B2B login.
 
 The managed helper `.github/climaybe/look-here.mjs` (plain Node, no dependencies; installed, updated and removed with the preview workflows) finds the pages in its own step, **without any store secret**:
 
@@ -399,6 +399,8 @@ The managed helper `.github/climaybe/look-here.mjs` (plain Node, no dependencies
 2. **Fallback: the changed files.** `templates/<type>[.<suffix>].json|liquid` (also `stores/<alias>/templates/…` for that store only), and sections, snippets and theme blocks through the templates that use them. A section in a section group (header, footer) or in the layout gives the home page ("header/footer, on every page"). Deleted files, locales, config and assets give no link.
 
 Sample pages per page type, in this order: `preview_links.<alias>.samples` in `climaybe.config.json`, then `qa/config.yml` (`products.sample`, `collections.sample`, `pages.sample`, per store under `stores:`), then safe defaults (`/`, `/cart`, `/search?q=a`, `/collections/all`). Without a known sample, a product or page gets no link (handles are never guessed). The PR text is untrusted: paths are checked (no host, no `..`, no `/admin`, `/checkout`, `/cart/add`, …), texts become plain text, refused lines are skipped with a note in the job log. If the helper fails or finds nothing, the comment is the same as before.
+
+**Highlight on the preview page.** A "Look here" link ends in `#climaybe-look`. On that page the preview scrolls to the first changed section, outlines each changed section with a small "Changed" label and shows a highlight on/off button at the bottom. A changed section that is not on the page gives a note ("The changed part is not visible here. It may need a login, or it is empty.") plus the "what is needed" text. The general preview links do not have `#climaybe-look`, so they show a clean page. The script is added only to the temporary copy that is pushed to the preview theme (a snippet plus one render line before `</body>`, guarded by `theme.role != 'main'` and `request.design_mode`); it is never in your repository, so there is nothing to remove on merge.
 
 ### Optional Liquid performance profiling package
 

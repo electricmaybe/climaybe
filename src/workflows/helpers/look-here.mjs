@@ -5,9 +5,15 @@
 //
 // Finds the pages a PR changed, per store, and writes one JSON file per store:
 //   <LOOK_HERE_OUT>/look-here-<alias>.json
-//   { version: 1, alias, domain, links: [{ path, label, what, needs, domain?, source }] }
+//   { version: 1, alias, domain, links: [{ path, label, what, needs, domain?, source, sections }] }
+//   sections: [{ t: "template" | "group" | "static", k }] = the changed sections on that page.
 // The preview publish step adds that data to its fragment-*.json and
-// reusable-comment-on-pr.yml renders it as "Look here (<alias>)" lines.
+// reusable-comment-on-pr.yml renders it as "Look here (<alias>)" lines (ending in #climaybe-look).
+//
+// `node look-here.mjs inject <theme-copy> <look-here-<alias>.json>` adds the highlight
+// (snippets/climaybe-look.liquid + one render line before </body> in layout/theme.liquid)
+// to the temporary copy that is pushed to the PR preview theme. Never to the checkout:
+// the copy is never committed, so there is nothing to remove on merge.
 //
 // Sources, per store:
 //   1. A ```look-here block in the PR description (read through the GitHub API at run time):
@@ -480,27 +486,37 @@ export function parseThemeJson(text) {
   }
 }
 
-/** Section and block types used by a JSON template or section group. */
+/**
+ * Section and block types used by a JSON template or section group, plus the section
+ * instances (key in "sections", type, block types inside). A section with
+ * "disabled": true is not on the page, so it is left out completely.
+ */
 export function typesInJson(json) {
   const sections = new Set();
   const blocks = new Set();
-  const walkBlocks = (obj, depth) => {
+  const instances = [];
+  const walkBlocks = (obj, depth, into) => {
     if (!obj || typeof obj !== 'object' || depth > 20) return;
     for (const b of Object.values(obj)) {
       if (!b || typeof b !== 'object') continue;
-      if (typeof b.type === 'string' && !b.type.startsWith('@') && !b.type.includes('://')) blocks.add(b.type);
-      walkBlocks(b.blocks, depth + 1);
+      if (typeof b.type === 'string' && !b.type.startsWith('@') && !b.type.includes('://')) {
+        blocks.add(b.type);
+        into.add(b.type);
+      }
+      walkBlocks(b.blocks, depth + 1, into);
     }
   };
   const secs = json && typeof json === 'object' ? json.sections : null;
   if (secs && typeof secs === 'object') {
-    for (const s of Object.values(secs)) {
-      if (!s || typeof s !== 'object') continue;
+    for (const [key, s] of Object.entries(secs)) {
+      if (!s || typeof s !== 'object' || s.disabled === true) continue;
+      const own = new Set();
       if (typeof s.type === 'string') sections.add(s.type);
-      walkBlocks(s.blocks, 0);
+      walkBlocks(s.blocks, 0, own);
+      if (typeof s.type === 'string') instances.push({ key, type: s.type, blocks: own });
     }
   }
-  return { sections, blocks };
+  return { sections, blocks, instances };
 }
 
 /** Static references in a Liquid file. */
@@ -513,8 +529,14 @@ export function liquidRefs(text) {
   add(/\b(?:render|include)\s+['"]([^'"]+)['"]/g, 'snippet');
   add(/\bsection\s+['"]([^'"]+)['"]/g, 'section');
   add(/\bsections\s+['"]([^'"]+)['"]/g, 'group');
-  add(/\bcontent_for\s+['"]block['"]\s*,\s*type\s*:\s*['"]([^'"]+)['"]/g, 'block');
+  // Static theme blocks: `type:` may come after other arguments (id: "x", type: "y").
+  add(/\bcontent_for\s+['"]block['"]\s*,(?:[^%}'"]|'[^']*'|"[^"]*")*?\btype\s*:\s*['"]([^'"]+)['"]/g, 'block');
   return refs;
+}
+
+/** Sections placed with {% section 'name' %} (fixed sections: id="shopify-section-<name>"). */
+export function staticSectionRefs(text) {
+  return [...String(text || '').matchAll(/\bsection\s+['"]([^'"]+)['"]/g)].map((m) => m[1]);
 }
 
 function templateKeyOf(rel, prefix) {
@@ -538,13 +560,15 @@ export function loadThemeForStore(root, alias) {
     // A JSON template wins over a Liquid one with the same key (Shopify uses one of them).
     if (prev && prev.own === own && prev.rel.endsWith('.json') && rel.endsWith('.liquid')) return;
     const text = readText(root, rel);
-    const entry = { key, rel, own, sections: new Set(), blocks: new Set(), refs: [] };
+    const entry = { key, rel, own, sections: new Set(), blocks: new Set(), instances: [], refs: [], staticSections: [] };
     if (rel.endsWith('.json')) {
       const t = typesInJson(parseThemeJson(text));
       entry.sections = t.sections;
       entry.blocks = t.blocks;
+      entry.instances = t.instances;
     } else {
       entry.refs = liquidRefs(text);
+      entry.staticSections = staticSectionRefs(text);
     }
     templates.set(key, entry);
   };
@@ -557,7 +581,7 @@ export function loadThemeForStore(root, alias) {
     const m = rel.slice(prefix.length).match(/^([^/]+)\.json$/);
     if (!m) return;
     const t = typesInJson(parseThemeJson(readText(root, rel)));
-    groups.set(m[1], { rel, sections: t.sections, blocks: t.blocks });
+    groups.set(m[1], { rel, sections: t.sections, blocks: t.blocks, instances: t.instances });
   };
   for (const rel of listFiles(join(root, 'sections'), root)) addGroup(rel, 'sections/');
   if (alias && /^[A-Za-z0-9_-]+$/.test(alias)) {
@@ -570,17 +594,21 @@ export function loadThemeForStore(root, alias) {
     if (!usedBy.has(to)) usedBy.set(to, new Set());
     usedBy.get(to).add(from);
   };
+  // Fixed sections in a layout ({% section 'x' %}) are on every page that uses it.
+  const layoutStatic = new Set();
   for (const [dir, kind] of [['sections', 'section'], ['snippets', 'snippet'], ['blocks', 'block'], ['layout', 'layout']]) {
     for (const rel of listFiles(join(root, dir), root)) {
       const m = rel.match(/^[^/]+\/(.+)\.liquid$/);
       if (!m) continue;
-      for (const ref of liquidRefs(readText(root, rel))) link(`${kind}:${m[1]}`, ref);
+      const text = readText(root, rel);
+      for (const ref of liquidRefs(text)) link(`${kind}:${m[1]}`, ref);
+      if (kind === 'layout') for (const s of staticSectionRefs(text)) layoutStatic.add(s);
     }
   }
   for (const t of templates.values()) {
     for (const ref of t.refs) link(`template:${t.key}`, ref);
   }
-  return { templates, groups, usedBy };
+  return { templates, groups, usedBy, layoutStatic };
 }
 
 /**
@@ -589,18 +617,7 @@ export function loadThemeForStore(root, alias) {
  * @returns {{ templates: Map<string, string>, global: string }} template key → name shown; global = name when on every page
  */
 export function pagesForNode(theme, node) {
-  const seen = new Set([node]);
-  const queue = [node];
-  const reached = [];
-  while (queue.length) {
-    const cur = queue.shift();
-    reached.push(cur);
-    for (const parent of theme.usedBy.get(cur) || []) {
-      if (seen.has(parent)) continue;
-      seen.add(parent);
-      queue.push(parent);
-    }
-  }
+  const reached = reachedFrom(theme, node);
   const templates = new Map();
   let global = '';
   const nameOf = (n) => n.replace(':', ' ');
@@ -626,6 +643,23 @@ export function pagesForNode(theme, node) {
     }
   }
   return { templates, global };
+}
+
+/** All nodes that use `node`, directly or through others (node itself first). Loop safe. */
+function reachedFrom(theme, node) {
+  const seen = new Set([node]);
+  const queue = [node];
+  const reached = [];
+  while (queue.length) {
+    const cur = queue.shift();
+    reached.push(cur);
+    for (const parent of theme.usedBy.get(cur) || []) {
+      if (seen.has(parent)) continue;
+      seen.add(parent);
+      queue.push(parent);
+    }
+  }
+  return reached;
 }
 
 function firstContainer(reached) {
@@ -730,9 +764,471 @@ export function linksFromFiles(theme, files, alias, sources = {}) {
     seenPaths.add(path);
     const names = c.names.slice(0, 3).join(', ');
     const what = cleanText(c.global ? `Changed here: ${names} (header/footer, on every page)` : `Changed here: ${names}`);
-    out.push({ path, label: labelForKey(key), what, needs: '', source: 'files' });
+    out.push({ path, label: labelForKey(key), what, needs: '', source: 'files', sections: sectionKeysFor(theme, files, alias, key) });
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Section keys for the preview highlight
+// ---------------------------------------------------------------------------
+
+export const MAX_SECTION_KEYS = 20;
+const SECTION_KEY_RE = /^[A-Za-z0-9_-]{1,100}$/;
+
+/**
+ * What the PR changed, as graph nodes: every section/block reached from a changed
+ * section, snippet or block file, and the changed section groups.
+ */
+export function changedNodes(theme, files, alias) {
+  const nodes = new Set();
+  const groups = new Set();
+  const storePrefix = `stores/${alias}/`;
+  for (const f of files || []) {
+    if (String(f?.status || 'modified') === 'removed') continue;
+    let rel = String(f?.filename || '');
+    let own = false;
+    if (rel.startsWith('stores/')) {
+      if (!rel.startsWith(storePrefix)) continue;
+      rel = rel.slice(storePrefix.length);
+      own = true;
+    }
+    let m;
+    if ((m = rel.match(/^sections\/([^/]+)\.json$/))) {
+      const g = theme.groups.get(m[1]);
+      if (g && g.rel === (own ? `${storePrefix}${rel}` : rel)) groups.add(m[1]);
+      continue;
+    }
+    if (own) continue;
+    let node = '';
+    if ((m = rel.match(/^sections\/(.+)\.liquid$/))) node = `section:${m[1]}`;
+    else if ((m = rel.match(/^snippets\/(.+)\.liquid$/))) node = `snippet:${m[1]}`;
+    else if ((m = rel.match(/^blocks\/(.+)\.liquid$/))) node = `block:${m[1]}`;
+    else continue;
+    for (const n of reachedFrom(theme, node)) {
+      if (n.startsWith('section:') || n.startsWith('block:')) nodes.add(n);
+    }
+  }
+  return { nodes, groups };
+}
+
+/**
+ * The sections to outline on one page: [{ t, k }] where
+ *   t = "template" → id="shopify-section-template--<n>__<k>"
+ *   t = "group"    → id="shopify-section-sections--<n>__<k>"
+ *   t = "static"   → id="shopify-section-<k>"
+ * A changed template file alone gives no key (it is not known which section changed).
+ * @param {{ templates: Map, groups: Map, layoutStatic?: Set<string> }} theme
+ * @param {string} templateKey e.g. "product" or "page.quick-order"
+ */
+export function sectionKeysFor(theme, files, alias, templateKey) {
+  const { nodes, groups } = changedNodes(theme, files, alias);
+  const out = [];
+  const seen = new Set();
+  const push = (t, k) => {
+    if (!SECTION_KEY_RE.test(String(k)) || out.length >= MAX_SECTION_KEYS) return;
+    const id = `${t}:${k}`;
+    if (seen.has(id)) return;
+    seen.add(id);
+    out.push({ t, k });
+  };
+  const hit = (inst) => nodes.has(`section:${inst.type}`) || [...inst.blocks].some((b) => nodes.has(`block:${b}`));
+  const t = theme.templates.get(templateKey);
+  if (t) {
+    for (const inst of t.instances || []) if (hit(inst)) push('template', inst.key);
+    for (const name of t.staticSections || []) if (nodes.has(`section:${name}`)) push('static', name);
+  }
+  for (const [name, g] of theme.groups) {
+    for (const inst of g.instances || []) if (groups.has(name) || hit(inst)) push('group', inst.key);
+  }
+  for (const name of theme.layoutStatic || []) if (nodes.has(`section:${name}`)) push('static', name);
+  return out;
+}
+
+/** Template key for a storefront path ("/pages/x?view=quick-order" → "page.quick-order"). */
+export function templateKeyForPath(theme, path) {
+  let url;
+  try {
+    url = new URL(path, `https://${DUMMY_HOST}`);
+  } catch {
+    return '';
+  }
+  const type = pageTypeForPath(url.pathname);
+  if (!type) return '';
+  const view = url.searchParams.get('view');
+  if (view && theme.templates.has(`${type}.${view}`)) return `${type}.${view}`;
+  return type;
+}
+
+// ---------------------------------------------------------------------------
+// Highlight on the preview page (only in the copy that is pushed to the preview theme)
+// ---------------------------------------------------------------------------
+
+export const LOOK_HASH = '#climaybe-look';
+export const LOOK_SNIPPET = 'climaybe-look';
+export const LOOK_MARKER = 'climaybe-look:render';
+export const LOOK_NOTE = 'The changed part is not visible here. It may need a login, or it is empty.';
+const SNIPPET_HEADER = '{%- comment -%}climaybe-look: preview theme only, added at push time, never committed.{%- endcomment -%}';
+
+/**
+ * JSON that is safe inside <script> and inside a Liquid file: in strings, < > & { } %
+ * and U+2028/U+2029 become \u escapes, so "</script>", "<!--", "{{" and "{%" cannot appear.
+ * Outside strings JSON only has `{"` and `{}`, never `{{` or `{%`.
+ */
+export function safeJsonForScript(value) {
+  const str = (s) =>
+    JSON.stringify(String(s)).replace(/[<>&{}%\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  const ser = (v, depth) => {
+    if (depth > 20) return 'null';
+    if (v === null || typeof v === 'boolean') return JSON.stringify(v);
+    if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'null';
+    if (typeof v === 'string') return str(v);
+    if (Array.isArray(v)) return `[${v.map((x) => ser(x, depth + 1)).join(',')}]`;
+    if (typeof v === 'object') {
+      return `{${Object.entries(v)
+        .filter(([, x]) => x !== undefined && typeof x !== 'function')
+        .map(([k, x]) => `${str(k)}:${ser(x, depth + 1)}`)
+        .join(',')}}`;
+    }
+    return 'null';
+  };
+  return ser(value, 0);
+}
+
+/**
+ * Only what the page needs, checked again: path, the "what is needed" text, section keys.
+ * @param {{ links?: Array<{ path?: string, needs?: string, sections?: Array<{ t: string, k: string }> }> }} lookHere
+ * @returns {{ links: Array<{ path: string, needs: string, sections: Array<{ t: string, k: string }> }> }}
+ */
+export function pageData(lookHere) {
+  const links = [];
+  for (const l of Array.isArray(lookHere?.links) ? lookHere.links.slice(0, MAX_LINKS_PER_STORE) : []) {
+    if (!l || typeof l !== 'object') continue;
+    const checked = validatePath(l.path);
+    if (!checked.ok) continue;
+    const sections = (Array.isArray(l.sections) ? l.sections : [])
+      .filter((s) => s && ['template', 'group', 'static'].includes(s.t) && SECTION_KEY_RE.test(String(s.k)))
+      .slice(0, MAX_SECTION_KEYS)
+      .map((s) => ({ t: s.t, k: String(s.k) }));
+    links.push({ path: checked.path, needs: cleanText(l.needs), sections });
+  }
+  return { links };
+}
+
+/**
+ * Runs in the browser (serialized into the snippet). Plain DOM, no outside files, no tracking.
+ * Starts only when the address ends with #climaybe-look. Outlines are fixed overlays, so the
+ * page layout never moves. The only storage is the on/off choice for this tab.
+ * A section without visible size counts as missing (the note shows). Outlines follow the page
+ * (scroll, resize, load, ResizeObserver). Without a path match (e.g. a redirect to a translated
+ * handle) the links with the same ?view= are used, and the note shows only when nothing is visible.
+ * @returns {null | { found: Element[], missing: object[], setOn: (on: boolean) => void, isOn: () => boolean }}
+ */
+export function lookScript(data, win, doc) {
+  var HASH = '#climaybe-look';
+  var STORE_KEY = 'climaybe-look';
+  var NOTE = 'The changed part is not visible here. It may need a login, or it is empty.';
+  if (!data || !Array.isArray(data.links) || !win || !doc || !doc.body) return null;
+  if (String(win.location.hash) !== HASH) return null;
+
+  var norm = function (p) {
+    var x = String(p || '/').toLowerCase().replace(/^\/[a-z]{2}(?:-[a-z]{2})?(?=\/)/, '');
+    if (x.length > 1) x = x.replace(/\/+$/, '');
+    return x || '/';
+  };
+  var viewOf = function (search) {
+    var m = /[?&]view=([^&#]*)/.exec(String(search || ''));
+    return m ? m[1] : '';
+  };
+  var here = norm(win.location.pathname);
+  var hereView = viewOf(win.location.search);
+  var link = null;
+  for (var i = 0; i < data.links.length; i += 1) {
+    var l = data.links[i];
+    var q = String(l.path).indexOf('?');
+    var p = q >= 0 ? String(l.path).slice(0, q) : String(l.path);
+    if (norm(p) === here && viewOf(q >= 0 ? String(l.path).slice(q) : '') === hereView) {
+      link = l;
+      break;
+    }
+  }
+  var keys = [];
+  var needs = '';
+  if (link) {
+    keys = link.sections || [];
+    needs = link.needs || '';
+  } else {
+    // No path matches (redirect to a translated handle, locale, other page). Prefer the links
+    // with the same non-empty ?view=, else all links. Their keys may belong to another page.
+    var pool = [];
+    if (hereView) {
+      for (var v = 0; v < data.links.length; v += 1) {
+        var lp = String(data.links[v].path);
+        var lq = lp.indexOf('?');
+        if (lq >= 0 && viewOf(lp.slice(lq)) === hereView) pool.push(data.links[v]);
+      }
+    }
+    if (!pool.length) pool = data.links;
+    var seenKey = {};
+    for (var j = 0; j < pool.length; j += 1) {
+      var ks = pool[j].sections || [];
+      for (var jk = 0; jk < ks.length; jk += 1) {
+        var id0 = ks[jk].t + ':' + ks[jk].k;
+        if (seenKey[id0]) continue;
+        seenKey[id0] = true;
+        keys.push(ks[jk]);
+      }
+    }
+    needs = pool[0].needs || '';
+    for (var jn = 1; jn < pool.length; jn += 1) {
+      if ((pool[jn].needs || '') !== needs) needs = '';
+    }
+  }
+  if (!keys.length) return null;
+
+  var sectionEls = doc.querySelectorAll('[id^="shopify-section-"]');
+  var matches = function (el, s) {
+    var id = String(el.id || '');
+    var m = /^shopify-section-(template|sections)--\d+__(.+)$/.exec(id);
+    if (s.t === 'template') return !!m && m[1] === 'template' && m[2] === s.k;
+    if (s.t === 'group') return !!m && m[1] === 'sections' && m[2] === s.k;
+    return !m && id === 'shopify-section-' + s.k;
+  };
+  // Every section element of the keys (also empty ones), per key. Whether it counts as found
+  // depends on its size, decided again on load and when a size changes.
+  var targets = [];
+  var all = [];
+  var seen = {};
+  for (var k = 0; k < keys.length; k += 1) {
+    var els = [];
+    for (var n = 0; n < sectionEls.length; n += 1) {
+      if (!matches(sectionEls[n], keys[k])) continue;
+      els.push(sectionEls[n]);
+      if (!seen[sectionEls[n].id]) {
+        seen[sectionEls[n].id] = true;
+        all.push(sectionEls[n]);
+      }
+    }
+    targets.push({ key: keys[k], els: els });
+  }
+  var found = [];
+  var missing = [];
+
+  var store = null;
+  try {
+    store = win.sessionStorage || null;
+  } catch (e) {
+    store = null;
+  }
+  var on = true;
+  try {
+    if (store && store.getItem(STORE_KEY) === 'off') on = false;
+  } catch (e) {
+    on = true;
+  }
+  var reduced = false;
+  try {
+    reduced = !!(win.matchMedia && win.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  } catch (e) {
+    reduced = false;
+  }
+
+  var COLOR = '#c2185b';
+  var style = doc.createElement('style');
+  // The ui sits above Shopify's preview bar (fixed at the bottom, 68px, in the top layer).
+  style.textContent =
+    '.climaybe-look-box{position:fixed;pointer-events:none;box-sizing:border-box;outline:3px solid ' + COLOR + ';outline-offset:-3px;z-index:2147483000}' +
+    '.climaybe-look-tag{position:absolute;top:3px;left:3px;background:' + COLOR + ';color:#fff;font:600 12px/1.4 system-ui,sans-serif;padding:2px 6px;border-radius:0 0 4px 0}' +
+    '.climaybe-look-ui{position:fixed;left:8px;right:8px;bottom:calc(80px + env(safe-area-inset-bottom, 0px));z-index:2147483001;display:flex;flex-direction:column;align-items:center;gap:6px;pointer-events:none;font:14px/1.4 system-ui,sans-serif}' +
+    '.climaybe-look-note{pointer-events:auto;max-width:420px;background:#fff;color:#111;border:2px solid ' + COLOR + ';border-radius:6px;padding:8px 10px;box-shadow:0 2px 8px rgba(0,0,0,.2)}' +
+    '.climaybe-look-btn{pointer-events:auto;min-height:44px;background:#111;color:#fff;border:0;border-radius:22px;padding:8px 16px;font:600 14px/1.2 system-ui,sans-serif;cursor:pointer}' +
+    '.climaybe-look-btn:focus-visible{outline:3px solid ' + COLOR + ';outline-offset:2px}' +
+    '[hidden].climaybe-look-box,[hidden].climaybe-look-note{display:none}';
+  (doc.head || doc.body).appendChild(style);
+
+  var boxes = [];
+  for (var b = 0; b < all.length; b += 1) {
+    var box = doc.createElement('div');
+    box.className = 'climaybe-look-box';
+    box.setAttribute('aria-hidden', 'true');
+    box.hidden = true;
+    var tag = doc.createElement('span');
+    tag.className = 'climaybe-look-tag';
+    tag.textContent = 'Changed';
+    box.appendChild(tag);
+    doc.body.appendChild(box);
+    boxes.push(box);
+  }
+
+  var ui = doc.createElement('div');
+  ui.className = 'climaybe-look-ui';
+  var note = doc.createElement('p');
+  note.className = 'climaybe-look-note';
+  note.setAttribute('role', 'status');
+  note.textContent = needs ? NOTE + ' ' + needs : NOTE;
+  note.hidden = true;
+  ui.appendChild(note);
+  var btn = doc.createElement('button');
+  btn.type = 'button';
+  btn.className = 'climaybe-look-btn';
+  ui.appendChild(btn);
+  doc.body.appendChild(ui);
+
+  // An element without visible size (empty section, closed drawer) counts as missing.
+  var rects = [];
+  var update = function () {
+    found.length = 0;
+    missing.length = 0;
+    rects.length = 0;
+    var shown = {};
+    for (var a = 0; a < all.length; a += 1) {
+      var r = all[a].getBoundingClientRect();
+      rects.push(r);
+      shown[all[a].id] = !!r && r.width > 0 && r.height > 0;
+    }
+    for (var t = 0; t < targets.length; t += 1) {
+      var any = false;
+      for (var e = 0; e < targets[t].els.length; e += 1) {
+        var el = targets[t].els[e];
+        if (!shown[el.id]) continue;
+        any = true;
+        if (found.indexOf(el) < 0) found.push(el);
+      }
+      if (!any) missing.push(targets[t].key);
+    }
+    for (var x = 0; x < boxes.length; x += 1) {
+      var vis = shown[all[x].id];
+      boxes[x].hidden = !on || !vis;
+      if (!on || !vis) continue;
+      var s = boxes[x].style;
+      s.top = rects[x].top + 'px';
+      s.left = rects[x].left + 'px';
+      s.width = rects[x].width + 'px';
+      s.height = rects[x].height + 'px';
+    }
+    // On a matched page every key should be there; otherwise the keys may be of another page.
+    var needNote = link ? missing.length > 0 : found.length === 0;
+    note.hidden = !on || !needNote;
+  };
+  var queued = false;
+  var schedule = function () {
+    if (queued || !on) return;
+    queued = true;
+    var run = function () {
+      queued = false;
+      update();
+    };
+    if (win.requestAnimationFrame) win.requestAnimationFrame(run);
+    else run();
+  };
+  var setOn = function (value) {
+    on = !!value;
+    btn.textContent = on ? 'Highlight: on' : 'Highlight: off';
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    try {
+      if (store) store.setItem(STORE_KEY, on ? 'on' : 'off');
+    } catch (e) {
+      /* storage blocked: the choice lasts until reload */
+    }
+    update();
+  };
+  var scrollToFirst = function () {
+    if (on && found.length && found[0].scrollIntoView) {
+      found[0].scrollIntoView({ block: 'start', behavior: reduced ? 'auto' : 'smooth' });
+    }
+  };
+  // The reader scrolled by hand: never scroll for them again. (Our own scrollIntoView also fires
+  // "scroll", so only input events count.)
+  var readerScrolled = false;
+  var byReader = function () {
+    readerScrolled = true;
+  };
+  win.addEventListener('wheel', byReader, { passive: true });
+  win.addEventListener('touchmove', byReader, { passive: true });
+  win.addEventListener('keydown', byReader);
+  btn.addEventListener('click', function () {
+    setOn(!on);
+  });
+  win.addEventListener('scroll', schedule, { passive: true });
+  win.addEventListener('resize', schedule, { passive: true });
+  win.addEventListener('load', function () {
+    update();
+    // Late images move the page: scroll once more, unless the reader already scrolled.
+    if (!readerScrolled) scrollToFirst();
+  });
+  if (typeof win.ResizeObserver === 'function') {
+    try {
+      var ro = new win.ResizeObserver(schedule);
+      for (var o = 0; o < all.length; o += 1) ro.observe(all[o]);
+      ro.observe(doc.body);
+    } catch (e) {
+      /* no observer: scroll, resize and load still place the outline */
+    }
+  }
+  setOn(on);
+  scrollToFirst();
+  return {
+    found: found,
+    missing: missing,
+    setOn: setOn,
+    isOn: function () {
+      return on;
+    },
+  };
+}
+
+/** The snippet file put into the preview copy. Data and code only; no Liquid tags inside {% raw %}. */
+export function lookSnippet(lookHere) {
+  const data = safeJsonForScript(pageData(lookHere));
+  const code = `(function(){var run=${lookScript.toString()};try{var d=document.getElementById('climaybe-look-data');run(JSON.parse(d.textContent),window,document);}catch(e){}})();`;
+  return [
+    SNIPPET_HEADER,
+    '{%- raw -%}',
+    `<script type="application/json" id="climaybe-look-data">${data}</script>`,
+    `<script>${code}</script>`,
+    '{%- endraw -%}',
+    '',
+  ].join('\n');
+}
+
+/** Render line before </body>: never on the live theme, never in the theme editor. */
+export function lookRenderLine() {
+  return `{%- comment -%}${LOOK_MARKER}{%- endcomment -%}{%- if theme.role != 'main' -%}{%- unless request.design_mode -%}{%- render '${LOOK_SNIPPET}' -%}{%- endunless -%}{%- endif -%}`;
+}
+
+/**
+ * Put the highlight into a theme COPY (the directory that is pushed to the preview theme).
+ * Refuses a git checkout. Never throws.
+ * @returns {{ injected: boolean, reason: string }}
+ */
+export function injectLook(dir, lookHere, log = () => {}) {
+  const done = (injected, reason) => {
+    log(`look-here inject: ${injected ? 'added' : 'skipped'} (${reason})`);
+    return { injected, reason };
+  };
+  try {
+    if (!dir || !existsSync(dir)) return done(false, 'no theme copy');
+    if (existsSync(join(dir, '.git'))) return done(false, 'this is a git checkout, not the preview copy');
+    const data = pageData(lookHere);
+    if (!data.links.some((l) => l.sections.length)) return done(false, 'no changed section to outline');
+    const layoutPath = join(dir, 'layout', 'theme.liquid');
+    if (!existsSync(layoutPath)) return done(false, 'layout/theme.liquid not found');
+    const layout = readFileSync(layoutPath, 'utf8');
+    if (layout.includes(LOOK_MARKER)) return done(false, 'already added');
+    let at = -1;
+    for (const m of layout.matchAll(/<\/body\s*>/gi)) at = m.index;
+    if (at < 0) return done(false, 'layout/theme.liquid has no </body>; the preview goes out without the highlight');
+    const snippetPath = join(dir, 'snippets', `${LOOK_SNIPPET}.liquid`);
+    if (existsSync(snippetPath) && !readFileSync(snippetPath, 'utf8').startsWith(SNIPPET_HEADER)) {
+      return done(false, `snippets/${LOOK_SNIPPET}.liquid exists and is not ours`);
+    }
+    mkdirSync(join(dir, 'snippets'), { recursive: true });
+    writeFileSync(snippetPath, lookSnippet(lookHere));
+    writeFileSync(layoutPath, `${layout.slice(0, at)}${lookRenderLine()}\n${layout.slice(at)}`);
+    return done(true, `${data.links.reduce((n, l) => n + l.sections.length, 0)} section key(s)`);
+  } catch (err) {
+    return done(false, `error: ${err?.message || err}`);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -796,6 +1292,10 @@ export function computeLookHere({ root, targets, body, files, log = () => {} }) 
     const entry = previewLinks[alias] && typeof previewLinks[alias] === 'object' ? previewLinks[alias] : {};
     const sources = { samples: entry.samples, qa: qaSamplesForStore(qaConfig, alias) };
     let links = fromBlock.get(alias) || [];
+    if (links.length) {
+      const theme = themeFor(alias);
+      links = links.map((l) => ({ ...l, sections: sectionKeysFor(theme, files, alias, templateKeyForPath(theme, l.path)) }));
+    }
     if (links.length === 0) links = linksFromFiles(themeFor(alias), files, alias, sources);
     if (links.length === 0) continue;
     result.set(alias, { version: 1, alias, domain: defaultDomain(previewLinks, alias), links: links.slice(0, MAX_LINKS_PER_STORE) });
@@ -879,7 +1379,33 @@ const isCli = (() => {
   }
 })();
 
-if (isCli) {
+/**
+ * `node look-here.mjs inject <theme-copy-dir> <look-here-<alias>.json>`
+ * Only for the preview copy; a missing data file means nothing to add. Always exits 0.
+ */
+export function mainInject(args, log = (m) => console.log(m)) {
+  const [dir, dataFile] = args;
+  if (!dir) {
+    log('look-here inject: skipped (no theme copy given)');
+    return 0;
+  }
+  const data = dataFile && existsSync(dataFile) && statSync(dataFile).size <= 65536 ? readJsonFile(dataFile) : null;
+  if (!data) {
+    log('look-here inject: skipped (no look-here data for this store)');
+    return 0;
+  }
+  injectLook(dir, data, log);
+  return 0;
+}
+
+if (isCli && process.argv[2] === 'inject') {
+  try {
+    mainInject(process.argv.slice(3));
+  } catch (err) {
+    console.log(`look-here inject: skipped (${err?.message || err})`);
+  }
+  process.exitCode = 0;
+} else if (isCli) {
   main().catch((err) => {
     console.log(`look-here: skipped (${err?.message || err})`);
     process.exitCode = 0;

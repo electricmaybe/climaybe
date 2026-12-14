@@ -150,9 +150,9 @@ jobs:
                 const tid = String(f.theme_id || '');
                 if (!/^\d+$/.test(tid)) continue;
                 const defaultHost = lhHost(lh.domain) || lhHost(String(f.store_host || '').replace(/^https?:\/\//, '').replace(/\/$/, ''));
-                const lines = [];
+                const items = [];
                 for (const link of lh.links) {
-                  if (lines.length >= LOOK_HERE_MAX_LINKS) break;
+                  if (items.length >= LOOK_HERE_MAX_LINKS) break;
                   if (!link || typeof link !== 'object') continue;
                   const host = lhHost(link.domain) || defaultHost;
                   const path = lhPath(link.path);
@@ -161,11 +161,19 @@ jobs:
                   try { url = new URL(path, `https://${host}`); } catch { continue; }
                   if (url.protocol !== 'https:' || url.host !== host) continue;
                   url.searchParams.set('preview_theme_id', tid);
-                  const label = lhText(link.label, 60) || 'Page';
+                  // Turns on the changed-section highlight on the preview page (off without it).
+                  url.hash = 'climaybe-look';
+                  items.push({ link, host, url });
+                }
+                // Links to more than one domain: the domain goes into the link text, so two
+                // links with the same label can be told apart. (host is a checked plain host name.)
+                const manyHosts = new Set(items.map((x) => x.host)).size > 1;
+                const lines = items.map(({ link, host, url }) => {
+                  const label = `${lhText(link.label, 60) || 'Page'}${manyHosts ? ` (${host})` : ''}`;
                   const what = lhSentence(link.what);
                   const needs = lhSentence(link.needs);
-                  lines.push(`- [${label}](${url.toString()})${what ? ` : ${what}` : ''}${needs ? ` ${needs}` : ''}`);
-                }
+                  return `- [${label}](${url.toString()})${what ? ` : ${what}` : ''}${needs ? ` ${needs}` : ''}`;
+                });
                 if (lines.length) out.push('', `**Look here (${lhText(f.alias || 'store', 64)})**`, '', ...lines);
               }
               if (!out.length) return [];

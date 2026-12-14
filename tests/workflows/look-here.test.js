@@ -356,8 +356,41 @@ describe('look-here: comment rendering (reusable-comment-on-pr.yml)', () => {
     const text = lines.join('\n');
     assert.match(text, /<!-- climaybe-look-here:start -->/);
     assert.match(text, /\*\*Look here \(store-a\)\*\*/);
-    assert.ok(text.includes('- [Quick order page](https://example.com/pages/contact?view=quick-order&preview_theme_id=123) : The heading is now translated. Only with a B2B login.'));
-    assert.ok(text.includes('- [Product page](https://example.no/products/sample?preview_theme_id=123) : New stock line under the price.'));
+    // Two domains in one store: the domain is part of the link text.
+    assert.ok(text.includes('- [Quick order page (example.com)](https://example.com/pages/contact?view=quick-order&preview_theme_id=123#climaybe-look) : The heading is now translated. Only with a B2B login.'));
+    assert.ok(text.includes('- [Product page (example.no)](https://example.no/products/sample?preview_theme_id=123#climaybe-look) : New stock line under the price.'));
+  });
+
+  it('same label on two domains → the domain tells them apart; one domain → label unchanged', () => {
+    const two = render([
+      frag({
+        domain: 'example.com',
+        links: [
+          { path: '/pages/contact?view=quick-order', label: 'Quick order page', what: 'x' },
+          { path: '/pages/contact?view=quick-order', domain: 'example.no', label: 'Quick order page', what: 'x' },
+        ],
+      }),
+    ]).filter((l) => l.startsWith('- ['));
+    assert.strictEqual(two.length, 2);
+    assert.ok(two[0].startsWith('- [Quick order page (example.com)](https://example.com/pages/contact?'), two[0]);
+    assert.ok(two[1].startsWith('- [Quick order page (example.no)](https://example.no/pages/contact?'), two[1]);
+    // Exactly one Markdown link per line: the domain does not break the link text.
+    for (const l of two) assert.strictEqual((l.match(/\]\(https:/g) || []).length, 1);
+
+    const one = render([
+      frag({
+        domain: 'example.com',
+        links: [
+          { path: '/pages/contact?view=quick-order', label: 'Quick order page', what: 'x' },
+          { path: '/products/sample', domain: 'example.com', label: 'Product page', what: 'x' },
+        ],
+      }),
+    ]).filter((l) => l.startsWith('- ['));
+    assert.ok(one[0].startsWith('- [Quick order page](https://example.com/'), one[0]);
+    assert.ok(one[1].startsWith('- [Product page](https://example.com/'), one[1]);
+    // A dropped link (bad path) does not count as a second domain.
+    const dropped = render([frag({ domain: 'example.com', links: [{ path: '/products/sample', label: 'Product page' }, { path: '/admin', domain: 'example.no', label: 'x' }] })]);
+    assert.ok(dropped.some((l) => l.startsWith('- [Product page](https://example.com/')));
   });
 
   it('without data → nothing', () => {
@@ -370,7 +403,7 @@ describe('look-here: comment rendering (reusable-comment-on-pr.yml)', () => {
     const many = Array.from({ length: 5 }, (_, i) => ({ path: `/pages/p${i}`, label: 'Page', what: 'x' }));
     const lines = render([frag({ domain: '', links: many })]).filter((l) => l.startsWith('- ['));
     assert.strictEqual(lines.length, 3);
-    assert.ok(lines[0].includes('](https://store-a.myshopify.com/pages/p0?preview_theme_id=123)'));
+    assert.ok(lines[0].includes('](https://store-a.myshopify.com/pages/p0?preview_theme_id=123#climaybe-look)'));
   });
 
   it('checks the data again: bad paths, hosts and theme ids are dropped; text is made harmless', () => {
@@ -390,7 +423,7 @@ describe('look-here: comment rendering (reusable-comment-on-pr.yml)', () => {
     assert.strictEqual(bullets.length, 1);
     const line = bullets[0];
     // The host falls back to the store host when the domain is not a plain host name.
-    assert.ok(line.includes('](https://store-a.myshopify.com/cart?preview_theme_id=123)'), line);
+    assert.ok(line.includes('](https://store-a.myshopify.com/cart?preview_theme_id=123#climaybe-look)'), line);
     // Exactly one real Markdown link (the one we built); everything else is escaped text.
     assert.strictEqual((line.match(/(?<!\\)\]\(/g) || []).length, 1, line);
     assert.ok(!/<img/i.test(line), line);
