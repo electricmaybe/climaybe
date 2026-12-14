@@ -42,6 +42,8 @@ jobs:
     permissions:
       contents: read
       actions: write
+      # The look-here helper reads the PR description and file list.
+      pull-requests: read
     outputs:
       theme_id: ${{ steps.push.outputs.theme_id }}
       theme_name: ${{ steps.push.outputs.theme_name }}
@@ -51,6 +53,24 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.checkout_ref != '' && inputs.checkout_ref || github.event.pull_request.head.sha || github.sha }}
+
+      # "Look here" lines for the preview comment (see pr-update.yml). Runs before the
+      # stores/<alias>/ overlay, WITHOUT any store secret; writes one JSON file for this store.
+      # A failure only drops the "Look here" lines.
+      - name: Find the changed pages (look here)
+        continue-on-error: true
+        env:
+          LOOK_HERE_TARGETS: ${{ inputs.store_alias }}
+          LOOK_HERE_OUT: ${{ runner.temp }}/look-here
+          PR_NUMBER: ${{ inputs.pr_number }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f .github/climaybe/look-here.mjs ]; then
+            echo "look-here: .github/climaybe/look-here.mjs not installed (run climaybe update-workflows); skipping."
+            exit 0
+          fi
+          env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY \
+            node .github/climaybe/look-here.mjs || echo "look-here: helper failed; the comment keeps the general links only."
 
       - name: Validate theme root
         run: |
@@ -348,6 +368,17 @@ jobs:
             theme_id: process.env.THEME_ID || '',
             store_host: url,
           };
+          // "Look here" data from the helper step (data only; checked again when the comment is rendered).
+          try {
+            const lhSafe = alias.toLowerCase().replace(/[^a-z0-9-]/g, '-') || 'store';
+            const lhFile = require('path').join(process.env.RUNNER_TEMP || '', 'look-here', `look-here-${lhSafe}.json`);
+            if (fs.existsSync(lhFile) && fs.statSync(lhFile).size <= 65536) {
+              const lh = JSON.parse(fs.readFileSync(lhFile, 'utf8'));
+              if (lh && typeof lh === 'object' && !Array.isArray(lh)) payload.look_here = lh;
+            }
+          } catch {
+            // no look-here lines
+          }
           fs.writeFileSync(fileName, JSON.stringify(payload, null, 0));
           NODE
 

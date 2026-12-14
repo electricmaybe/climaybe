@@ -80,9 +80,12 @@ export function previewCommentMatchesHead(body, headSha) {
  * @returns {string | null}
  */
 export function pickPreviewUrlFromComment(body, opts) {
-  const text = String(body || '');
+  const full = String(body || '');
   const sha = String(opts.headSha || '');
-  if (!previewCommentMatchesHead(text, sha)) return null;
+  if (!previewCommentMatchesHead(full, sha)) return null;
+  // The "Look here" block links to changed pages (deep paths, PR text); Store QA wants the
+  // general per-store preview link, so ignore that block.
+  const text = stripLookHere(full);
 
   const alias = opts.storeAlias ? String(opts.storeAlias).trim() : '';
   if (alias) {
@@ -98,6 +101,18 @@ export function pickPreviewUrlFromComment(body, opts) {
   const urls = text.match(/https?:\/\/[^\s)]+/g) || [];
   const preview = urls.find((u) => /preview_theme_id=/i.test(u));
   return preview || null;
+}
+
+/**
+ * Remove the "Look here" part of the preview comment (between its markers).
+ * An unclosed start marker drops everything after it.
+ * @param {string} body
+ */
+export function stripLookHere(body) {
+  return String(body || '').replace(
+    /<!-- climaybe-look-here:start -->[\s\S]*?(?:<!-- climaybe-look-here:end -->|$)/g,
+    ''
+  );
 }
 
 /**

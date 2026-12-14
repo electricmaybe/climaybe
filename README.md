@@ -273,6 +273,17 @@ The CLI writes config into `climaybe.config.json`:
 
 `lighthouse_workflows` gates the `lighthouse.yml` workflow, which runs only on non-draft pull requests from `staging` into `main` (with the right secrets). `store_qa_workflows: true` opts into change-aware Playwright store QA on non-draft PRs into `main` (single-store) or `live-*` (multi-store); see [Store QA](#store-qa-optional). `nightly_hotfix: true` opts into the scheduled Nightly Hotfix Tag workflow (off by default). `ai_editors` records which editors are bridged to `.config/ai/`. `harness` opts into the coding-agent harness (and lets `update` create only missing harness files). Optional `base_branch` defaults to `staging`. Optional `dev_store` overrides which domain AGENTS.md labels as the default/dev store (falls back to `default_store`). Older configs without these keys keep working: Lighthouse defaults to on when build workflows exist.
 
+Optional `preview_links` sets, per store alias, the domains and sample pages for the ["Look here" links](#look-here-links-changed-pages) in the PR preview comment. The first domain is the default for that store (without `domains`, the store host is used); `samples` maps a template key (`product`, `page.quick-order`, …) to a real storefront path:
+
+```json
+"preview_links": {
+  "store-a": {
+    "domains": ["example.com", "example.no"],
+    "samples": { "page.quick-order": "/pages/contact", "product": "/products/sample" }
+  }
+}
+```
+
 Workflows read this config at runtime — no hardcoded values in YAML files.
 
 ## Branch Strategy
@@ -365,6 +376,29 @@ Optional package, enabled via the `climaybe init` prompt (`Enable preview + clea
 | `reusable-comment-on-pr.yml` | workflow_call | Upserts one bot preview comment; aggregates `preview-fragment-*` artifacts when `use_preview_fragments` is true and removes older bot preview comments |
 | `reusable-cleanup-themes.yml` | workflow_call | `cleanup_mode: by_pr` deletes names ending with `-PR{padded}`; `orphan_pr` deletes `-PR<n>` when PR `n` is not open. Optional `result_artifact_prefix` for matrix fan-in on `pr-close` |
 | `reusable-extract-pr-number.yml` | workflow_call | Extracts padded/unpadded PR number outputs for naming and API-safe usage |
+
+#### "Look here" links (changed pages)
+
+Above the general preview links, the preview comment shows up to 3 links per store that open the exact page the PR changed:
+
+> **Look here (store-a)**
+>
+> - [Quick order page](https://example.com/pages/contact?view=quick-order&preview_theme_id=123) : The heading is now translated. Only with a B2B login.
+
+The managed helper `.github/climaybe/look-here.mjs` (plain Node, no dependencies; installed, updated and removed with the preview workflows) finds the pages in its own step, **without any store secret**:
+
+1. **A `look-here` block in the PR description** (read at run time, so `/redeploy` takes a later edit). One line per place: store alias (optional `@domain` from `preview_links`), path, what to look at, what is needed to see it (may be empty):
+
+   ````
+   ```look-here
+   store-a | /pages/contact?view=quick-order | The heading is now translated | Only with a B2B login
+   store-a@example.com | /products/sample | New stock line under the price |
+   ```
+   ````
+
+2. **Fallback: the changed files.** `templates/<type>[.<suffix>].json|liquid` (also `stores/<alias>/templates/…` for that store only), and sections, snippets and theme blocks through the templates that use them. A section in a section group (header, footer) or in the layout gives the home page ("header/footer, on every page"). Deleted files, locales, config and assets give no link.
+
+Sample pages per page type, in this order: `preview_links.<alias>.samples` in `climaybe.config.json`, then `qa/config.yml` (`products.sample`, `collections.sample`, `pages.sample`, per store under `stores:`), then safe defaults (`/`, `/cart`, `/search?q=a`, `/collections/all`). Without a known sample, a product or page gets no link (handles are never guessed). The PR text is untrusted: paths are checked (no host, no `..`, no `/admin`, `/checkout`, `/cart/add`, …), texts become plain text, refused lines are skipped with a note in the job log. If the helper fails or finds nothing, the comment is the same as before.
 
 ### Optional Liquid performance profiling package
 

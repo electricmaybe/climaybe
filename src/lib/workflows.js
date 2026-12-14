@@ -17,6 +17,27 @@ function ghWorkflowsDir(cwd = process.cwd()) {
 }
 
 /**
+ * Helper scripts installed next to the preview workflows (`.github/climaybe/`).
+ * Plain Node files without dependencies, so a theme repo runs them without an npm release.
+ * Installed, updated and removed together with the preview workflows.
+ */
+export const PREVIEW_HELPER_FILES = ['look-here.mjs'];
+
+function ghHelpersDir(cwd = process.cwd()) {
+  return join(cwd, '.github', 'climaybe');
+}
+
+function cleanHelpers(cwd = process.cwd()) {
+  const dir = ghHelpersDir(cwd);
+  if (!existsSync(dir)) return;
+  for (const f of PREVIEW_HELPER_FILES) {
+    const p = join(dir, f);
+    if (existsSync(p)) rmSync(p);
+  }
+  if (readdirSync(dir).length === 0) rmSync(dir, { recursive: true });
+}
+
+/**
  * Collect all .yml files in a directory (non-recursive).
  */
 function listYmls(dir) {
@@ -106,6 +127,7 @@ export function scaffoldWorkflows(mode = 'single', options = {}, cwd = process.c
 
   // Clean previously scaffolded files
   cleanWorkflows(cwd);
+  cleanHelpers(cwd);
 
   // Always copy shared workflows
   const sharedDir = join(TEMPLATES_DIR, 'shared');
@@ -132,6 +154,11 @@ export function scaffoldWorkflows(mode = 'single', options = {}, cwd = process.c
     const previewDir = join(TEMPLATES_DIR, 'preview');
     for (const f of listYmls(previewDir)) {
       copyWorkflow(previewDir, f, dest);
+    }
+    const helpersDest = ghHelpersDir(cwd);
+    mkdirSync(helpersDest, { recursive: true });
+    for (const f of PREVIEW_HELPER_FILES) {
+      copyWorkflow(join(TEMPLATES_DIR, 'helpers'), f, helpersDest);
     }
   }
 

@@ -31,3 +31,17 @@ Cloud/background agents: when the platform opens the PR for you, set the target/
 - Branch feature work off the resolved base branch (`git switch -c feat/... origin/staging`).
 - Open PRs as **draft**; keep them draft until the Bugbot / code review has finished and is clean. Do not merge your own PR without human approval.
 - Keep climaybe sync commit markers intact: `[hotfix-backport]`, `[stores-to-root]`, `[root-to-stores]`.
+
+## "Look here" block in theme PRs
+
+Every theme PR with a visible change has a `look-here` block in the PR description. The preview comment turns it into links to the exact pages to check.
+
+- One line per place: `store alias | path | what to look at | what is needed to see it` (last field may be empty). Add `@domain` to the alias only for a domain listed in `preview_links` in `climaybe.config.json`.
+- Max 3 lines per store. Use real paths (no guessed handles), a plain path starting with `/`, and plain words (no links, no Markdown).
+
+````markdown
+```look-here
+store-a | /pages/contact?view=quick-order | The heading is now translated | Only with a B2B login
+store-a | /products/sample | New stock line under the price |
+```
+````
