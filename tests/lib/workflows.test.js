@@ -272,6 +272,12 @@ describe('workflows', () => {
         const redeploy = readFileSync(join(workflowsDir, 'pr-preview-redeploy.yml'), 'utf-8');
         assert.match(redeploy, /issue_comment:/);
         assert.match(redeploy, /\/redeploy/);
+        assert.match(redeploy, /concurrency:/);
+        assert.match(redeploy, /Checkout trusted repo config[\s\S]*?ref: \$\{\{ github\.sha \}\}/);
+        assert.match(redeploy, /require_scoped_secret:/);
+        assert.match(redeploy, /failure_reason:/);
+        assert.match(commentWorkflow, /superseded/);
+        assert.match(commentWorkflow, /Theme Preview Failed/);
         assert.ok(hasMulti, 'expected cleanup-orphan-preview-themes.yml');
         assert.ok(hasPublish, 'expected reusable-publish-pr-preview-store.yml');
       } finally {

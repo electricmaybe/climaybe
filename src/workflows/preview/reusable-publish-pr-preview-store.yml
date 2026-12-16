@@ -25,6 +25,11 @@ on:
         type: string
         default: ''
         description: "Git ref/SHA to checkout (PR head). Empty uses the event default (pull_request head)."
+      require_scoped_secret:
+        required: false
+        type: string
+        default: 'false'
+        description: "When 'true', require SHOPIFY_STORE_URL_<store_alias_secret> and do not fall back to default SHOPIFY_STORE_URL."
     outputs:
       theme_id:
         description: "Unpublished preview theme ID after push"
@@ -35,6 +40,9 @@ on:
       share_output:
         description: "Raw theme push JSON/output"
         value: ${{ jobs.publish.outputs.share_output }}
+      head_sha:
+        description: "Verified checked-out commit SHA"
+        value: ${{ jobs.publish.outputs.head_sha }}
 
 jobs:
   publish:
@@ -46,14 +54,27 @@ jobs:
       theme_id: ${{ steps.push.outputs.theme_id }}
       theme_name: ${{ steps.push.outputs.theme_name }}
       share_output: ${{ steps.push.outputs.share_output }}
+      head_sha: ${{ steps.verify.outputs.head_sha }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.checkout_ref != '' && inputs.checkout_ref || github.event.pull_request.head.sha || github.sha }}
 
-      - name: Validate theme root
+      - name: Validate theme root and checked-out head
+        id: verify
+        env:
+          EXPECTED_REF: ${{ inputs.checkout_ref }}
         run: |
+          set -euo pipefail
+          CHECKED_OUT_SHA="$(git rev-parse HEAD)"
+          if printf '%s' "${EXPECTED_REF:-}" | grep -Eq '^[0-9a-fA-F]{40}$'; then
+            if [ "${CHECKED_OUT_SHA,,}" != "${EXPECTED_REF,,}" ]; then
+              echo "Checked-out commit (${CHECKED_OUT_SHA}) does not match expected head (${EXPECTED_REF})."
+              exit 1
+            fi
+          fi
+          echo "head_sha=${CHECKED_OUT_SHA}" >> "$GITHUB_OUTPUT"
           if [ ! -f "layout/theme.liquid" ]; then
             echo "layout/theme.liquid not found. Ensure workflow runs at theme repository root."
             exit 1
@@ -131,15 +152,26 @@ jobs:
       - name: Push unpublished preview theme
         id: push
         env:
-          SHOPIFY_STORE_URL: ${{ inputs.store_alias_secret && secrets[format('SHOPIFY_STORE_URL_{0}', inputs.store_alias_secret)] || secrets.SHOPIFY_STORE_URL }}
+          SHOPIFY_STORE_URL_SCOPED: ${{ inputs.store_alias_secret && secrets[format('SHOPIFY_STORE_URL_{0}', inputs.store_alias_secret)] || '' }}
+          SHOPIFY_STORE_URL_DEFAULT: ${{ secrets.SHOPIFY_STORE_URL }}
+          SHOPIFY_THEME_ACCESS_TOKEN_SCOPED: ${{ inputs.store_alias_secret && secrets[format('SHOPIFY_THEME_ACCESS_TOKEN_{0}', inputs.store_alias_secret)] || '' }}
+          SHOPIFY_THEME_ACCESS_TOKEN_DEFAULT: ${{ secrets.SHOPIFY_THEME_ACCESS_TOKEN }}
+          REQUIRE_SCOPED_SECRET: ${{ inputs.require_scoped_secret }}
           SHOP_CLIENT_ID: ${{ secrets.SHOP_CLIENT_ID }}
           SHOP_CLIENT_SECRET: ${{ secrets.SHOP_CLIENT_SECRET }}
-          SHOPIFY_THEME_ACCESS_TOKEN: ${{ inputs.store_alias_secret && secrets[format('SHOPIFY_THEME_ACCESS_TOKEN_{0}', inputs.store_alias_secret)] || secrets.SHOPIFY_THEME_ACCESS_TOKEN }}
           SHOP_ACCESS_TOKEN: ${{ secrets.SHOP_ACCESS_TOKEN }}
           PR_NUMBER: ${{ inputs.pr_number }}
           STORE_ALIAS: ${{ inputs.store_alias }}
         run: |
           set -euo pipefail
+
+          if [ "${REQUIRE_SCOPED_SECRET:-false}" = "true" ]; then
+            SHOPIFY_STORE_URL="${SHOPIFY_STORE_URL_SCOPED:-}"
+            SHOPIFY_THEME_ACCESS_TOKEN="${SHOPIFY_THEME_ACCESS_TOKEN_SCOPED:-}"
+          else
+            SHOPIFY_STORE_URL="${SHOPIFY_STORE_URL_SCOPED:-$SHOPIFY_STORE_URL_DEFAULT}"
+            SHOPIFY_THEME_ACCESS_TOKEN="${SHOPIFY_THEME_ACCESS_TOKEN_SCOPED:-$SHOPIFY_THEME_ACCESS_TOKEN_DEFAULT}"
+          fi
 
           if [ -z "${SHOPIFY_STORE_URL:-}" ]; then
             echo "Missing SHOPIFY_STORE_URL."
@@ -256,6 +288,12 @@ jobs:
             report_shopify_token_failure "$TOKEN_RC" "${STORE_ALIAS:-}"
             exit 1
           fi
+          echo "::add-mask::$CLI_TOKEN"
+
+          if ! printf '%s' "${PR_NUMBER:-}" | grep -Eq '^[0-9]+$'; then
+            echo "Invalid PR_NUMBER: must be numeric."
+            exit 1
+          fi
 
           UNPADDED=$((10#${PR_NUMBER}))
           PREVIEW_THEME_NAME="climaybe-pr-${UNPADDED}"
@@ -273,8 +311,18 @@ jobs:
             cat "$LIST_ERR" || true
             exit 1
           fi
+          if ! printf '%s' "$LIST_OUT" | jq -e . >/dev/null 2>&1; then
+            echo "shopify theme list returned invalid JSON; refusing to create a duplicate theme."
+            exit 1
+          fi
           EXISTING_ID="$(printf '%s' "$LIST_OUT" | jq -r --arg n "$PREVIEW_THEME_NAME" \
-            '[ .. | objects | select(has("id") and has("name")) | select(.name == $n and ((.role // "") | ascii_downcase) == "unpublished") | .id ] | sort | first // empty' 2>/dev/null || true)"
+            '[ .. | objects | select(has("id") and has("name")) | select(.name == $n and ((.role // "") | ascii_downcase) == "unpublished") | (.id | tostring) | select(test("^[0-9]+$")) ] | sort_by(tonumber) | first // empty')"
+          LIVE_IDS="$(printf '%s' "$LIST_OUT" | jq -r \
+            '[ .. | objects | select(has("id") and has("name")) | select(((.role // "") | ascii_downcase) == "live" or ((.role // "") | ascii_downcase) == "main") | (.id | tostring) ] | unique | .[]')"
+          if [ -n "$EXISTING_ID" ] && printf '%s\n' "$LIVE_IDS" | grep -qx "$EXISTING_ID"; then
+            echo "Refusing to push: matched theme id ${EXISTING_ID} is a live/main theme."
+            exit 1
+          fi
 
           OUTPUT_FILE="$(mktemp)"
           ERR_FILE="$(mktemp)"
@@ -313,11 +361,24 @@ jobs:
 
           THEME_ID="$(printf '%s' "$OUTPUT" | jq -r '.theme.id // empty' 2>/dev/null || true)"
           THEME_NAME="$(printf '%s' "$OUTPUT" | jq -r '.theme.name // empty' 2>/dev/null || true)"
+          THEME_ROLE="$(printf '%s' "$OUTPUT" | jq -r '.theme.role // empty' 2>/dev/null || true)"
           if [ -z "$THEME_ID" ]; then
-            THEME_ID="$(printf '%s' "$OUTPUT" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -1)"
+            THEME_ID="$(printf '%s' "$OUTPUT" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\?\([0-9][0-9]*\)"\?.*/\1/p' | head -1)"
           fi
-          if [ -z "$THEME_ID" ]; then
-            echo "Could not parse theme id from theme push JSON."
+          if [ -z "$THEME_ID" ] || ! printf '%s' "$THEME_ID" | grep -Eq '^[0-9]+$'; then
+            echo "Could not parse numeric theme id from theme push JSON."
+            exit 1
+          fi
+          if [ -n "$EXISTING_ID" ] && [ "$THEME_ID" != "$EXISTING_ID" ]; then
+            echo "Pushed theme id (${THEME_ID}) did not match expected unpublished theme id (${EXISTING_ID})."
+            exit 1
+          fi
+          if [ -n "$THEME_ROLE" ] && [ "${THEME_ROLE,,}" != "unpublished" ]; then
+            echo "Refusing non-unpublished preview theme role: ${THEME_ROLE}."
+            exit 1
+          fi
+          if printf '%s\n' "$LIVE_IDS" | grep -qx "$THEME_ID"; then
+            echo "Refusing preview link to live/main theme id ${THEME_ID}."
             exit 1
           fi
 
@@ -333,20 +394,31 @@ jobs:
         env:
           STORE_ALIAS: ${{ inputs.store_alias }}
           THEME_ID: ${{ steps.push.outputs.theme_id }}
-          SHOPIFY_STORE_URL: ${{ inputs.store_alias_secret && secrets[format('SHOPIFY_STORE_URL_{0}', inputs.store_alias_secret)] || secrets.SHOPIFY_STORE_URL }}
+          THEME_NAME: ${{ steps.push.outputs.theme_name }}
+          HEAD_SHA: ${{ steps.verify.outputs.head_sha }}
+          SHOPIFY_STORE_URL_SCOPED: ${{ inputs.store_alias_secret && secrets[format('SHOPIFY_STORE_URL_{0}', inputs.store_alias_secret)] || '' }}
+          SHOPIFY_STORE_URL_DEFAULT: ${{ secrets.SHOPIFY_STORE_URL }}
+          REQUIRE_SCOPED_SECRET: ${{ inputs.require_scoped_secret }}
         run: |
           node <<'NODE'
           const fs = require('fs');
           const alias = process.env.STORE_ALIAS || 'store';
           const safeAlias = alias.toLowerCase().replace(/[^a-z0-9_-]/g, '-');
           const fileName = `fragment-${safeAlias || 'store'}.json`;
-          const url = (process.env.SHOPIFY_STORE_URL || '')
+          const rawUrl =
+            process.env.REQUIRE_SCOPED_SECRET === 'true'
+              ? process.env.SHOPIFY_STORE_URL_SCOPED || ''
+              : process.env.SHOPIFY_STORE_URL_SCOPED || process.env.SHOPIFY_STORE_URL_DEFAULT || '';
+          const url = rawUrl
+            .toLowerCase()
             .replace(/^https?:\/\//, '')
             .replace(/\/.*$/, '');
           const payload = {
             alias,
             theme_id: process.env.THEME_ID || '',
+            theme_name: process.env.THEME_NAME || '',
             store_host: url,
+            head_sha: process.env.HEAD_SHA || '',
           };
           fs.writeFileSync(fileName, JSON.stringify(payload, null, 0));
           NODE
