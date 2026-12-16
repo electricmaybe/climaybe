@@ -13,6 +13,15 @@ permissions:
   pull-requests: write
   actions: write
 
+# Cancel an older in-flight /redeploy on the same PR when a newer /redeploy arrives;
+# non-/redeploy comments get a unique run-scoped group so they never cancel a running redeploy.
+concurrency:
+  group: >-
+    ${{ github.event.issue.pull_request && startsWith(github.event.comment.body, '/redeploy')
+    && format('pr-preview-redeploy-{0}', github.event.issue.number)
+    || format('pr-preview-redeploy-ignore-{0}', github.run_id) }}
+  cancel-in-progress: true
+
 jobs:
   prepare:
     if: >
@@ -25,6 +34,8 @@ jobs:
       head_sha: ${{ steps.gate.outputs.head_sha }}
       head_ref: ${{ steps.gate.outputs.head_ref }}
       base_ref: ${{ steps.gate.outputs.base_ref }}
+      resolve_ok: ${{ steps.resolve.outputs.resolve_ok }}
+      error_reason: ${{ steps.resolve.outputs.error_reason }}
       preview_targets_json: ${{ steps.resolve.outputs.preview_targets_json }}
       store_alias: ${{ steps.resolve.outputs.store_alias }}
       store_alias_secret: ${{ steps.resolve.outputs.store_alias_secret }}
@@ -59,7 +70,22 @@ jobs:
               pull_number: context.issue.number,
             });
 
-            if (pr.head.repo?.full_name !== `${context.repo.owner}/${context.repo.repo}`) {
+            if (pr.state !== 'open') {
+              core.setOutput('allowed', 'false');
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body: '⚠️ `/redeploy` only supports open pull requests.',
+              });
+              return;
+            }
+
+            const expectedRepo = `${context.repo.owner}/${context.repo.repo}`;
+            const sameRepo =
+              pr.head.repo?.full_name === expectedRepo &&
+              (!pr.head.repo?.id || !pr.base.repo?.id || pr.head.repo.id === pr.base.repo.id);
+            if (!sameRepo) {
               core.setOutput('allowed', 'false');
               await github.rest.issues.createComment({
                 owner: context.repo.owner,
@@ -67,6 +93,13 @@ jobs:
                 issue_number: context.issue.number,
                 body: '⚠️ `/redeploy` only supports pull requests from this repository (not forks).',
               });
+              return;
+            }
+
+            const headSha = String(pr.head.sha || '');
+            if (!/^[0-9a-f]{40}$/i.test(headSha)) {
+              core.setOutput('allowed', 'false');
+              core.setFailed(`PR #${pr.number} did not resolve an immutable 40-character head SHA.`);
               return;
             }
 
@@ -79,15 +112,17 @@ jobs:
 
             core.setOutput('allowed', 'true');
             core.setOutput('pr_number', String(pr.number));
-            core.setOutput('head_sha', pr.head.sha);
+            core.setOutput('head_sha', headSha);
             core.setOutput('head_ref', pr.head.ref);
             core.setOutput('base_ref', pr.base.ref);
 
-      - name: Checkout for store config
+      # Read store authorization from the trusted default branch, not the PR head.
+      - name: Checkout trusted repo config
         if: steps.gate.outputs.allowed == 'true'
         uses: actions/checkout@v4
         with:
-          ref: ${{ steps.gate.outputs.head_sha }}
+          ref: ${{ github.sha }}
+          fetch-depth: 1
 
       - name: Resolve preview store targets
         if: steps.gate.outputs.allowed == 'true'
@@ -98,15 +133,32 @@ jobs:
         run: |
           node <<'NODE' >>"$GITHUB_OUTPUT"
           const fs = require('fs');
-          const cfg = JSON.parse(fs.readFileSync('climaybe.config.json', 'utf8'));
-          const stores = cfg?.stores || {};
+          const emitFailure = (reason) => {
+            console.error(reason);
+            console.log('resolve_ok=false');
+            console.log(`error_reason=${String(reason).replace(/[\r\n]+/g, ' ')}`);
+            console.log('preview_targets_json<<PT_JSON');
+            console.log('[]');
+            console.log('PT_JSON');
+            console.log('store_alias=');
+            console.log('store_alias_secret=');
+          };
+
+          let cfg;
+          try {
+            cfg = JSON.parse(fs.readFileSync('climaybe.config.json', 'utf8'));
+          } catch {
+            emitFailure('Could not read climaybe.config.json from the default branch.');
+            process.exit(0);
+          }
+
+          const stores = cfg?.stores && typeof cfg.stores === 'object' ? cfg.stores : {};
           const keys = Object.keys(stores);
+          const hasConfiguredStores = keys.length > 0;
+          const hasStore = (alias) => Object.prototype.hasOwnProperty.call(stores, alias);
           const baseRef = process.env.BASE_REF || '';
           const headRef = process.env.HEAD_REF || '';
-          const branchRef = headRef || baseRef;
           const isMulti = keys.length > 1;
-          const isStagingLive =
-            branchRef && (/^staging-/.test(branchRef) || /^live-/.test(branchRef));
 
           const aliasToSecret = (a) => String(a).toUpperCase().replace(/-/g, '_');
           const normalizeDomain = (v) =>
@@ -114,13 +166,47 @@ jobs:
               .toLowerCase()
               .replace(/^https?:\/\//, '')
               .replace(/\/.*$/, '');
+          const parseStoreBranch = (ref) => {
+            const m = String(ref || '').match(/^(?:staging|live)-(.+)$/);
+            return m ? m[1] : '';
+          };
 
+          const headStoreAlias = parseStoreBranch(headRef);
+          const baseStoreAlias = parseStoreBranch(baseRef);
+          const headMatchedStore = headStoreAlias && hasStore(headStoreAlias) ? headStoreAlias : '';
+          const baseMatchedStore = baseStoreAlias && hasStore(baseStoreAlias) ? baseStoreAlias : '';
+
+          // Fail closed if the target branch names a store alias not authorized in climaybe.config.json.
+          if (baseStoreAlias && hasConfiguredStores && !baseMatchedStore) {
+            emitFailure(`Target branch "${baseRef}" references unknown store alias "${baseStoreAlias}".`);
+            process.exit(0);
+          }
+
+          // Fail closed if head and base name two different authorized stores.
+          if (headMatchedStore && baseMatchedStore && headMatchedStore !== baseMatchedStore) {
+            emitFailure(
+              `Branch "${headRef}" and target "${baseRef}" reference different stores (${headMatchedStore} vs ${baseMatchedStore}).`
+            );
+            process.exit(0);
+          }
+
+          const scopedAlias = headMatchedStore || baseMatchedStore || '';
           let targets = [];
-          if (isMulti && !isStagingLive) {
-            targets = keys.map((alias) => ({ alias, alias_secret: aliasToSecret(alias) }));
-          } else if (isStagingLive) {
-            let a = branchRef.replace(/^staging-/, '').replace(/^live-/, '');
-            targets = [{ alias: a, alias_secret: aliasToSecret(a) }];
+
+          if (scopedAlias) {
+            targets = [
+              {
+                alias: scopedAlias,
+                alias_secret: aliasToSecret(scopedAlias),
+                require_scoped_secret: isMulti ? 'true' : 'false',
+              },
+            ];
+          } else if (isMulti) {
+            targets = keys.map((alias) => ({
+              alias,
+              alias_secret: aliasToSecret(alias),
+              require_scoped_secret: 'true',
+            }));
           } else {
             const defaultStoreNorm = normalizeDomain(cfg?.default_store);
             let alias = '';
@@ -138,14 +224,22 @@ jobs:
               alias = sub.replace(/[^a-z0-9-]/g, '-').replace(/-+/g, '-') || 'default';
             }
             if (!alias) alias = 'default';
-            targets = [{ alias, alias_secret: aliasToSecret(alias) }];
+            targets = [
+              {
+                alias,
+                alias_secret: aliasToSecret(alias),
+                require_scoped_secret: 'false',
+              },
+            ];
           }
 
           if (targets.length === 0 || targets.some((t) => !t.alias)) {
-            console.error('Could not resolve store targets from climaybe.config.json');
-            process.exit(1);
+            emitFailure('Could not resolve store targets from climaybe.config.json.');
+            process.exit(0);
           }
 
+          console.log('resolve_ok=true');
+          console.log('error_reason=');
           console.log('preview_targets_json<<PT_JSON');
           console.log(JSON.stringify(targets));
           console.log('PT_JSON');
@@ -155,7 +249,7 @@ jobs:
 
   validate-secrets-per-store:
     needs: [prepare]
-    if: needs.prepare.outputs.allowed == 'true'
+    if: needs.prepare.outputs.allowed == 'true' && needs.prepare.outputs.resolve_ok == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -168,12 +262,18 @@ jobs:
           SHOPIFY_THEME_ACCESS_TOKEN_SCOPED: ${{ secrets[format('SHOPIFY_THEME_ACCESS_TOKEN_{0}', matrix.alias_secret)] }}
           SHOPIFY_STORE_URL_DEFAULT: ${{ secrets.SHOPIFY_STORE_URL }}
           SHOPIFY_THEME_ACCESS_TOKEN_DEFAULT: ${{ secrets.SHOPIFY_THEME_ACCESS_TOKEN }}
+          REQUIRE_SCOPED_SECRET: ${{ matrix.require_scoped_secret }}
           SHOP_CLIENT_ID: ${{ secrets.SHOP_CLIENT_ID }}
           SHOP_CLIENT_SECRET: ${{ secrets.SHOP_CLIENT_SECRET }}
           SHOP_ACCESS_TOKEN: ${{ secrets.SHOP_ACCESS_TOKEN }}
         run: |
-          SHOPIFY_STORE_URL="${SHOPIFY_STORE_URL_SCOPED:-$SHOPIFY_STORE_URL_DEFAULT}"
-          SHOPIFY_THEME_ACCESS_TOKEN="${SHOPIFY_THEME_ACCESS_TOKEN_SCOPED:-$SHOPIFY_THEME_ACCESS_TOKEN_DEFAULT}"
+          if [ "${REQUIRE_SCOPED_SECRET:-false}" = "true" ]; then
+            SHOPIFY_STORE_URL="${SHOPIFY_STORE_URL_SCOPED:-}"
+            SHOPIFY_THEME_ACCESS_TOKEN="${SHOPIFY_THEME_ACCESS_TOKEN_SCOPED:-}"
+          else
+            SHOPIFY_STORE_URL="${SHOPIFY_STORE_URL_SCOPED:-$SHOPIFY_STORE_URL_DEFAULT}"
+            SHOPIFY_THEME_ACCESS_TOKEN="${SHOPIFY_THEME_ACCESS_TOKEN_SCOPED:-$SHOPIFY_THEME_ACCESS_TOKEN_DEFAULT}"
+          fi
           HAS_AUTH=false
           if [ -n "$SHOP_CLIENT_ID" ] && [ -n "$SHOP_CLIENT_SECRET" ]; then
             HAS_AUTH=true
@@ -187,7 +287,10 @@ jobs:
 
   publish-preview-store:
     needs: [prepare, validate-secrets-per-store]
-    if: needs.prepare.outputs.allowed == 'true'
+    if: >
+      needs.prepare.outputs.allowed == 'true' &&
+      needs.prepare.outputs.resolve_ok == 'true' &&
+      needs.validate-secrets-per-store.result == 'success'
     strategy:
       fail-fast: false
       matrix:
@@ -197,12 +300,13 @@ jobs:
       pr_number: ${{ needs.prepare.outputs.pr_number }}
       store_alias: ${{ matrix.alias }}
       store_alias_secret: ${{ matrix.alias_secret }}
+      require_scoped_secret: ${{ matrix.require_scoped_secret }}
       checkout_ref: ${{ needs.prepare.outputs.head_sha }}
     secrets: inherit
 
   comment-on-pr:
-    needs: [prepare, publish-preview-store]
-    if: needs.prepare.outputs.allowed == 'true'
+    needs: [prepare, validate-secrets-per-store, publish-preview-store]
+    if: always() && needs.prepare.outputs.allowed == 'true' && !cancelled()
     uses: ./.github/workflows/reusable-comment-on-pr.yml
     with:
       theme_id: ${{ needs.publish-preview-store.outputs.theme_id }}
@@ -214,21 +318,35 @@ jobs:
       # issue_comment payload has no pull_request.head; pass the published PR head.
       head_ref: ${{ needs.prepare.outputs.head_ref }}
       head_sha: ${{ needs.prepare.outputs.head_sha }}
+      status: ${{ (needs.prepare.outputs.resolve_ok == 'true' && needs.validate-secrets-per-store.result == 'success' && needs.publish-preview-store.result == 'success') && 'success' || 'failure' }}
+      failure_reason: ${{ needs.prepare.outputs.resolve_ok != 'true' && (needs.prepare.outputs.error_reason || 'Could not resolve an authorized store target.') || (needs.validate-secrets-per-store.result != 'success' && 'Missing Shopify store URL or auth secret for target store.') || (needs.publish-preview-store.result != 'success' && 'Preview theme publish failed.') || '' }}
     secrets: inherit
 
   acknowledge:
-    needs: [prepare, comment-on-pr]
-    if: needs.prepare.outputs.allowed == 'true' && always()
+    needs: [prepare, validate-secrets-per-store, publish-preview-store, comment-on-pr]
+    if: always() && needs.prepare.outputs.allowed == 'true' && !cancelled()
     runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     steps:
       - name: React to /redeploy comment
         uses: actions/github-script@v7
         with:
           script: |
-            const ok = '${{ needs.comment-on-pr.result }}' === 'success';
+            const superseded = '${{ needs.comment-on-pr.outputs.superseded }}' === 'true';
+            if (superseded) {
+              console.log('Redeploy run was superseded by a newer PR head; skipping reaction.');
+              return;
+            }
+            const publishOk =
+              '${{ needs.prepare.outputs.resolve_ok }}' === 'true' &&
+              '${{ needs.validate-secrets-per-store.result }}' === 'success' &&
+              '${{ needs.publish-preview-store.result }}' === 'success';
+            const ok = publishOk && '${{ needs.comment-on-pr.result }}' === 'success';
             await github.rest.reactions.createForIssueComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
               comment_id: context.payload.comment.id,
               content: ok ? 'rocket' : 'confused',
             });
+            if (!ok) {
+              core.setFailed('PR preview redeploy failed; see the PR preview comment and workflow logs.');
+            }

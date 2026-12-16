@@ -34,6 +34,20 @@ on:
         type: string
         default: ''
         description: "PR head commit that was published (see head_ref)."
+      status:
+        required: false
+        type: string
+        default: 'success'
+        description: "'success' to post preview links, or 'failure' to post one concise failure status in the same PR comment."
+      failure_reason:
+        required: false
+        type: string
+        default: ''
+        description: "Concise failure summary when status is 'failure'."
+    outputs:
+      superseded:
+        description: "'true' if the PR head moved to a newer commit before updating the comment"
+        value: ${{ jobs.comment.outputs.superseded }}
 
 jobs:
   comment:
@@ -42,9 +56,11 @@ jobs:
       contents: read
       actions: read
       pull-requests: write
+    outputs:
+      superseded: ${{ steps.comment.outputs.superseded }}
     steps:
       - name: Download preview fragments (multi-store / matrix publish)
-        if: inputs.use_preview_fragments == 'true'
+        if: inputs.use_preview_fragments == 'true' && inputs.status != 'failure'
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
@@ -53,6 +69,7 @@ jobs:
           path: preview-fragments
 
       - name: Post preview comment
+        id: comment
         uses: actions/github-script@v7
         env:
           SHOPIFY_STORE_URL: ${{ inputs.store_alias_secret && secrets[format('SHOPIFY_STORE_URL_{0}', inputs.store_alias_secret)] || secrets.SHOPIFY_STORE_URL }}
@@ -63,13 +80,43 @@ jobs:
           PR_NUMBER: ${{ inputs.pr_number }}
           STORE_ALIAS: ${{ inputs.store_alias }}
           USE_PREVIEW_FRAGMENTS: ${{ inputs.use_preview_fragments }}
+          PREVIEW_STATUS: ${{ inputs.status }}
+          FAILURE_REASON: ${{ inputs.failure_reason }}
+          WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         with:
           script: |
             const fs = require('fs');
             const path = require('path');
-            const issueNumber = parseInt(process.env.PR_NUMBER);
+            const issueNumber = parseInt(process.env.PR_NUMBER, 10);
             const useFragments = process.env.USE_PREVIEW_FRAGMENTS === 'true';
+            const requestedStatus = String(process.env.PREVIEW_STATUS || 'success').trim().toLowerCase();
+            const failureReason = String(process.env.FAILURE_REASON || '').trim();
+            const runUrl = String(process.env.WORKFLOW_RUN_URL || '').trim();
             const marker = '<!-- climaybe-preview-comment -->';
+
+            const fullSha = process.env.HEAD_SHA_INPUT || context.payload.pull_request?.head?.sha || context.sha || '';
+            const branchRef =
+              process.env.HEAD_REF_INPUT ||
+              context.payload.pull_request?.head?.ref ||
+              String(context.ref || '').replace('refs/heads/', '');
+
+            // A newer PR head supersedes this result: never overwrite the comment with a stale head.
+            if (Number.isFinite(issueNumber) && issueNumber > 0 && fullSha) {
+              const { data: currentPr } = await github.rest.pulls.get({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: issueNumber,
+              });
+              const currentHeadSha = String(currentPr?.head?.sha || '');
+              if (currentHeadSha && currentHeadSha !== fullSha) {
+                console.log(
+                  `Skipping preview comment update for PR #${issueNumber}: head ${fullSha} was superseded by ${currentHeadSha}.`
+                );
+                core.setOutput('superseded', 'true');
+                return;
+              }
+            }
+            core.setOutput('superseded', 'false');
 
             const walkJsonFiles = (dir) => {
               const out = [];
@@ -92,80 +139,116 @@ jobs:
               return out;
             };
 
-            let fragments = [];
-            if (useFragments) {
-              fragments = walkJsonFiles('preview-fragments');
-            }
-
-            const fullSha = process.env.HEAD_SHA_INPUT || context.payload.pull_request?.head?.sha || context.sha || '';
-            const parts = [
-              marker,
-              fullSha ? `<!-- climaybe-preview-sha:${fullSha} -->` : '',
-              '## 🎨 Theme Preview Generated',
-              '',
-              `**Branch:** ${process.env.HEAD_REF_INPUT || context.payload.pull_request?.head?.ref || context.ref.replace('refs/heads/', '')}`,
-              // Full SHA so Store QA can pin the preview to this exact head (fail closed on mismatch).
-              `**Commit:** ${fullSha}`
-            ].filter(Boolean);
-
-            if (fragments.length > 0) {
-              parts.push('', '### Preview links (per store)');
-              const uniqueByAlias = new Map();
-              for (const f of fragments) {
-                const alias = String(f.alias || '').trim() || 'store';
-                uniqueByAlias.set(alias, f);
-              }
-              const byAlias = [...uniqueByAlias.values()].sort((a, b) => String(a.alias).localeCompare(String(b.alias)));
-              for (const f of byAlias) {
-                const host = (f.store_host || '').replace(/\/$/, '');
-                const tid = f.theme_id || '';
-                const alias = f.alias || 'store';
-                if (host && tid) {
-                  const previewUrl = `https://${host}?preview_theme_id=${tid}`;
-                  const editorUrl = `https://${host}/admin/themes/${tid}/editor`;
-                  parts.push('', `- [${alias} preview](${previewUrl}) · [${alias} editor preview](${editorUrl})`);
-                }
-              }
-            } else if (useFragments) {
-              parts.push(
-                '',
-                '*(Could not load per-store preview fragments from workflow artifacts; see the publish job logs.)*'
-              );
-            } else {
-              const storeDomain = (process.env.SHOPIFY_STORE_URL || '')
+            const normalizeHost = (value) =>
+              String(value || '')
+                .trim()
+                .toLowerCase()
                 .replace(/^https?:\/\//, '')
-                .replace(/\/$/, '');
-              const themeId = process.env.THEME_ID || '';
-              const shareOutput = process.env.SHARE_OUTPUT || '';
-              const alias = String(process.env.STORE_ALIAS || '').trim();
-              const previewLabel = alias ? `${alias} preview` : 'theme preview';
-              const editorLabel = alias ? `${alias} editor preview` : 'editor preview';
-              parts.push('', `**Store:** ${process.env.SHOPIFY_STORE_URL || 'N/A'}`);
-              let previewUrl = '';
-              let editorUrl = '';
-              if (storeDomain && themeId) {
-                previewUrl = `https://${storeDomain}?preview_theme_id=${themeId}`;
-                editorUrl = `https://${storeDomain}/admin/themes/${themeId}/editor`;
-              }
-              if (previewUrl) {
-                const links = [`[${previewLabel}](${previewUrl})`];
-                if (editorUrl) links.push(`[${editorLabel}](${editorUrl})`);
-                parts.push('', links.join(' · '));
-              }
-              if (shareOutput.trim()) {
-                parts.push('', '### Share Output', '```', shareOutput, '```');
-              }
+                .replace(/\/.*$/, '');
+
+            let fragments = [];
+            if (useFragments && requestedStatus !== 'failure') {
+              fragments = walkJsonFiles('preview-fragments').filter((f) => {
+                const fragSha = String(f?.head_sha || '').trim();
+                return !fragSha || !fullSha || fragSha.toLowerCase() === fullSha.toLowerCase();
+              });
             }
 
             const updatedAt = new Date().toISOString().replace('T', ' ').replace('Z', ' UTC');
-            parts.push(
-              '',
-              '---',
-              `*Unpublished theme \`climaybe-pr-${issueNumber}\` (listed in Online Store → Themes; counts against the store's theme limit). Deleted when this PR closes.*`,
-              'Comment `/redeploy` on this PR to push the preview again.',
-              `*Updated: ${updatedAt}*`
-            );
-            const body = parts.join('\n');
+            let body = '';
+            let missingLinksError = '';
+
+            if (requestedStatus !== 'failure') {
+              // Full SHA so Store QA can pin the preview to this exact head (fail closed on mismatch).
+              const header = [
+                marker,
+                ...(fullSha ? [`<!-- climaybe-preview-sha:${fullSha} -->`] : []),
+                '## 🎨 Theme Preview Generated',
+                '',
+                `**Branch:** ${branchRef}`,
+                `**Commit:** ${fullSha}`,
+              ];
+
+              if (useFragments) {
+                const uniqueByAlias = new Map();
+                for (const f of fragments) {
+                  const alias = String(f?.alias || '').trim() || 'store';
+                  const host = normalizeHost(f?.store_host);
+                  const tid = String(f?.theme_id || '').trim();
+                  if (host && /^[0-9]+$/.test(tid)) {
+                    uniqueByAlias.set(alias, { alias, host, tid });
+                  }
+                }
+                const byAlias = [...uniqueByAlias.values()].sort((a, b) => a.alias.localeCompare(b.alias));
+                if (byAlias.length > 0) {
+                  header.push('', '### Preview links (per store)');
+                  for (const { alias, host, tid } of byAlias) {
+                    const previewUrl = `https://${host}?preview_theme_id=${tid}`;
+                    const editorUrl = `https://${host}/admin/themes/${tid}/editor`;
+                    header.push('', `- [${alias} preview](${previewUrl}) · [${alias} editor preview](${editorUrl})`);
+                  }
+                  header.push(
+                    '',
+                    '---',
+                    `*Unpublished theme \`climaybe-pr-${issueNumber}\` (listed in Online Store → Themes; counts against the store's theme limit). Deleted when this PR closes.*`,
+                    'Comment `/redeploy` on this PR to push the preview again.',
+                    `*Updated: ${updatedAt}*`
+                  );
+                  body = header.join('\n');
+                } else {
+                  missingLinksError = 'Could not load valid per-store preview metadata from workflow artifacts.';
+                }
+              } else {
+                const storeDomain = normalizeHost(process.env.SHOPIFY_STORE_URL);
+                const themeId = String(process.env.THEME_ID || '').trim();
+                const shareOutput = process.env.SHARE_OUTPUT || '';
+                const alias = String(process.env.STORE_ALIAS || '').trim();
+                const previewLabel = alias ? `${alias} preview` : 'theme preview';
+                const editorLabel = alias ? `${alias} editor preview` : 'editor preview';
+                header.push('', `**Store:** ${process.env.SHOPIFY_STORE_URL || 'N/A'}`);
+                let previewUrl = '';
+                let editorUrl = '';
+                if (storeDomain && /^[0-9]+$/.test(themeId)) {
+                  previewUrl = `https://${storeDomain}?preview_theme_id=${themeId}`;
+                  editorUrl = `https://${storeDomain}/admin/themes/${themeId}/editor`;
+                }
+                if (previewUrl) {
+                  const links = [`[${previewLabel}](${previewUrl})`];
+                  if (editorUrl) links.push(`[${editorLabel}](${editorUrl})`);
+                  header.push('', links.join(' · '));
+                }
+                if (shareOutput.trim()) {
+                  header.push('', '### Share Output', '```', shareOutput, '```');
+                }
+                header.push(
+                  '',
+                  '---',
+                  `*Unpublished theme \`climaybe-pr-${issueNumber}\` (listed in Online Store → Themes; counts against the store's theme limit). Deleted when this PR closes.*`,
+                  'Comment `/redeploy` on this PR to push the preview again.',
+                  `*Updated: ${updatedAt}*`
+                );
+                body = header.join('\n');
+              }
+            }
+
+            if (!body) {
+              const reasonText =
+                failureReason || missingLinksError || 'Could not publish an unpublished preview theme for this head.';
+              const failureParts = [
+                marker,
+                '## ⚠️ Theme Preview Failed',
+                '',
+                `**Branch:** ${branchRef}`,
+                `**Commit:** ${fullSha}`,
+                `**Status:** ${reasonText}`,
+                ...(runUrl ? [`**Run:** [View workflow logs](${runUrl})`] : []),
+                '',
+                '---',
+                'Comment `/redeploy` on this PR to retry pushing the preview.',
+                `*Updated: ${updatedAt}*`,
+              ];
+              body = failureParts.join('\n');
+            }
 
             const comments = await github.paginate(github.rest.issues.listComments, {
               owner: context.repo.owner,
@@ -177,7 +260,10 @@ jobs:
               .filter((c) => {
                 const text = String(c.body || '');
                 const botLike = c.user?.type === 'Bot' || String(c.user?.login || '').endsWith('[bot]');
-                const previewLike = text.includes(marker) || text.includes('## 🎨 Theme Preview Generated');
+                const previewLike =
+                  text.includes(marker) ||
+                  text.includes('## 🎨 Theme Preview Generated') ||
+                  text.includes('## ⚠️ Theme Preview Failed');
                 return botLike && previewLike;
               })
               .sort((a, b) => a.id - b.id);
@@ -204,4 +290,8 @@ jobs:
                 repo: context.repo.repo,
                 body
               });
+            }
+
+            if (missingLinksError) {
+              core.setFailed(missingLinksError);
             }
