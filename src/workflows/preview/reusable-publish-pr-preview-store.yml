@@ -21,6 +21,18 @@ on:
         required: true
         type: string
         description: "Output theme_build of the prepare workflow. 'true': the compiled files must be there."
+      head_sha:
+        required: true
+        type: string
+        description: "Commit of the theme copy. It is pushed only while the PR is open and this is its newest commit."
+      checked_attempt:
+        required: true
+        type: string
+        description: "Run attempt (github.run_attempt) of the job that chose the commit. Any other attempt is refused."
+      how_to_repeat:
+        required: true
+        type: string
+        description: "What to do instead of 'Re-run failed jobs', for the error text"
     secrets:
       # The values of this one store only; the caller looks them up by name (see pr-update.yml).
       SHOPIFY_STORE_URL:
@@ -43,16 +55,34 @@ on:
       share_output:
         description: "Raw theme push JSON/output"
         value: ${{ jobs.publish.outputs.share_output }}
+      superseded:
+        description: "'true' when the PR was closed or has a newer commit; nothing was pushed"
+        value: ${{ jobs.publish.outputs.superseded }}
 
 jobs:
   publish:
     runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
-    permissions: {}
+    permissions:
+      # Only to read the state and the newest commit of the PR right before the push.
+      pull-requests: read
     outputs:
+      superseded: ${{ steps.pr.outputs.superseded }}
       theme_id: ${{ steps.check.outputs.theme_id }}
       theme_name: ${{ steps.push.outputs.theme_name }}
       share_output: ${{ steps.push.outputs.share_output }}
     steps:
+      # "Re-run failed jobs" takes the results of the earlier attempt, with the commit of that time.
+      - name: Check that this run is current
+        env:
+          CHECKED_ATTEMPT: ${{ inputs.checked_attempt }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          HOW_TO_REPEAT: ${{ inputs.how_to_repeat }}
+        run: |
+          if [ -z "$RUN_ATTEMPT" ] || [ "$CHECKED_ATTEMPT" != "$RUN_ATTEMPT" ]; then
+            echo "::error title=Old run::This run was started again with the results of an earlier attempt. Nothing is published: ${HOW_TO_REPEAT}."
+            exit 1
+          fi
+
       # Own copy of the Shopify CLI, own npm cache and own home folder, all in runner.temp (emptied
       # for every job). No Actions cache and no folder that other jobs can write. A CLI installed on
       # the runner is used only when the runner user cannot change it.
@@ -176,8 +206,50 @@ jobs:
             fi
           done
 
+      # This job holds the theme of the PR (concurrency in the caller), and the cleanup of a closed PR
+      # waits for it. So a PR that is open here is cleaned after this push, never before it.
+      - name: Check that the PR is open and has no newer commit
+        id: pr
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+        with:
+          script: |
+            // newest-head:start
+            // The same text is in pr-preview-redeploy.yml, reusable-publish-pr-preview-store.yml and
+            // reusable-comment-on-pr.yml. True when the PR is open and sha is its newest commit. On a PR
+            // from a long-lived branch the build adds commits with compiled files only. No PR run follows
+            // them and the preview has these files already, so they do not count as newer.
+            const isNewest = async (pr, sha) => {
+              if (pr.state !== 'open') return false;
+              if (pr.head.sha === sha) return true;
+              const commits = await github.paginate(github.rest.pulls.listCommits, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: pr.number,
+                per_page: 100,
+              });
+              const at = commits.findIndex((c) => c.sha === sha);
+              return at >= 0 && commits[commits.length - 1].sha === pr.head.sha
+                && commits.slice(at + 1).every((c) => c.commit.message.trim() === 'chore(assets): update compiled javascript and css');
+            };
+            // newest-head:end
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: Number(process.env.PR_NUMBER),
+            });
+            if (await isNewest(pr, process.env.HEAD_SHA)) {
+              core.setOutput('current', 'true');
+            } else {
+              core.notice('The PR was closed or has a newer commit; nothing is published.');
+              core.setOutput('superseded', 'true');
+            }
+
       - name: Push unpublished preview theme
         id: push
+        if: steps.pr.outputs.current == 'true'
         env:
           SHOPIFY_STORE_URL: ${{ secrets.SHOPIFY_STORE_URL }}
           SHOP_CLIENT_ID: ${{ secrets.SHOP_CLIENT_ID }}
@@ -394,6 +466,7 @@ jobs:
       # No link goes out for a theme that is not the one this job meant to push.
       - name: Check the pushed theme
         id: check
+        if: steps.pr.outputs.current == 'true'
         env:
           PUSH_OUTPUT: ${{ steps.push.outputs.share_output }}
           EXPECTED_ID: ${{ steps.push.outputs.expected_id }}
@@ -409,6 +482,7 @@ jobs:
           echo "theme_id=$THEME_ID" >> "$GITHUB_OUTPUT"
 
       - name: Write preview fragment for PR comment
+        if: steps.pr.outputs.current == 'true'
         env:
           STORE_ALIAS: ${{ inputs.store_alias }}
           THEME_ID: ${{ steps.check.outputs.theme_id }}
@@ -439,6 +513,7 @@ jobs:
           NODE
 
       - name: Upload preview fragment
+        if: steps.pr.outputs.current == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: preview-fragment-${{ inputs.store_alias }}

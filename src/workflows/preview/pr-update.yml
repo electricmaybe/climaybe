@@ -53,7 +53,8 @@ jobs:
   publish:
     needs: [prepare]
     if: needs.prepare.outputs.theme == 'true'
-    # Same group in pr-preview-redeploy.yml: one push at a time to the theme of this PR and store.
+    # Same group in pr-preview-redeploy.yml and pr-close.yml: one job at a time for the theme of this
+    # PR and store.
     concurrency:
       group: pr-preview-theme-${{ github.event.pull_request.number }}-${{ matrix.alias }}
       cancel-in-progress: false
@@ -61,12 +62,16 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJson(needs.prepare.outputs.preview_targets_json) }}
-    permissions: {}
+    permissions:
+      pull-requests: read
     uses: ./.github/workflows/reusable-publish-pr-preview-store.yml
     with:
       pr_number: ${{ format('{0}', github.event.pull_request.number) }}
       store_alias: ${{ matrix.alias }}
       theme_build: ${{ needs.prepare.outputs.theme_build }}
+      head_sha: ${{ github.event.pull_request.head.sha }}
+      checked_attempt: ${{ needs.prepare.outputs.attempt }}
+      how_to_repeat: re-run all jobs
     # One job per store. The lookup by name happens here, so that job receives the values of its
     # own store and no other secret. SHOPIFY_*_<ALIAS> first, then the unscoped name.
     secrets:
@@ -81,7 +86,7 @@ jobs:
     # Also when one store failed: the comment lists the stores that were published. After a failed
     # prepare or build job there is no new preview at all, and the comment says so.
     if: >-
-      !cancelled() && (needs.prepare.result == 'failure'
+      !cancelled() && (needs.prepare.result == 'failure' || needs.prepare.result == 'cancelled'
       || needs.prepare.outputs.theme == 'true' && needs.publish.outputs.theme_id != '')
     permissions:
       pull-requests: write
@@ -92,6 +97,6 @@ jobs:
       store_alias: ${{ needs.prepare.outputs.store_alias }}
       use_preview_fragments: 'true'
       failure_reason: >-
-        ${{ needs.prepare.outputs.build_result == 'failure' && 'The theme build failed (npm ci or climaybe build). Nothing was published.'
-        || needs.prepare.result == 'failure' && 'The theme copy could not be prepared or built. Nothing was published.'
+        ${{ needs.prepare.result != 'success' && needs.prepare.outputs.prepared == 'true' && 'The theme build failed (npm ci or climaybe build). Nothing was published.'
+        || needs.prepare.result != 'success' && 'The theme copy could not be prepared or built. Nothing was published.'
         || '' }}

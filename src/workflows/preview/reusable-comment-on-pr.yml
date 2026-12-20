@@ -41,7 +41,7 @@ on:
         description: "One short sentence. When set, the comment says that the preview failed and has no preview link."
     outputs:
       superseded:
-        description: "'true' when a newer commit or run has taken over; the comment was left as it is"
+        description: "'true' when the PR was closed, or a newer commit or run has taken over; the comment was left as it is"
         value: ${{ jobs.comment.outputs.superseded }}
 
 jobs:
@@ -71,13 +71,32 @@ jobs:
         with:
           script: |
             if (!process.env.HEAD_SHA) return;
+            // newest-head:start
+            // The same text is in pr-preview-redeploy.yml, reusable-publish-pr-preview-store.yml and
+            // reusable-comment-on-pr.yml. True when the PR is open and sha is its newest commit. On a PR
+            // from a long-lived branch the build adds commits with compiled files only. No PR run follows
+            // them and the preview has these files already, so they do not count as newer.
+            const isNewest = async (pr, sha) => {
+              if (pr.state !== 'open') return false;
+              if (pr.head.sha === sha) return true;
+              const commits = await github.paginate(github.rest.pulls.listCommits, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: pr.number,
+                per_page: 100,
+              });
+              const at = commits.findIndex((c) => c.sha === sha);
+              return at >= 0 && commits[commits.length - 1].sha === pr.head.sha
+                && commits.slice(at + 1).every((c) => c.commit.message.trim() === 'chore(assets): update compiled javascript and css');
+            };
+            // newest-head:end
             const { data: pr } = await github.rest.pulls.get({
               owner: context.repo.owner,
               repo: context.repo.repo,
               pull_number: Number(process.env.PR_NUMBER),
             });
-            if (pr.head.sha !== process.env.HEAD_SHA) {
-              core.notice('The PR has a newer commit; the preview comment is left as it is.');
+            if (!(await isNewest(pr, process.env.HEAD_SHA))) {
+              core.notice('The PR was closed or has a newer commit; the preview comment is left as it is.');
               core.setOutput('superseded', 'true');
             }
 
@@ -364,9 +383,10 @@ jobs:
               })
               .sort((a, b) => a.id - b.id);
 
-            // Run ids only go up. A run that somebody starts again keeps its id, so it may write.
+            // Run ids only go up. A run that somebody starts again keeps its id, so it may write a result.
+            // A failure pushed nothing, so it never replaces the result of a newer run.
             const writtenBy = Math.max(0, ...managed.map((c) => Number(/<!-- climaybe-preview-run:(\d+) -->/.exec(c.body)?.[1]) || 0));
-            if (runId && writtenBy > runId && process.env.RUN_ATTEMPT === '1') {
+            if (runId && writtenBy > runId && (process.env.RUN_ATTEMPT === '1' || failure)) {
               core.notice('A newer run wrote the preview comment; it is left as it is.');
               core.setOutput('superseded', 'true');
               return;

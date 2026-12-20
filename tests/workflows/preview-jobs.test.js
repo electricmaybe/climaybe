@@ -551,14 +551,15 @@ describe('preview jobs: generated workflows', () => {
     it(`${mode}: every preview and QA job names its permissions, at most what it needs`, () => {
       const max = {
         'pr-update.yml / prepare': { contents: 'read', 'pull-requests': 'read' },
-        'pr-update.yml / publish': {},
+        'pr-update.yml / publish': { 'pull-requests': 'read' },
         'pr-update.yml / comment-on-pr': { 'pull-requests': 'write' },
         'pr-preview-redeploy.yml / gate': { 'pull-requests': 'write' },
         'pr-preview-redeploy.yml / prepare': { contents: 'read', 'pull-requests': 'read' },
-        'pr-preview-redeploy.yml / publish': {},
+        'pr-preview-redeploy.yml / publish': { 'pull-requests': 'read' },
         'pr-preview-redeploy.yml / comment-on-pr': { 'pull-requests': 'write' },
         'pr-preview-redeploy.yml / acknowledge': { 'pull-requests': 'write' },
-        'reusable-publish-pr-preview-store.yml / publish': {},
+        'reusable-prepare-pr-preview.yml / build': { contents: 'read' },
+        'reusable-publish-pr-preview-store.yml / publish': { 'pull-requests': 'read' },
         'reusable-comment-on-pr.yml / comment': { 'pull-requests': 'write' },
         'reusable-share-theme.yml / prepare': { contents: 'read' },
         'reusable-share-theme.yml / share': {},
@@ -593,6 +594,37 @@ describe('preview jobs: generated workflows', () => {
         if (job.secrets && job.secrets !== 'inherit') assert.deepStrictEqual(Object.keys(job.secrets).sort(), Object.keys(call.secrets || {}).sort(), `${f} / ${id}`);
       }
     }
+  });
+
+  it('every output that a job reads from another one is there at each level', () => {
+    const all = generated('multi');
+    const seen = new Set();
+    for (const f of PREVIEW_AND_QA.concat('pr-close.yml')) {
+      for (const [id, job] of Object.entries(all[f].jobs)) {
+        for (const [, dep, key] of json(job).matchAll(/needs\.([\w-]+)\.outputs\.(\w+)/g)) {
+          const at = `${f} / ${id}: needs.${dep}.outputs.${key}`;
+          let wf = all[f];
+          let source = dep;
+          let name = key;
+          assert.ok([job.needs].flat().includes(dep), at);
+          while (wf.jobs[source].uses) {
+            wf = all[wf.jobs[source].uses.split('/').pop()];
+            const out = (wf.on || wf[true]).workflow_call.outputs?.[name];
+            assert.ok(out, `${at}: no workflow output`);
+            [, source, name] = /jobs\.([\w-]+)\.outputs\.(\w+)/.exec(out.value);
+          }
+          const value = wf.jobs[source].outputs?.[name];
+          assert.ok(value, `${at}: no job output`);
+          for (const [, stepId, out] of value.matchAll(/steps\.([\w-]+)\.outputs\.(\w+)/g)) {
+            const s = wf.jobs[source].steps.find((x) => x.id === stepId);
+            assert.ok(s, `${at}: no step ${stepId}`);
+            assert.ok(new RegExp(`\\b${out}=|setOutput\\('${out}'`).test(`${s.run || ''}${s.with?.script || ''}`), `${at}: step ${stepId} does not set ${out}`);
+          }
+          seen.add(`${f}:${dep}.${key}`);
+        }
+      }
+    }
+    for (const want of ['pr-preview-redeploy.yml:prepare.multi_store', 'pr-preview-redeploy.yml:comment-on-pr.superseded', 'pr-preview-redeploy.yml:publish.superseded', 'pr-preview-redeploy.yml:check-store.attempt', 'pr-update.yml:prepare.attempt']) assert.ok(seen.has(want), want);
   });
 
   it('the helper steps have a short time limit', () => {

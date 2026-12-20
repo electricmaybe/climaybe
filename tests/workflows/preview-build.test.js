@@ -150,9 +150,10 @@ describe('preview build: the job that runs code of the PR', () => {
     assert.deepStrictEqual([runs(PREPARE), runs(BUILD)], [false, true]);
     for (const job of [PUBLISH, SHARE.share, ...Object.values(REDEPLOY.jobs), ...Object.values(UPDATE.jobs)]) assert.strictEqual(runs(job), false);
     for (const [name, { value }] of Object.entries(on(PREPARE_WF).workflow_call.outputs)) {
-      if (name === 'build_result') assert.strictEqual(value, '${{ jobs.build.result }}');
-      else assert.strictEqual(value, `\${{ jobs.prepare.outputs.${name} }}`);
+      assert.strictEqual(value, `\${{ jobs.prepare.outputs.${name} }}`);
     }
+    assert.strictEqual(PREPARE.outputs.prepared, "${{ steps.upload.outcome == 'success' }}");
+    assert.strictEqual(PREPARE.steps.at(-1).id, 'upload', 'the last step of the job');
     assert.strictEqual(stepOf(BUILD, 'Upload the compiled files').with.name, '${{ needs.prepare.outputs.artifact_name }}-build');
   });
 });

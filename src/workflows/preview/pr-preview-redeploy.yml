@@ -171,6 +171,8 @@ jobs:
       pull-requests: read
     outputs:
       superseded: ${{ steps.check.outputs.superseded }}
+      # "Re-run failed jobs" keeps the value of the earlier attempt; publish then refuses.
+      attempt: ${{ github.run_attempt }}
     steps:
       - name: Check the head commit and the store secrets
         id: check
@@ -185,18 +187,38 @@ jobs:
           HAS_APP: ${{ secrets.SHOP_CLIENT_ID != '' && secrets.SHOP_CLIENT_SECRET != '' }}
         with:
           script: |
+            // newest-head:start
+            // The same text is in pr-preview-redeploy.yml, reusable-publish-pr-preview-store.yml and
+            // reusable-comment-on-pr.yml. True when the PR is open and sha is its newest commit. On a PR
+            // from a long-lived branch the build adds commits with compiled files only. No PR run follows
+            // them and the preview has these files already, so they do not count as newer.
+            const isNewest = async (pr, sha) => {
+              if (pr.state !== 'open') return false;
+              if (pr.head.sha === sha) return true;
+              const commits = await github.paginate(github.rest.pulls.listCommits, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: pr.number,
+                per_page: 100,
+              });
+              const at = commits.findIndex((c) => c.sha === sha);
+              return at >= 0 && commits[commits.length - 1].sha === pr.head.sha
+                && commits.slice(at + 1).every((c) => c.commit.message.trim() === 'chore(assets): update compiled javascript and css');
+            };
+            // newest-head:end
             const { data: pr } = await github.rest.pulls.get({
               owner: context.repo.owner,
               repo: context.repo.repo,
               pull_number: Number(process.env.PR_NUMBER),
             });
-            if (pr.state !== 'open' || pr.head.sha !== process.env.HEAD_SHA) {
+            if (!(await isNewest(pr, process.env.HEAD_SHA))) {
               core.notice('The PR was closed or has a newer commit; this run publishes nothing.');
               core.setOutput('superseded', 'true');
               return;
             }
-            // One store: the unscoped names are the names of that store.
-            if (process.env.MULTI_STORE !== 'true') return;
+            // One store: the unscoped names are the names of that store. Anything but a clear "false"
+            // counts as several stores.
+            if (process.env.MULTI_STORE === 'false') return;
             const suffix = process.env.ALIAS_SECRET;
             const missing = [];
             if (process.env.HAS_STORE_URL !== 'true') missing.push(`SHOPIFY_STORE_URL_${suffix}`);
@@ -209,7 +231,7 @@ jobs:
   publish:
     needs: [gate, prepare, check-store]
     if: needs.prepare.outputs.theme == 'true' && needs.check-store.outputs.superseded != 'true'
-    # Same group in pr-update.yml: one push at a time to the theme of this PR and store.
+    # Same group in pr-update.yml and pr-close.yml: one job at a time for the theme of this PR and store.
     concurrency:
       group: pr-preview-theme-${{ needs.gate.outputs.pr_number }}-${{ matrix.alias }}
       cancel-in-progress: false
@@ -217,12 +239,16 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJson(needs.prepare.outputs.preview_targets_json) }}
-    permissions: {}
+    permissions:
+      pull-requests: read
     uses: ./.github/workflows/reusable-publish-pr-preview-store.yml
     with:
       pr_number: ${{ needs.gate.outputs.pr_number }}
       store_alias: ${{ matrix.alias }}
       theme_build: ${{ needs.prepare.outputs.theme_build }}
+      head_sha: ${{ needs.gate.outputs.head_sha }}
+      checked_attempt: ${{ needs.check-store.outputs.attempt }}
+      how_to_repeat: comment /redeploy again
     # One job per store. The lookup by name happens here, so that job receives the values of its
     # own store and no other secret. SHOPIFY_*_<ALIAS> first, then the unscoped name.
     secrets:
@@ -235,7 +261,9 @@ jobs:
   comment-on-pr:
     needs: [gate, prepare, check-store, publish]
     # Also after a failure: the comment then says so and has no link.
-    if: "!cancelled() && needs.gate.outputs.allowed == 'true' && needs.check-store.outputs.superseded != 'true'"
+    if: >-
+      !cancelled() && needs.gate.outputs.allowed == 'true'
+      && needs.check-store.outputs.superseded != 'true' && needs.publish.outputs.superseded != 'true'
     permissions:
       pull-requests: write
     uses: ./.github/workflows/reusable-comment-on-pr.yml
@@ -248,10 +276,11 @@ jobs:
       head_ref: ${{ needs.gate.outputs.head_ref }}
       head_sha: ${{ needs.gate.outputs.head_sha }}
       failure_reason: >-
-        ${{ needs.prepare.outputs.build_result == 'failure' && 'The theme build failed (npm ci or climaybe build). Nothing was published.'
+        ${{ needs.prepare.result != 'success' && needs.prepare.outputs.prepared == 'true' && 'The theme build failed (npm ci or climaybe build). Nothing was published.'
         || needs.prepare.result != 'success' && 'The theme copy could not be prepared or built. Nothing was published.'
         || needs.prepare.outputs.theme != 'true' && 'The base branch has no climaybe.config.json.'
         || needs.check-store.result != 'success' && 'The check before the push failed: the secrets of a store are not set, or the PR could not be read.'
+        || needs.publish.result != 'success' && needs.check-store.outputs.attempt != github.run_attempt && 'An old run was started again. Nothing was published.'
         || needs.publish.result != 'success' && 'The theme could not be published.'
         || '' }}
 
@@ -265,11 +294,32 @@ jobs:
       - name: React to /redeploy comment
         uses: actions/github-script@v7
         env:
-          SUPERSEDED: ${{ needs.check-store.outputs.superseded == 'true' || needs.comment-on-pr.outputs.superseded == 'true' }}
+          SUPERSEDED: ${{ needs.check-store.outputs.superseded == 'true' || needs.publish.outputs.superseded == 'true' || needs.comment-on-pr.outputs.superseded == 'true' }}
+          PR_NUMBER: ${{ needs.gate.outputs.pr_number }}
+          HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
         with:
           script: |
             if (process.env.SUPERSEDED === 'true') {
-              core.info('A newer commit or run has taken over; no reaction.');
+              const { data: pr } = await github.rest.pulls.get({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: Number(process.env.PR_NUMBER),
+              });
+              // Closed, or the same commit: the cleanup or a newer run has taken over.
+              if (pr.state !== 'open' || pr.head.sha === process.env.HEAD_SHA) return;
+              // A draft or skip-preview PR gets no preview from its new commit, so say it here.
+              await github.rest.reactions.createForIssueComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: context.payload.comment.id,
+                content: 'confused',
+              });
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: Number(process.env.PR_NUMBER),
+                body: `⚠️ The PR got a newer commit while \`/redeploy\` was running for ${process.env.HEAD_SHA}. If no preview of the newer commit follows, comment \`/redeploy\` again.`,
+              });
               return;
             }
             const ok = '${{ needs.publish.result }}' === 'success' && '${{ needs.comment-on-pr.result }}' === 'success';

@@ -56,16 +56,22 @@ function evaluate(text, ctx = {}) {
   const whole = /^\$\{\{((?:(?!\}\}).)*)\}\}$/s.exec(t);
   return whole ? value(whole[1]) : t.replace(/\$\{\{(.*?)\}\}/gs, (_, code) => value(code));
 }
+/** Does a job start? Without a status function in `if`, not after a job that failed or was skipped. */
+const starts = (job, needs) => {
+  const own = /\b(?:always|cancelled|failure|success)\(\)/.test(job.if || '');
+  if (!own && [job.needs].flat().some((n) => needs[n].result !== 'success')) return false;
+  return Boolean(evaluate(job.if ?? 'true', { needs }));
+};
 const envOf = (step, ctx) => Object.fromEntries(Object.entries(step.env || {}).map(([k, v]) => [k, String(evaluate(v, ctx))]));
 
 /** Runs an actions/github-script step with the given env. */
-async function runScript(step, env, { pr, comments = [], commentBody = '/redeploy' } = {}) {
+async function runScript(step, env, { pr, comments = [], commits = [], commentBody = '/redeploy' } = {}) {
   const r = { outputs: {}, failed: [], created: [], updated: [], reactions: [] };
   const github = {
-    paginate: async () => comments,
+    paginate: async (method) => (method === github.rest.pulls.listCommits ? commits : comments),
     rest: {
       repos: { getCollaboratorPermissionLevel: async () => ({ data: { permission: 'write' } }) },
-      pulls: { get: async () => ({ data: pr }) },
+      pulls: { get: async () => ({ data: pr }), listCommits() {} },
       reactions: { createForIssueComment: async (a) => r.reactions.push(a.content) },
       issues: {
         listComments() {},
@@ -222,6 +228,18 @@ describe('/redeploy: the check before the push', () => {
     assert.deepStrictEqual((await check(DEFAULTS, { config: CONFIG('store-a'), headRef: 'feature' })).failed, []);
   });
 
+  it('only a clear "false" counts as one store', async () => {
+    const step = stepOf(REDEPLOY.jobs['check-store'], 'Check the head commit');
+    const failed = async (MULTI_STORE) => {
+      const env = { PR_NUMBER: '7', HEAD_SHA: A, ALIAS_SECRET: 'STORE_B', MULTI_STORE, HAS_STORE_URL: 'false', HAS_STORE_TOKEN: 'false', HAS_APP: 'false' };
+      return (await runScript(step, env, { pr: { state: 'open', head: { sha: A } } })).failed.length;
+    };
+    assert.strictEqual(await failed('false'), 0);
+    for (const v of ['true', '', 'undefined', 'False', '0']) assert.strictEqual(await failed(v), 1, json(v));
+    assert.strictEqual(step.env.MULTI_STORE, '${{ needs.prepare.outputs.multi_store }}');
+    assert.deepStrictEqual([resolveStores(CONFIG('store-a')).multi_store, resolveStores(CONFIG('store-a', 'store-b')).multi_store], ['false', 'true']);
+  });
+
   it('publish runs after this check, and not for a commit that is no longer the head', async () => {
     const secrets = { ...URL_B, ...APP };
     assert.deepStrictEqual((await check(secrets)).outputs, {});
@@ -300,7 +318,7 @@ describe('preview comment', () => {
   const FRAGMENT = { alias: 'store-a', theme_id: '42', store_host: 'store-a.myshopify.com' };
   const bot = (id, body) => ({ id, body: `<!-- climaybe-preview-comment -->\n${body}`, user: { type: 'Bot' } });
   /** The comment job: the head is read first, then the comment is written. */
-  const comment = async ({ head = A, fragments = [FRAGMENT], reason = '', runId = 100, attempt = 1, comments = [bot(5, 'old')] } = {}) => {
+  const comment = async ({ head = A, prState = 'open', commits = [], fragments = [FRAGMENT], reason = '', runId = 100, attempt = 1, comments = [bot(5, 'old')] } = {}) => {
     const dir = tempDir();
     for (const f of fragments) {
       mkdirSync(join(dir, 'preview-fragments'), { recursive: true });
@@ -313,7 +331,7 @@ describe('preview comment', () => {
     };
     const first = COMMENT.steps.find((s) => s.id === 'head');
     const outputs = {};
-    if (first) ctx.steps.head = { outputs: (await runScript(first, envOf(first, ctx), { pr: { head: { sha: head } } })).outputs };
+    if (first) ctx.steps.head = { outputs: (await runScript(first, envOf(first, ctx), { pr: { state: prState, head: { sha: head } }, commits })).outputs };
     const step = stepOf(COMMENT, 'Post preview comment');
     let r = { created: [], updated: [], failed: [] };
     if (!step.if || evaluate(step.if, ctx)) {
@@ -332,6 +350,19 @@ describe('preview comment', () => {
     const same = await comment();
     assert.deepStrictEqual([same.updated[0][0], same.outputs.superseded, same.failed], [5, 'false', []]);
     assert.match(same.updated[0][1], /store-a\.myshopify\.com\?preview_theme_id=42/);
+  });
+
+  it('is left as it is when the PR was closed', async () => {
+    for (const reason of ['', 'The theme could not be published.']) {
+      const r = await comment({ prState: 'closed', reason });
+      assert.deepStrictEqual([r.created, r.updated, r.failed, r.outputs.superseded], [[], [], [], 'true']);
+    }
+  });
+
+  it('a failure of an old run that was started again does not replace the result of a newer run', async () => {
+    const newer = (await comment({ runId: 200 })).updated[0][1];
+    const r = await comment({ runId: 100, attempt: 2, reason: 'An old run was started again.', comments: [bot(5, newer)] });
+    assert.deepStrictEqual([r.created, r.updated, r.outputs.superseded], [[], [], 'true']);
   });
 
   it('is left as it is when a newer run wrote it, for a result and for a failure', async () => {
@@ -374,23 +405,23 @@ describe('/redeploy: a failure is written and keeps the run red', () => {
   const failed = { result: 'failure', outputs: {} };
   const skipped = { result: 'skipped', outputs: {} };
   const CASES = {
-    'theme build failed': { prepare: { result: 'failure', outputs: { theme: 'true', build_result: 'failure' } }, 'check-store': skipped, publish: skipped },
+    'theme build failed': { prepare: { result: 'failure', outputs: { theme: 'true', prepared: 'true' } }, 'check-store': skipped, publish: skipped },
     'could not be prepared': { prepare: failed, 'check-store': skipped, publish: skipped },
     'no climaybe.config.json': { prepare: { result: 'success', outputs: { theme: 'false' } }, 'check-store': skipped, publish: skipped },
     'secrets of a store are not set': { 'check-store': failed, publish: skipped },
     'could not be published': { publish: failed },
   };
   const reason = (needs) => evaluate(REDEPLOY.jobs['comment-on-pr'].with.failure_reason ?? "'none'", { needs });
-  const acknowledge = (needs) => {
+  const acknowledge = (needs, pr) => {
     const step = stepOf(REDEPLOY.jobs.acknowledge, 'React to /redeploy');
     const filled = { ...step, with: { script: step.with.script.replace(/\$\{\{(.*?)\}\}/g, (_, code) => evaluate(code, { needs })) } };
-    return runScript(filled, envOf(step, { needs }));
+    return runScript(filled, envOf(step, { needs }), { pr });
   };
 
   it('each failing job gives a status and a failed run', async () => {
     for (const [text, over] of Object.entries(CASES)) {
       const needs = state({ ...over, 'comment-on-pr': failed });
-      assert.strictEqual(evaluate(REDEPLOY.jobs['comment-on-pr'].if ?? 'false', { needs }), true, text);
+      for (const id of ['comment-on-pr', 'acknowledge']) assert.strictEqual(starts(REDEPLOY.jobs[id], needs), true, `${id}: ${text}`);
       assert.ok(reason(needs).includes(text), text);
       const r = await acknowledge(needs);
       assert.deepStrictEqual([r.reactions, r.failed.length], [['confused'], 1], text);
@@ -400,9 +431,9 @@ describe('/redeploy: a failure is written and keeps the run red', () => {
 
   it('a PR update writes a status when the theme could not be prepared or built, and only then', () => {
     const job = UPDATE.jobs['comment-on-pr'];
-    const at = (needs) => [evaluate(job.if, { needs }), evaluate(job.with.failure_reason, { needs })];
+    const at = (needs) => [starts(job, needs), evaluate(job.with.failure_reason, { needs })];
     const published = { result: 'success', outputs: { theme_id: '42' } };
-    const built = { result: 'failure', outputs: { theme: 'true', build_result: 'failure' } };
+    const built = { result: 'failure', outputs: { theme: 'true', prepared: 'true' } };
     const broken = at({ prepare: built, publish: skipped });
     assert.strictEqual(broken[0], true);
     assert.match(broken[1], /^The theme build failed \(npm ci or climaybe build\)\. Nothing was published\.$/);
@@ -410,11 +441,14 @@ describe('/redeploy: a failure is written and keeps the run red', () => {
     assert.strictEqual(other[0], true);
     assert.match(other[1], /could not be prepared or built/);
     for (const [prepare, publish, runs] of [
-      [{ result: 'success', outputs: { theme: 'true', build_result: 'success' } }, published, true],
-      [{ result: 'success', outputs: { theme: 'true', build_result: 'skipped' } }, { ...published, result: 'failure' }, true],
+      [{ result: 'success', outputs: { theme: 'true', prepared: 'true' } }, published, true],
+      [{ result: 'success', outputs: { theme: 'true', prepared: 'true' } }, { ...published, result: 'failure' }, true],
       [{ result: 'success', outputs: { theme: 'false' } }, skipped, false],
-      [skipped, skipped, false],
     ]) assert.deepStrictEqual(at({ prepare, publish }), [runs, '']);
+    assert.strictEqual(at({ prepare: skipped, publish: skipped })[0], false, 'a draft');
+    const late = at({ prepare: { ...built, result: 'cancelled' }, publish: skipped });
+    assert.strictEqual(late[0], true, 'the build ran into its time limit');
+    assert.match(late[1], /^The theme build failed/);
   });
 
   it('a good run has no status text and gets the rocket; a refused command writes nothing', async () => {
@@ -425,13 +459,115 @@ describe('/redeploy: a failure is written and keeps the run red', () => {
     for (const id of ['comment-on-pr', 'acknowledge']) assert.strictEqual(evaluate(REDEPLOY.jobs[id].if, { needs: refused }), false, id);
   });
 
-  it('a run that a newer one has taken over stays silent', async () => {
-    const before = state({ 'check-store': { result: 'success', outputs: { superseded: 'true' } }, publish: skipped, 'comment-on-pr': skipped });
-    assert.strictEqual(evaluate(REDEPLOY.jobs['comment-on-pr'].if, { needs: before }), false);
-    for (const needs of [before, state({ 'comment-on-pr': { result: 'success', outputs: { superseded: 'true' } } })]) {
-      const r = await acknowledge(needs);
-      assert.deepStrictEqual([r.reactions, r.failed], [[], []]);
+  it('a newer commit: confused reaction and a short note; a closed PR or a newer run: nothing', async () => {
+    const taken = { result: 'success', outputs: { superseded: 'true' } };
+    const states = {
+      'check-store': state({ 'check-store': taken, publish: skipped, 'comment-on-pr': skipped }),
+      publish: state({ publish: taken, 'comment-on-pr': skipped }),
+      'comment-on-pr': state({ 'comment-on-pr': taken }),
+    };
+    for (const [at, needs] of Object.entries(states)) {
+      needs.gate.outputs = { allowed: 'true', pr_number: '7', head_sha: A };
+      if (at !== 'comment-on-pr') assert.strictEqual(starts(REDEPLOY.jobs['comment-on-pr'], needs), false, at);
+      assert.strictEqual(starts(REDEPLOY.jobs.acknowledge, needs), true, at);
+      const note = await acknowledge(needs, { state: 'open', draft: true, head: { sha: B } });
+      assert.deepStrictEqual([note.reactions, note.created.length, note.failed], [['confused'], 1, []], at);
+      assert.match(note.created[0], /newer commit .*comment `\/redeploy` again\.$/);
+      assert.ok(note.created[0].includes(A) && !note.created[0].includes('climaybe-preview-comment'));
+      for (const pr of [{ state: 'closed', head: { sha: B } }, { state: 'open', head: { sha: A } }]) {
+        const r = await acknowledge(needs, pr);
+        assert.deepStrictEqual([r.reactions, r.created, r.failed], [[], [], []], at);
+      }
     }
+  });
+});
+
+describe('"Re-run failed jobs" of an old run', () => {
+  const step = stepOf(PUBLISH, 'Check that this run is current');
+  const WHERE = { 'pr-update.yml': UPDATE, 'pr-preview-redeploy.yml': REDEPLOY };
+
+  it('publish refuses results of an earlier attempt, before it does anything else', () => {
+    assert.strictEqual(PUBLISH.steps[0], step);
+    assert.ok(!step.if && !step['continue-on-error']);
+    const at = (checked, attempt) => {
+      const ctx = { inputs: { checked_attempt: checked, how_to_repeat: 'comment /redeploy again' }, github: { run_attempt: attempt } };
+      return runShell(step, envOf(step, ctx));
+    };
+    for (const [checked, attempt] of [['1', 1], ['2', 2]]) assert.strictEqual(at(checked, attempt).status, 0);
+    for (const [checked, attempt] of [['1', 2], ['2', 3], ['', 1], ['', '']]) {
+      const r = at(checked, attempt);
+      assert.strictEqual(r.status, 1, `${checked}/${attempt}`);
+      assert.match(r.log, /::error title=Old run::.*Nothing is published: comment \/redeploy again\./);
+    }
+  });
+
+  it('the attempt comes from the job that chose the commit', () => {
+    assert.strictEqual(REDEPLOY.jobs['check-store'].outputs.attempt, '${{ github.run_attempt }}');
+    assert.strictEqual(PREPARE.outputs.attempt, '${{ github.run_attempt }}');
+    assert.strictEqual(REDEPLOY.jobs.publish.with.checked_attempt, '${{ needs.check-store.outputs.attempt }}');
+    assert.strictEqual(UPDATE.jobs.publish.with.checked_attempt, '${{ needs.prepare.outputs.attempt }}');
+    assert.strictEqual(REDEPLOY.jobs.publish.with.how_to_repeat, 'comment /redeploy again');
+    assert.strictEqual(UPDATE.jobs.publish.with.how_to_repeat, 're-run all jobs');
+    for (const [f, wf] of Object.entries(WHERE)) assert.ok(!wf.jobs.publish['continue-on-error'], f);
+  });
+
+  it('/redeploy says so in the comment; a comment job alone can be started again', () => {
+    const reason = (publish) => evaluate(REDEPLOY.jobs['comment-on-pr'].with.failure_reason, {
+      github: { run_attempt: 2 },
+      needs: { prepare: { result: 'success', outputs: { theme: 'true' } }, 'check-store': { result: 'success', outputs: { attempt: '1' } }, publish: { result: publish, outputs: {} } },
+    });
+    assert.strictEqual(reason('failure'), 'An old run was started again. Nothing was published.');
+    assert.strictEqual(reason('success'), '');
+  });
+});
+
+describe('right before the push: the PR is open and has no newer commit', () => {
+  const step = stepOf(PUBLISH, 'Check that the PR is open');
+  const commit = (sha, message) => ({ sha, commit: { message } });
+  const BUILT = 'chore(assets): update compiled javascript and css';
+  const at = (pr, commits) => runScript(step, { PR_NUMBER: '7', HEAD_SHA: A }, { pr: { number: 7, ...pr }, commits });
+
+  it('only then is anything pushed', async () => {
+    assert.deepStrictEqual((await at({ state: 'open', head: { sha: A } })).outputs, { current: 'true' });
+    assert.deepStrictEqual((await at({ state: 'closed', head: { sha: A } })).outputs, { superseded: 'true' });
+    assert.deepStrictEqual((await at({ state: 'open', head: { sha: B } }, [commit(A, 'x'), commit(B, 'y')])).outputs, { superseded: 'true' });
+    const names = PUBLISH.steps.map((s) => s.name);
+    const i = PUBLISH.steps.indexOf(step);
+    assert.match(names[i + 1], /^Push unpublished preview theme/);
+    for (const s of PUBLISH.steps.slice(i + 1)) assert.strictEqual(s.if, "steps.pr.outputs.current == 'true'", s.name);
+    assert.ok(!step.if && !step['continue-on-error']);
+    assert.deepStrictEqual(step.env, { PR_NUMBER: '${{ inputs.pr_number }}', HEAD_SHA: '${{ inputs.head_sha }}' });
+    assert.strictEqual(UPDATE.jobs.publish.with.head_sha, UPDATE.jobs.prepare.with.head_sha);
+    assert.strictEqual(REDEPLOY.jobs.publish.with.head_sha, REDEPLOY.jobs.prepare.with.head_sha);
+  });
+
+  it('a commit with compiled files that the build adds to a long-lived branch is not a newer one', async () => {
+    const C = 'c'.repeat(40);
+    const newest = async (commits, head = B) => (await at({ state: 'open', head: { sha: head } }, commits)).outputs.current === 'true';
+    assert.strictEqual(await newest([commit(C, 'x'), commit(A, 'y'), commit(B, `${BUILT}\n`)]), true);
+    assert.strictEqual(await newest([commit(A, 'y'), commit(C, 'work'), commit(B, BUILT)]), false);
+    assert.strictEqual(await newest([commit(A, 'y'), commit(B, `${BUILT} and more`)]), false);
+    assert.strictEqual(await newest([commit(C, 'x'), commit(B, BUILT)]), false, 'the commit is no longer in the PR');
+    assert.strictEqual(await newest([commit(A, 'y'), commit(C, BUILT)]), false, 'a list that does not end at the head');
+    const build = readFileSync(join(process.cwd(), 'src/workflows/build/reusable-build.yml'), 'utf8');
+    assert.ok(build.includes(`git commit -m "${BUILT}"`), 'the message of the branch build');
+  });
+
+  it('the three places that ask have the same text', () => {
+    const block = (s) => /\/\/ newest-head:start[\s\S]*\/\/ newest-head:end/.exec(s.with.script)?.[0];
+    const texts = [step, stepOf(REDEPLOY.jobs['check-store'], 'Check the head commit'), stepOf(COMMENT, 'Read the current head')].map(block);
+    assert.ok(texts[0]);
+    assert.strictEqual(new Set(texts).size, 1);
+  });
+
+  it('closing the PR waits for a push to the same theme', () => {
+    const matrix = { alias: 'store-a' };
+    const github = { event: { pull_request: { number: 7 } } };
+    const clean = CLOSE.jobs['cleanup-theme'];
+    assert.strictEqual(evaluate(clean.concurrency?.group ?? "'none'", { matrix, github }), 'pr-preview-theme-7-store-a');
+    assert.strictEqual(clean.concurrency['cancel-in-progress'], false);
+    assert.strictEqual(evaluate(UPDATE.jobs.publish.concurrency.group, { matrix, github }), 'pr-preview-theme-7-store-a');
+    assert.strictEqual(evaluate(REDEPLOY.jobs.publish.concurrency.group, { matrix, needs: { gate: { outputs: { pr_number: '7' } } } }), 'pr-preview-theme-7-store-a');
   });
 });
 

@@ -87,9 +87,12 @@ on:
       theme_build:
         description: "'true': the compiled files are in the artifact <artifact_name>-build and must be added to the copy"
         value: ${{ jobs.prepare.outputs.theme_build }}
-      build_result:
-        description: "Result of the build job: success, failure, cancelled or skipped"
-        value: ${{ jobs.build.result }}
+      attempt:
+        description: "Run attempt in which prepare ran. 'Re-run failed jobs' keeps the value of the earlier attempt."
+        value: ${{ jobs.prepare.outputs.attempt }}
+      prepared:
+        description: "'true' when the job prepare is done. If this workflow failed anyway, the theme build failed."
+        value: ${{ jobs.prepare.outputs.prepared }}
 
 jobs:
   prepare:
@@ -103,6 +106,8 @@ jobs:
       store_alias_secret: ${{ steps.resolve.outputs.store_alias_secret }}
       artifact_name: ${{ steps.artifact.outputs.name }}
       theme_build: ${{ steps.source.outputs.theme_build || 'false' }}
+      attempt: ${{ github.run_attempt }}
+      prepared: ${{ steps.upload.outcome == 'success' }}
       build_scripts: ${{ steps.source.outputs.scripts }}
       build_styles: ${{ steps.source.outputs.styles }}
     steps:
@@ -471,6 +476,7 @@ jobs:
           done
 
       - name: Upload the copies
+        id: upload
         if: steps.resolve.outputs.theme == 'true'
         uses: actions/upload-artifact@v4
         with:

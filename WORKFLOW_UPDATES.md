@@ -12,6 +12,14 @@
 
 **Preview build.** `reusable-prepare-pr-preview.yml` has a second job `build`, for PR updates and `/redeploy`. It builds the exact head commit with a read-only token, without a secret, a cache or outputs. The publish job takes only the compiled files from it, checks them, and publishes nothing when they are missing. A failed build gives a red run and a status in the preview comment.
 
+**Old runs, closed PRs and newer commits**
+
+- "Re-run failed jobs" of an old run publishes nothing: it fails with "comment /redeploy again" or, for a PR update, "re-run all jobs".
+- Right before the push the publish job checks that the PR is open and has no newer commit. It now has `pull-requests: read` for that.
+- The cleanup of a closed PR waits for a push to the same theme, and the comment of a closed PR is left as it is.
+- `/redeploy` answers with a confused reaction and a short note when the PR got a newer commit meanwhile.
+- The check for the named store secrets is skipped only when the repository clearly has one store.
+
 **No change** for repositories without the build package, without `package-lock.json` or without theme source files.
 
 **Existing repositories, once per repository**
@@ -20,7 +28,7 @@
 - An open PR that already has compiled files from CI: take the version of the target branch once (`git checkout origin/<target> -- assets/style.css assets/critical.css` and the bundles in `assets/`) and push.
 - Own workflows that call `reusable-publish-pr-preview-store.yml` pass its new required inputs (see `pr-update.yml`).
 
-Covered by `tests/workflows/preview-build.test.js`.
+Covered by `tests/workflows/preview-build.test.js` and `pr-preview-redeploy.test.js`.
 
 ## PR previews: a prepare job, then one publish job per store (EM-4677)
 
@@ -48,7 +56,7 @@ Covered by `tests/workflows/preview-build.test.js`.
 
 **Share.** `reusable-share-theme.yml` uses an artifact name of its own per call (`unique_artifact` and the output `artifact_name` of the prepare workflow), so it can be called more than once in a run.
 
-**Permissions.** Every preview and Store QA job names its own permissions. `actions: write` is gone from the preview jobs; the publish jobs have no GitHub permission at all.
+**Permissions.** Every preview and Store QA job names its own permissions. `actions: write` is gone from the preview jobs.
 
 **Store QA** (`store-qa.yml`) has four jobs: `resolve`, `qa-auto` (installs the packages and runs the tests; read-only token, no secret, no Actions cache), `report` (comments and checks) and `autofix` (the only job with `CURSOR_API_KEY`; no checkout, no npm). Check names, comments and the one-round rule are the same.
 

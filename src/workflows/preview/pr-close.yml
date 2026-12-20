@@ -106,6 +106,11 @@ jobs:
   cleanup-theme:
     needs: [extract-pr-number, resolve-store]
     if: needs.resolve-store.outputs.preview_targets_json != '[]'
+    # Same group as publish in pr-update.yml and pr-preview-redeploy.yml: a push that is running ends
+    # first, and its theme is then deleted here.
+    concurrency:
+      group: pr-preview-theme-${{ github.event.pull_request.number }}-${{ matrix.alias }}
+      cancel-in-progress: false
     # Reusable cleanup job requests actions: write (artifact upload); the caller must
     # grant at least that or the run fails with startup_failure.
     permissions:
