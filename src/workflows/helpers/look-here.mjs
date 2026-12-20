@@ -67,7 +67,7 @@ const LOCALE_PREFIX = /^\/[a-z]{2}(?:-[a-z0-9]{2,4})?(?=\/)/i;
 const DUMMY_HOST = 'look-here.invalid';
 
 // ---------------------------------------------------------------------------
-// Validation of untrusted input
+// Checks on text from the PR
 // ---------------------------------------------------------------------------
 
 /**

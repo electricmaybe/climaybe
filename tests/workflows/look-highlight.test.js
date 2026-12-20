@@ -1,10 +1,8 @@
-import '../clear-git-env.js';
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, readdirSync, statSync, copyFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, readdirSync, statSync } from 'node:fs';
 import { join, dirname, relative } from 'node:path';
 import { tmpdir } from 'node:os';
-import { spawnSync } from 'node:child_process';
 import {
   liquidRefs,
   loadThemeForStore,
@@ -23,7 +21,6 @@ import {
   LOOK_NOTE,
 } from '../../src/workflows/helpers/look-here.mjs';
 
-const HELPER = join(process.cwd(), 'src', 'workflows', 'helpers', 'look-here.mjs');
 const WORKFLOWS_DIR = join(process.cwd(), 'src', 'workflows');
 const PREVIEW_DIR = join(WORKFLOWS_DIR, 'preview');
 
@@ -237,100 +234,11 @@ describe('look-highlight: inject into the preview copy', () => {
 });
 
 // ---------------------------------------------------------------------------
-// The proof: the checkout never changes; only the preview copy has the highlight.
-// The shell below is taken from the workflow files themselves and run in a temp git repo.
+// Where the highlight is used. The copies themselves are covered by preview-jobs.test.js.
 // ---------------------------------------------------------------------------
 
-/** The `run: |` body of a step, dedented. */
-function stepRun(yml, name) {
-  const start = yml.indexOf(`- name: ${name}`);
-  assert.ok(start > 0, `step "${name}" present`);
-  const lines = yml.slice(start).split('\n');
-  const runAt = lines.findIndex((l) => /^\s+run: \|\s*$/.test(l));
-  assert.ok(runAt > 0, 'run block');
-  const indent = lines[runAt + 1].match(/^ */)[0].length;
-  const out = [];
-  for (const l of lines.slice(runAt + 1)) {
-    if (l.trim() && l.match(/^ */)[0].length < indent) break;
-    out.push(l.slice(indent));
-  }
-  return out.join('\n');
-}
-
-function gitThemeRepo() {
-  const repo = mkdtempSync(join(tmpdir(), 'climaybe-look-repo-'));
-  writeTree(repo, {
-    'layout/theme.liquid': LAYOUT,
-    'templates/product.json': { sections: { main: { type: 'main-product' } }, order: ['main'] },
-    'sections/main-product.liquid': 'x',
-    'stores/store-a/templates/product.json': { sections: { main: { type: 'main-product' }, extra: { type: 'main-product' } }, order: ['main', 'extra'] },
-  });
-  mkdirSync(join(repo, '.github', 'climaybe'), { recursive: true });
-  copyFileSync(HELPER, join(repo, '.github', 'climaybe', 'look-here.mjs'));
-  const git = (...args) => spawnSync('git', args, { cwd: repo, encoding: 'utf8' });
-  git('init', '-q');
-  git('-c', 'user.email=t@example.com', '-c', 'user.name=t', 'add', '-A');
-  git('-c', 'user.email=t@example.com', '-c', 'user.name=t', 'commit', '-q', '-m', 'init');
-  const runnerTemp = mkdtempSync(join(tmpdir(), 'climaybe-look-rt-'));
-  writeTree(runnerTemp, { 'look-here/look-here-store-a.json': LOOK_DATA });
-  return { repo, runnerTemp, status: () => git('status', '--porcelain').stdout };
-}
-
-function runBash(script, cwd, env) {
-  const r = spawnSync('bash', ['-c', script], { cwd, env: { ...process.env, ...env }, encoding: 'utf8' });
-  assert.strictEqual(r.status, 0, `${r.stdout}\n${r.stderr}`);
-  return r.stdout;
-}
-
-describe('look-highlight: the checkout never changes', () => {
-  it('reusable-publish-pr-preview-store.yml: overlay + inject only in the copy; the push uses that copy', () => {
-    const yml = readFileSync(join(PREVIEW_DIR, 'reusable-publish-pr-preview-store.yml'), 'utf8');
-    const { repo, runnerTemp, status } = gitThemeRepo();
-    assert.strictEqual(status(), '');
-    const out = runBash(stepRun(yml, 'Prepare the preview copy (stores/<alias>/ overlay, highlight)'), repo, { RUNNER_TEMP: runnerTemp, STORE_ALIAS: 'store-a' });
-    assert.match(out, /look-here inject: added/);
-    assert.strictEqual(status(), '', 'git status --porcelain is empty');
-    assert.ok(!existsSync(join(repo, 'snippets')));
-    const dir = join(runnerTemp, 'preview-theme');
-    assert.ok(readFileSync(join(dir, 'layout', 'theme.liquid'), 'utf8').includes(LOOK_MARKER));
-    assert.ok(existsSync(join(dir, 'snippets', 'climaybe-look.liquid')));
-    assert.ok(readFileSync(join(dir, 'templates', 'product.json'), 'utf8').includes('extra'), 'overlay is in the copy');
-    assert.ok(!existsSync(join(dir, '.git')));
-    // Every push of this workflow uses the copy.
-    const pushes = yml.match(/shopify theme push[\s\S]*?--json/g);
-    assert.strictEqual(pushes.length, 2);
-    for (const p of pushes) assert.match(p, /--path "\$RUNNER_TEMP\/preview-theme"/);
-    assert.ok(yml.indexOf('- name: Prepare the preview copy') < yml.indexOf('- name: Push unpublished preview theme'));
-    rmSync(repo, { recursive: true, force: true });
-    rmSync(runnerTemp, { recursive: true, force: true });
-  });
-
-  it('pr-update.yml: copy, overlay and inject (the real loop body) leave the checkout clean', () => {
-    const yml = readFileSync(join(PREVIEW_DIR, 'pr-update.yml'), 'utf8');
-    const run = stepRun(yml, 'Push unpublished preview theme per store');
-    const from = run.indexOf('DIR="$RUNNER_TEMP/theme-${i}"');
-    const to = run.indexOf('# One unpublished theme per PR and store');
-    assert.ok(from > 0 && to > from);
-    const body = run.slice(from, to);
-    const inject = body.indexOf('look-here.mjs inject "$DIR"');
-    assert.ok(inject > body.indexOf('Overlaying stores/'), 'inject after the overlay');
-    assert.ok(run.indexOf('look-here.mjs inject') < run.indexOf('shopify theme push'), 'inject before the push');
-    for (const p of run.match(/shopify theme push --path "\$DIR"/g) || []) assert.ok(p);
-    assert.strictEqual((run.match(/shopify theme push/g) || []).length, (run.match(/shopify theme push --path "\$DIR"/g) || []).length);
-    assert.match(body, /env -u SECRETS_JSON/);
-
-    const { repo, runnerTemp, status } = gitThemeRepo();
-    const out = runBash(`set -euo pipefail\ni=0\nALIAS=store-a\nPR_NUMBER=7\n${body}\necho "DIR=$DIR"`, repo, { RUNNER_TEMP: runnerTemp, SECRETS_JSON: '{}' });
-    assert.match(out, /look-here inject: added/);
-    assert.strictEqual(status(), '', 'git status --porcelain is empty');
-    const dir = join(runnerTemp, 'theme-0');
-    assert.ok(readFileSync(join(dir, 'layout', 'theme.liquid'), 'utf8').includes(LOOK_MARKER));
-    assert.ok(existsSync(join(dir, 'snippets', 'climaybe-look.liquid')));
-    rmSync(repo, { recursive: true, force: true });
-    rmSync(runnerTemp, { recursive: true, force: true });
-  });
-
-  it('only the two preview publish workflows call the inject step; nothing outside preview/ names it', () => {
+describe('look-highlight: only in the preview copies', () => {
+  it('only the prepare workflow calls the inject step; nothing outside preview/ names it', () => {
     const files = [];
     const walk = (d) => {
       for (const n of readdirSync(d)) {
@@ -340,8 +248,8 @@ describe('look-highlight: the checkout never changes', () => {
       }
     };
     walk(WORKFLOWS_DIR);
-    const callers = files.filter((f) => /\.ya?ml$/.test(f) && /look-here\.mjs inject/.test(readFileSync(join(WORKFLOWS_DIR, f), 'utf8')));
-    assert.deepStrictEqual(callers.sort(), ['preview/pr-update.yml', 'preview/reusable-publish-pr-preview-store.yml']);
+    const callers = files.filter((f) => /\.ya?ml$/.test(f) && /look-here\.mjs"? inject/.test(readFileSync(join(WORKFLOWS_DIR, f), 'utf8')));
+    assert.deepStrictEqual(callers.sort(), ['preview/reusable-prepare-pr-preview.yml']);
     // helpers/look-here.mjs is the helper itself (installed only with the preview workflows).
     const outside = files.filter((f) => !f.startsWith('preview/') && f !== 'helpers/look-here.mjs');
     assert.ok(outside.some((f) => /staging|main|live|release/.test(f)), 'the staging/main/live/release workflows are checked');

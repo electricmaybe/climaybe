@@ -4,8 +4,13 @@
 #
 # Triggered by workflow_run after PR Update succeeds (no busy-wait).
 # Runs ONLY for non-draft same-repo PRs whose base is main (single-store) or live-* (multi-store).
+# Jobs:
+#   resolve  — finds the PR for the finished run. No checkout.
+#   qa-auto  — installs the PR's npm packages and runs the tests. No secret, read-only token, no cache.
+#   report   — writes the PR comments and checks from the uploaded report. No checkout.
+#   autofix  — optional Cursor cloud auto-fix round (one per PR). No checkout, no npm.
 # Secrets:
-#   CURSOR_API_KEY (optional) — scoped only to the autofix step; one Cursor cloud auto-fix round per PR
+#   CURSOR_API_KEY (optional) — only in the autofix job, only on its one step
 
 name: Store QA
 
@@ -18,9 +23,10 @@ concurrency:
   group: store-qa-${{ github.event.workflow_run.head_branch }}-${{ github.event.workflow_run.head_sha }}
   cancel-in-progress: true
 
+permissions: {}
+
 jobs:
-  qa-auto:
-    name: qa-auto
+  resolve:
     # Fail closed before checkout/install/secret use: successful PR Update,
     # same-repo head only, and only pull_request-triggered runs.
     # Do NOT rely on workflow_run.pull_requests[0] here — that array is often
@@ -29,14 +35,17 @@ jobs:
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.event == 'pull_request'
-    # Always GitHub-hosted: Playwright needs browser system packages that the
-    # self-hosted CLIMAYBE_RUNNER does not provide.
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     permissions:
-      contents: read
-      pull-requests: write
+      pull-requests: read
       checks: write
-      actions: read
+    outputs:
+      run: ${{ steps.pr.outputs.run }}
+      pr_number: ${{ steps.pr.outputs.pr_number }}
+      head_sha: ${{ steps.pr.outputs.head_sha }}
+      head_branch: ${{ steps.pr.outputs.head_branch }}
+      base_branch: ${{ steps.pr.outputs.base_branch }}
+      pr_url: ${{ steps.pr.outputs.pr_url }}
     steps:
       - name: Resolve PR pinned to workflow_run.head_sha
         id: pr
@@ -172,30 +181,59 @@ jobs:
               .addRaw(summary)
               .write();
 
+  qa-auto:
+    name: qa-auto
+    needs: [resolve]
+    if: needs.resolve.outputs.run == 'true'
+    # Always GitHub-hosted: Playwright needs browser system packages that the
+    # self-hosted CLIMAYBE_RUNNER does not provide.
+    runs-on: ubuntu-latest
+    # This job runs npm packages and specs of the PR. It has no secret, can only read, and writes no
+    # Actions cache (a cache saved here would be restored by other workflows). The other jobs take
+    # its outputs and report files as data.
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      gate_run: ${{ steps.gate.outputs.run }}
+      skip_browser: ${{ steps.select.outputs.skip_browser }}
+      store_alias: ${{ steps.select.outputs.store_alias }}
+      preview_outcome: ${{ steps.preview.outcome }}
+      preview_ready: ${{ steps.preview.outputs.preview_ready }}
+      preview_url: ${{ steps.preview.outputs.preview_url }}
+      failed: ${{ steps.pw.outputs.failed }}
+    steps:
       - name: Checkout workflow_run head SHA
-        if: steps.pr.outputs.run == 'true'
         uses: actions/checkout@v4
         with:
-          ref: ${{ steps.pr.outputs.head_sha }}
+          ref: ${{ needs.resolve.outputs.head_sha }}
           fetch-depth: 0
+          persist-credentials: false
+
+      # Before any npm code of the PR, so that no later step needs the token.
+      - name: Read the PR comments
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QA_PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/issues/${QA_PR_NUMBER}/comments?per_page=100" --paginate \
+            | jq -s 'add // [] | map(select(.user.type == "Bot" or ((.user.login // "") | endswith("[bot]"))) | {id, body, user: {type: .user.type, login: .user.login}})' \
+            > "$RUNNER_TEMP/bot-comments.json"
 
       - name: Set up Node.js
-        if: steps.pr.outputs.run == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: '24'
-          cache: npm
 
       - name: Install dependencies (ignore scripts — do not run PR-head lifecycle)
-        if: steps.pr.outputs.run == 'true'
         run: |
           if [ -f package-lock.json ]; then npm ci --ignore-scripts; else npm install --ignore-scripts; fi
 
       - name: Gate — opt-in + base branch + qa/config
         id: gate
-        if: steps.pr.outputs.run == 'true'
         env:
-          QA_BASE_BRANCH: ${{ steps.pr.outputs.base_branch }}
+          QA_BASE_BRANCH: ${{ needs.resolve.outputs.base_branch }}
         run: |
           set +e
           npx --no-install climaybe store-qa gate --base-branch "$QA_BASE_BRANCH"
@@ -208,55 +246,17 @@ jobs:
             echo "Store QA skipped (not opted in, wrong base, or missing qa/config.yml)."
           fi
 
-      - name: Close checks when gate skips (avoid hanging required checks)
-        if: steps.pr.outputs.run == 'true' && steps.gate.outputs.run == 'false'
-        uses: actions/github-script@v7
-        env:
-          QA_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
-          QA_BASE_BRANCH: ${{ steps.pr.outputs.base_branch }}
-        with:
-          script: |
-            const sha = process.env.QA_HEAD_SHA;
-            const base = process.env.QA_BASE_BRANCH || '';
-            if (!sha) {
-              console.log('No head SHA; cannot close checks.');
-              return;
-            }
-            const summary =
-              `Store QA gate skipped for base \`${base}\` (not opted in, base not in ` +
-              'store QA bases, or missing qa/config.yml). ' +
-              'Require qa-auto / qa-manual only on main and live-* branch protection rules ' +
-              'where Store QA is enabled.';
-            for (const name of ['qa-auto', 'qa-manual']) {
-              await github.rest.checks.create({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                name,
-                head_sha: sha,
-                status: 'completed',
-                conclusion: 'success',
-                output: {
-                  title: 'Store QA skipped (gate)',
-                  summary,
-                },
-              });
-            }
-            await core.summary
-              .addHeading('Store QA skipped — gate')
-              .addRaw(summary)
-              .write();
-
       - name: Select tests (skip green when no theme changes)
         id: select
-        if: steps.pr.outputs.run == 'true' && steps.gate.outputs.run == 'true'
+        if: steps.gate.outputs.run == 'true'
         env:
-          QA_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
-          QA_BASE_BRANCH: ${{ steps.pr.outputs.base_branch }}
-          QA_HEAD_BRANCH: ${{ steps.pr.outputs.head_branch }}
+          QA_HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+          QA_BASE_BRANCH: ${{ needs.resolve.outputs.base_branch }}
+          QA_HEAD_BRANCH: ${{ needs.resolve.outputs.head_branch }}
         run: |
           set -euo pipefail
           mkdir -p qa-results
-          git fetch origin "$QA_BASE_BRANCH" --depth=1 || true
+          # The checkout above fetched all branches (fetch-depth: 0).
           BASE_REF="origin/${QA_BASE_BRANCH}"
           # Fail closed: never synthesize skipBrowser/themeFileCount:0 on select failure
           # (that green-skipped theme PRs). If select fails, run the true release full suite.
@@ -359,17 +359,168 @@ jobs:
             echo "skip_browser=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Post skipped summary (no theme changes, no preview)
-        id: skipped
-        if: steps.pr.outputs.run == 'true' && steps.gate.outputs.run == 'true' && steps.select.outputs.skip_browser == 'true'
+      - name: Resolve preview URL for workflow_run head SHA (fail closed)
+        id: preview
+        if: steps.gate.outputs.run == 'true' && steps.select.outputs.skip_browser != 'true'
+        env:
+          QA_HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+          QA_STORE_ALIAS: ${{ steps.select.outputs.store_alias }}
+        run: |
+          set -euo pipefail
+          COMMENTS=$(jq -c 'map(select(.body | contains("<!-- climaybe-preview-comment -->")))' "$RUNNER_TEMP/bot-comments.json")
+          PREVIEW_URL=$(QA_PR_COMMENTS="$COMMENTS" QA_HEAD_SHA="$QA_HEAD_SHA" QA_STORE_ALIAS="${QA_STORE_ALIAS:-}" \
+            npx --no-install climaybe store-qa resolve-preview)
+          echo "preview_url=$PREVIEW_URL" >> "$GITHUB_OUTPUT"
+          echo "preview_ready=true" >> "$GITHUB_OUTPUT"
+          echo "Found preview for $QA_HEAD_SHA (${QA_STORE_ALIAS:-default}): $PREVIEW_URL"
+
+      - name: Install Playwright browsers
+        if: steps.gate.outputs.run == 'true' && steps.preview.outputs.preview_ready == 'true'
+        run: |
+          npx --no-install playwright install --with-deps webkit chromium || npx playwright install --with-deps webkit chromium
+
+      - name: Run selected Playwright tests
+        id: pw
+        if: steps.gate.outputs.run == 'true' && steps.preview.outputs.preview_ready == 'true'
+        env:
+          PLAYWRIGHT_BASE_URL: ${{ steps.preview.outputs.preview_url }}
+          QA_PREVIEW_URL: ${{ steps.preview.outputs.preview_url }}
+          QA_THEME_ROOT: ${{ github.workspace }}
+          QA_PROJECTS: ${{ steps.select.outputs.projects }}
+          QA_STORE_ALIAS: ${{ steps.select.outputs.store_alias }}
+          QA_HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+          GREP: ${{ steps.select.outputs.grep }}
+        run: |
+          set +e
+          CONFIG=$(node -e '
+            const path=require("path");
+            try {
+              const {createRequire}=require("module");
+              const req=createRequire(path.join(process.cwd(),"package.json"));
+              const pkg=path.dirname(req.resolve("climaybe/package.json"));
+              console.log(path.join(pkg,"src/qa/playwright/playwright.config.js"));
+            } catch {
+              console.log("node_modules/climaybe/src/qa/playwright/playwright.config.js");
+            }
+          ')
+          # Do not pass qa/specs as a CLI path: Playwright would replace discovery roots.
+          # Config uses dual projects (packaged journeys/universal + theme qa/specs).
+          # Empty grep (fail-closed last resort) omits --grep so all discovered specs run.
+          if [ -n "$GREP" ]; then
+            npx --no-install playwright test -c "$CONFIG" --grep "$GREP"
+          else
+            npx --no-install playwright test -c "$CONFIG"
+          fi
+          code=$?
+          set -e
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          if [ "$code" != "0" ]; then echo "failed=true" >> "$GITHUB_OUTPUT"; else echo "failed=false" >> "$GITHUB_OUTPUT"; fi
+
+      # auto-comment.md, one variant per auto-fix result (the autofix job picks one), manual.md.
+      - name: Build the report files
+        if: steps.gate.outputs.run == 'true' && steps.preview.outputs.preview_ready == 'true'
+        env:
+          QA_PREVIEW_URL: ${{ steps.preview.outputs.preview_url }}
+          QA_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          QA_HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+          QA_FAILED: ${{ steps.pw.outputs.failed }}
+        run: |
+          mkdir -p qa-results qa-report
+          if [ "$QA_FAILED" = "true" ]; then
+            for AF in triggered skipped-missing-secret skipped-already-ran skipped-no-failures failed-still; do
+              npx --no-install climaybe store-qa report --head-sha "$QA_HEAD_SHA" --autofix "$AF" >/dev/null || true
+              [ ! -f qa-results/auto-comment.md ] || cp qa-results/auto-comment.md "qa-report/auto-comment.$AF.md"
+            done
+          fi
+          npx --no-install climaybe store-qa report --head-sha "$QA_HEAD_SHA" || true
+          QA_PREVIOUS_MANUAL_BODY="$(jq -r '[.[] | select(.body | contains("<!-- climaybe-qa-manual -->"))][0].body // ""' "$RUNNER_TEMP/bot-comments.json")"
+          export QA_PREVIOUS_MANUAL_BODY
+          npx --no-install climaybe store-qa manual --head-sha "$QA_HEAD_SHA" --preview-url "$QA_PREVIEW_URL"
+          for F in auto-comment.md manual.md normalized-results.json; do
+            [ ! -f "qa-results/$F" ] || cp "qa-results/$F" "qa-report/$F"
+          done
+
+      - name: Upload the report files
+        if: steps.gate.outputs.run == 'true' && steps.preview.outputs.preview_ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: store-qa-report
+          path: qa-report/
+          if-no-files-found: ignore
+          retention-days: 2
+          overwrite: true
+
+      - name: Upload Playwright artifacts
+        if: always() && steps.gate.outputs.run == 'true' && steps.preview.outputs.preview_ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: store-qa-${{ needs.resolve.outputs.pr_number }}-${{ needs.resolve.outputs.head_sha }}
+          path: |
+            qa-results/
+          if-no-files-found: ignore
+
+      - name: Fail job when tests failed
+        if: steps.pw.outputs.failed == 'true'
+        run: |
+          echo "Store QA automated tests failed (qa-auto)."
+          exit 1
+
+  report:
+    needs: [resolve, qa-auto]
+    if: "!cancelled() && needs.resolve.outputs.run == 'true'"
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      pull-requests: write
+      checks: write
+    steps:
+      - name: Close checks when gate skips (avoid hanging required checks)
+        if: needs.qa-auto.outputs.gate_run == 'false'
         uses: actions/github-script@v7
         env:
-          QA_PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
-          QA_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          QA_HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+          QA_BASE_BRANCH: ${{ needs.resolve.outputs.base_branch }}
+        with:
+          script: |
+            const sha = process.env.QA_HEAD_SHA;
+            const base = process.env.QA_BASE_BRANCH || '';
+            if (!sha) {
+              console.log('No head SHA; cannot close checks.');
+              return;
+            }
+            const summary =
+              `Store QA gate skipped for base \`${base}\` (not opted in, base not in ` +
+              'store QA bases, or missing qa/config.yml). ' +
+              'Require qa-auto / qa-manual only on main and live-* branch protection rules ' +
+              'where Store QA is enabled.';
+            for (const name of ['qa-auto', 'qa-manual']) {
+              await github.rest.checks.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                name,
+                head_sha: sha,
+                status: 'completed',
+                conclusion: 'success',
+                output: {
+                  title: 'Store QA skipped (gate)',
+                  summary,
+                },
+              });
+            }
+            await core.summary
+              .addHeading('Store QA skipped — gate')
+              .addRaw(summary)
+              .write();
+
+      - name: Post skipped summary (no theme changes, no preview)
+        id: skipped
+        if: needs.qa-auto.outputs.gate_run == 'true' && needs.qa-auto.outputs.skip_browser == 'true'
+        uses: actions/github-script@v7
+        env:
+          QA_PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
+          QA_HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
           QA_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         with:
           script: |
-            const fs = require('fs');
             const marker = '<!-- climaybe-qa-auto -->';
             const sha = process.env.QA_HEAD_SHA || '';
             const body = [
@@ -386,13 +537,6 @@ jobs:
               process.env.QA_RUN_URL ? `Run: ${process.env.QA_RUN_URL}` : null,
               '',
             ].filter(Boolean).join('\n');
-            fs.mkdirSync('qa-results', { recursive: true });
-            fs.writeFileSync('qa-results/auto-comment.md', body + '\n', 'utf8');
-            fs.writeFileSync('qa-results/skipped.json', JSON.stringify({
-              reason: 'no-theme-changes-no-preview',
-              headSha: sha,
-            }, null, 2) + '\n');
-
             const issue_number = Number(process.env.QA_PR_NUMBER);
             const { data: comments } = await github.rest.issues.listComments({
               owner: context.repo.owner,
@@ -452,42 +596,23 @@ jobs:
               .addRaw('skipped: no theme changes, no preview')
               .write();
 
-      - name: Resolve preview URL for workflow_run head SHA (fail closed)
-        id: preview
-        if: steps.pr.outputs.run == 'true' && steps.gate.outputs.run == 'true' && steps.select.outputs.skip_browser != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          QA_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
-          QA_PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
-          QA_STORE_ALIAS: ${{ steps.select.outputs.store_alias }}
-        run: |
-          set -euo pipefail
-          COMMENTS=$(gh api "repos/${{ github.repository }}/issues/${QA_PR_NUMBER}/comments" --paginate)
-          PREVIEW_URL=$(QA_PR_COMMENTS="$COMMENTS" QA_HEAD_SHA="$QA_HEAD_SHA" QA_STORE_ALIAS="${QA_STORE_ALIAS:-}" \
-            npx --no-install climaybe store-qa resolve-preview)
-          echo "preview_url=$PREVIEW_URL" >> "$GITHUB_OUTPUT"
-          echo "preview_ready=true" >> "$GITHUB_OUTPUT"
-          echo "Found preview for $QA_HEAD_SHA (${QA_STORE_ALIAS:-default}): $PREVIEW_URL"
-
       # If preview resolve fails, the job would otherwise exit before qa-manual is upserted,
       # leaving a required check pending forever. Always close both checks with a clear reason.
       - name: Close checks when preview URL cannot be resolved
         if: >
-          always() &&
-          steps.pr.outputs.run == 'true' &&
-          steps.gate.outputs.run == 'true' &&
-          steps.select.outputs.skip_browser != 'true' &&
-          steps.preview.outcome == 'failure'
+          needs.qa-auto.outputs.gate_run == 'true' &&
+          needs.qa-auto.outputs.skip_browser != 'true' &&
+          needs.qa-auto.outputs.preview_outcome == 'failure'
         uses: actions/github-script@v7
         env:
-          QA_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
-          QA_PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
-          QA_STORE_ALIAS: ${{ steps.select.outputs.store_alias }}
+          QA_HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+          QA_PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
+          QA_STORE_ALIAS: ${{ needs.qa-auto.outputs.store_alias }}
           QA_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         with:
           script: |
             const sha = process.env.QA_HEAD_SHA;
-            const alias = process.env.QA_STORE_ALIAS || '';
+            const alias = /^[A-Za-z0-9_-]{1,64}$/.test(process.env.QA_STORE_ALIAS || '') ? process.env.QA_STORE_ALIAS : '';
             if (!sha) {
               console.log('No head SHA; cannot close checks after preview failure.');
               return;
@@ -572,77 +697,38 @@ jobs:
               .addRaw(summary)
               .write();
 
-      - name: Cache Playwright browsers
-        if: steps.pr.outputs.run == 'true' && steps.gate.outputs.run == 'true' && steps.preview.outputs.preview_ready == 'true'
-        uses: actions/cache@v4
+      - name: Download the report files
+        if: needs.qa-auto.outputs.gate_run == 'true' && needs.qa-auto.outputs.preview_ready == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
         with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('**/package-lock.json') }}-webkit-chromium
-
-      - name: Install Playwright browsers
-        if: steps.pr.outputs.run == 'true' && steps.gate.outputs.run == 'true' && steps.preview.outputs.preview_ready == 'true'
-        run: |
-          npx --no-install playwright install --with-deps webkit chromium || npx playwright install --with-deps webkit chromium
-
-      - name: Run selected Playwright tests
-        id: pw
-        if: steps.pr.outputs.run == 'true' && steps.gate.outputs.run == 'true' && steps.preview.outputs.preview_ready == 'true'
-        env:
-          PLAYWRIGHT_BASE_URL: ${{ steps.preview.outputs.preview_url }}
-          QA_PREVIEW_URL: ${{ steps.preview.outputs.preview_url }}
-          QA_THEME_ROOT: ${{ github.workspace }}
-          QA_PROJECTS: ${{ steps.select.outputs.projects }}
-          QA_STORE_ALIAS: ${{ steps.select.outputs.store_alias }}
-          QA_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
-        run: |
-          set +e
-          CONFIG=$(node -e '
-            const path=require("path");
-            try {
-              const {createRequire}=require("module");
-              const req=createRequire(path.join(process.cwd(),"package.json"));
-              const pkg=path.dirname(req.resolve("climaybe/package.json"));
-              console.log(path.join(pkg,"src/qa/playwright/playwright.config.js"));
-            } catch {
-              console.log("node_modules/climaybe/src/qa/playwright/playwright.config.js");
-            }
-          ')
-          # Do not pass qa/specs as a CLI path: Playwright would replace discovery roots.
-          # Config uses dual projects (packaged journeys/universal + theme qa/specs).
-          # Empty grep (fail-closed last resort) omits --grep so all discovered specs run.
-          GREP="${{ steps.select.outputs.grep }}"
-          if [ -n "$GREP" ]; then
-            npx --no-install playwright test -c "$CONFIG" --grep "$GREP"
-          else
-            npx --no-install playwright test -c "$CONFIG"
-          fi
-          code=$?
-          set -e
-          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
-          if [ "$code" != "0" ]; then echo "failed=true" >> "$GITHUB_OUTPUT"; else echo "failed=false" >> "$GITHUB_OUTPUT"; fi
-
-      - name: Build auto report comment
-        if: steps.pr.outputs.run == 'true' && steps.gate.outputs.run == 'true' && steps.preview.outputs.preview_ready == 'true'
-        env:
-          QA_PREVIEW_URL: ${{ steps.preview.outputs.preview_url }}
-          QA_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          QA_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
-        run: |
-          npx --no-install climaybe store-qa report --head-sha "$QA_HEAD_SHA" || true
+          name: store-qa-report
+          path: ${{ runner.temp }}/qa-report
 
       - name: Upsert qa-auto PR comment
         id: upsert_auto
-        if: steps.pr.outputs.run == 'true' && steps.gate.outputs.run == 'true' && steps.preview.outputs.preview_ready == 'true'
+        if: needs.qa-auto.outputs.gate_run == 'true' && needs.qa-auto.outputs.preview_ready == 'true'
         uses: actions/github-script@v7
         env:
-          QA_PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+          QA_PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
         with:
           script: |
             const fs = require('fs');
+            const path = require('path');
             const marker = '<!-- climaybe-qa-auto -->';
-            const body = fs.existsSync('qa-results/auto-comment.md')
-              ? fs.readFileSync('qa-results/auto-comment.md', 'utf8')
-              : `${marker}\n## Store QA — automated results\n\n_No report generated._`;
+            // The report files come from the job that ran the PR's code: text only, with a size
+            // limit, and without markers of other climaybe comments.
+            const readReport = (name, own, fallback) => {
+              const file = path.join(process.env.RUNNER_TEMP, 'qa-report', name);
+              let text = '';
+              try {
+                if (fs.lstatSync(file).isFile()) text = fs.readFileSync(file, 'utf8').slice(0, 60000);
+              } catch { /* no report */ }
+              if (!text.trim()) return fallback;
+              text = text.replace(/<!--\s*climaybe-[a-z-]*/gi, (m) => (m.replace(/^<!--\s*/, '').startsWith(own) ? m : '<!-- '));
+              return text.includes(`<!-- ${own} -->`) ? text : `<!-- ${own} -->\n${text}`;
+            };
+            const body = readReport('auto-comment.md', 'climaybe-qa-auto', `${marker}\n## Store QA — automated results\n\n_No report generated._`);
             const issue_number = Number(process.env.QA_PR_NUMBER);
             const { data: comments } = await github.rest.issues.listComments({
               owner: context.repo.owner,
@@ -673,16 +759,15 @@ jobs:
             }
 
       - name: Upsert qa-manual PR comment + pending check
-        if: steps.pr.outputs.run == 'true' && steps.gate.outputs.run == 'true' && steps.preview.outputs.preview_ready == 'true'
+        if: needs.qa-auto.outputs.gate_run == 'true' && needs.qa-auto.outputs.preview_ready == 'true'
         uses: actions/github-script@v7
         env:
-          QA_PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
-          QA_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
-          QA_PREVIEW_URL: ${{ steps.preview.outputs.preview_url }}
+          QA_PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
+          QA_HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
         with:
           script: |
             const fs = require('fs');
-            const { execFileSync } = require('child_process');
+            const path = require('path');
             const marker = '<!-- climaybe-qa-manual -->';
             const issue_number = Number(process.env.QA_PR_NUMBER);
             const { data: comments } = await github.rest.issues.listComments({
@@ -695,17 +780,24 @@ jobs:
               const bot = c.user?.type === 'Bot' || String(c.user?.login || '').endsWith('[bot]');
               return bot && (c.body || '').includes(marker);
             });
-            const previousBody = existing?.body || '';
-            execFileSync('npx', ['--no-install', 'climaybe', 'store-qa', 'manual',
-              '--head-sha', process.env.QA_HEAD_SHA,
-              '--preview-url', process.env.QA_PREVIEW_URL || '',
-            ], {
-              env: { ...process.env, QA_PREVIOUS_MANUAL_BODY: previousBody },
-              stdio: 'inherit',
-            });
-            const body = fs.existsSync('qa-results/manual.md')
-              ? fs.readFileSync('qa-results/manual.md', 'utf8')
-              : `${marker}\n<!-- climaybe-qa-manual-sha:${process.env.QA_HEAD_SHA} -->\n## Store QA — manual checklist\n\n- [x] No manual checks required`;
+            // The report files come from the job that ran the PR's code: text only, with a size
+            // limit, and without markers of other climaybe comments.
+            const readReport = (name, own, fallback) => {
+              const file = path.join(process.env.RUNNER_TEMP, 'qa-report', name);
+              let text = '';
+              try {
+                if (fs.lstatSync(file).isFile()) text = fs.readFileSync(file, 'utf8').slice(0, 60000);
+              } catch { /* no report */ }
+              if (!text.trim()) return fallback;
+              text = text.replace(/<!--\s*climaybe-[a-z-]*/gi, (m) => (m.replace(/^<!--\s*/, '').startsWith(own) ? m : '<!-- '));
+              return text.includes(`<!-- ${own} -->`) ? text : `<!-- ${own} -->\n${text}`;
+            };
+            const body = readReport('manual.md', 'climaybe-qa-manual', '');
+            if (!body) {
+              // Never a green check without a checklist: the check stays open.
+              core.setFailed('The qa-auto job uploaded no manual checklist.');
+              return;
+            }
             if (existing) {
               await github.rest.issues.updateComment({
                 owner: context.repo.owner,
@@ -740,93 +832,150 @@ jobs:
               },
             });
 
-      - name: Auto-fix round (optional CURSOR_API_KEY, once per PR)
-        id: autofix
-        if: steps.pr.outputs.run == 'true' && steps.gate.outputs.run == 'true' && steps.preview.outputs.preview_ready == 'true' && steps.pw.outputs.failed == 'true'
-        env:
-          # Secret only on this step — never exposed to checkout/install/test of PR-head code
-          CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
-          QA_REPO_URL: ${{ github.server_url }}/${{ github.repository }}
-          QA_PR_URL: ${{ steps.pr.outputs.pr_url }}
-          QA_HEAD_BRANCH: ${{ steps.pr.outputs.head_branch }}
-          QA_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
-          QA_PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
-          QA_PREVIEW_URL: ${{ steps.preview.outputs.preview_url }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          COMMENTS=$(gh api "repos/${{ github.repository }}/issues/${QA_PR_NUMBER}/comments" --paginate)
-          export QA_PRIOR_COMMENTS="$COMMENTS"
-          RESULT=$(npx --no-install climaybe store-qa autofix --head-sha "$QA_HEAD_SHA" || true)
-          echo "$RESULT"
-          echo "$RESULT" > qa-results/autofix-stdout.json
-          REASON=$(node -e 'try{const j=JSON.parse(process.argv[1]);console.log(j.reason||(j.ok&&!j.skipped?"triggered":"error"))}catch{console.log("error")}' "$RESULT")
-          echo "reason=$REASON" >> "$GITHUB_OUTPUT"
-          case "$REASON" in
-            triggered) AF=triggered ;;
-            missing-secret) AF=skipped-missing-secret ;;
-            already-ran) AF=skipped-already-ran ;;
-            failed-still) AF=failed-still ;;
-            no-failures) AF=skipped-no-failures ;;
-            *) AF=skipped-missing-secret ;;
-          esac
-          echo "autofix_status=$AF" >> "$GITHUB_OUTPUT"
-          if [ "$REASON" = "triggered" ]; then
-            gh api "repos/${{ github.repository }}/issues/${QA_PR_NUMBER}/comments" -f body="<!-- climaybe-qa-autofix-attempted -->"$'\n'"Store QA auto-fix agent launched for this PR (head \`$QA_HEAD_SHA\`). **Exactly one attempt per PR.** After the agent pushes, tests re-run; if they still fail, owner action is required. Never auto-merges."
-          fi
-          if [ "$REASON" = "failed-still" ]; then
-            gh api "repos/${{ github.repository }}/issues/${QA_PR_NUMBER}/comments" -f body="<!-- climaybe-qa-autofix-failed-still -->"$'\n'"## Store QA — owner action required"$'\n\n'"Auto-fix already ran once on this PR and automated tests are still failing on \`$QA_HEAD_SHA\`. No further agents will be launched. Please inspect the qa-auto report and artifacts."
-          fi
-          npx --no-install climaybe store-qa report --head-sha "$QA_HEAD_SHA" --autofix "$AF" || true
+  autofix:
+    needs: [resolve, qa-auto, report]
+    if: "!cancelled() && needs.resolve.outputs.run == 'true' && needs.qa-auto.outputs.preview_ready == 'true' && needs.qa-auto.outputs.failed == 'true'"
+    # GitHub-hosted like qa-auto: a fresh machine for the job with the key.
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Download the report files
+        if: needs.qa-auto.outputs.gate_run == 'true' && needs.qa-auto.outputs.preview_ready == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: store-qa-report
+          path: ${{ runner.temp }}/qa-report
 
-      - name: Re-upsert qa-auto comment after autofix status
-        if: always() && steps.autofix.outputs.autofix_status != ''
+      # Same request and wording as `climaybe store-qa autofix`, without npm in this job.
+      - name: Auto-fix round (optional CURSOR_API_KEY, once per PR)
         uses: actions/github-script@v7
         env:
-          QA_PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+          # Secret only on this step — this job has no checkout and no package of the PR
+          CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+          QA_REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          QA_PR_URL: ${{ needs.resolve.outputs.pr_url }}
+          QA_HEAD_BRANCH: ${{ needs.resolve.outputs.head_branch }}
+          QA_HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+          QA_PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
+          QA_PREVIEW_URL: ${{ needs.qa-auto.outputs.preview_url }}
         with:
           script: |
             const fs = require('fs');
-            if (!fs.existsSync('qa-results/auto-comment.md')) return;
+            const path = require('path');
+            const env = process.env;
             const marker = '<!-- climaybe-qa-auto -->';
-            const body = fs.readFileSync('qa-results/auto-comment.md', 'utf8');
-            const issue_number = Number(process.env.QA_PR_NUMBER);
-            const { data: comments } = await github.rest.issues.listComments({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number,
-              per_page: 100,
-            });
-            const existing = comments.find(c => {
-              const bot = c.user?.type === 'Bot' || String(c.user?.login || '').endsWith('[bot]');
-              return bot && (c.body || '').includes(marker);
-            });
-            if (existing) {
-              await github.rest.issues.updateComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                comment_id: existing.id,
-                body,
-              });
+            const repo = { owner: context.repo.owner, repo: context.repo.repo };
+            const issue_number = Number(env.QA_PR_NUMBER);
+            const headSha = env.QA_HEAD_SHA;
+            // The report files come from the job that ran the PR's code: text only, with a size
+            // limit, and without markers of other climaybe comments.
+            const readReport = (name, own, fallback) => {
+              const file = path.join(process.env.RUNNER_TEMP, 'qa-report', name);
+              let text = '';
+              try {
+                if (fs.lstatSync(file).isFile()) text = fs.readFileSync(file, 'utf8').slice(0, 60000);
+              } catch { /* no report */ }
+              if (!text.trim()) return fallback;
+              text = text.replace(/<!--\s*climaybe-[a-z-]*/gi, (m) => (m.replace(/^<!--\s*/, '').startsWith(own) ? m : '<!-- '));
+              return text.includes(`<!-- ${own} -->`) ? text : `<!-- ${own} -->\n${text}`;
+            };
+            const comments = await github.paginate(github.rest.issues.listComments, { ...repo, issue_number, per_page: 100 });
+
+            let rows = [];
+            try {
+              const file = path.join(env.RUNNER_TEMP, 'qa-report', 'normalized-results.json');
+              if (fs.lstatSync(file).isFile()) rows = JSON.parse(fs.readFileSync(file, 'utf8'));
+            } catch { /* no results */ }
+            if (!Array.isArray(rows)) rows = [];
+            const failed = rows.filter((r) => r && r.status === 'failed');
+
+            // autofix-prompt:start
+            const renderPrompt = (failedRows, e) => [
+              'You are fixing failing store QA Playwright tests on an existing PR branch.',
+              'Do NOT open a new PR. Do NOT merge. Push fixes to the same head branch.',
+              'Fix ALL bundled failures in one pass. Prefer theme-safe, minimal diffs.',
+              'This is the only auto-fix round for this PR — make it count.',
+              '',
+              `PR: ${e.QA_PR_URL || '(unknown)'}`,
+              `Branch: ${e.QA_HEAD_BRANCH || '(unknown)'}`,
+              `Head SHA (before your fix): ${e.QA_HEAD_SHA}`,
+              `Preview URL: ${e.QA_PREVIEW_URL || '(unknown)'}`,
+              '',
+              '## Failures',
+              '```json',
+              JSON.stringify(failedRows.map((f) => ({
+                step: f.id,
+                title: f.title,
+                expectedVsActual: f.error || 'See Playwright report',
+                viewport: f.viewport || null,
+                screenshot: f.screenshot || null,
+                trace: f.trace || null,
+                consoleErrors: f.consoleErrors || [],
+                previewUrl: e.QA_PREVIEW_URL || null,
+                headSha: e.QA_HEAD_SHA,
+              })), null, 2),
+              '```',
+              '',
+              'After fixing, ensure the purchase funnel still works (PDP → variant → ATC → qty → checkout handoff).',
+              'Leave a short summary of what you changed.',
+            ].join('\n');
+            // autofix-prompt:end
+
+            const already = comments.some((c) =>
+              String(c.body || '').includes('<!-- climaybe-qa-autofix-attempted -->') || /<!-- climaybe-qa-autofix:[0-9a-f]+ -->/i.test(String(c.body || '')));
+            let status = 'skipped-missing-secret';
+            if (already) {
+              status = failed.length ? 'failed-still' : 'skipped-already-ran';
+            } else if (!env.CURSOR_API_KEY) {
+              core.info('CURSOR_API_KEY is not set; no auto-fix round.');
+            } else if (!failed.length) {
+              status = 'skipped-no-failures';
             } else {
+              try {
+                const res = await fetch('https://api.cursor.com/v1/agents', {
+                  method: 'POST',
+                  headers: {
+                    Authorization: `Basic ${Buffer.from(`${env.CURSOR_API_KEY}:`).toString('base64')}`,
+                    'Content-Type': 'application/json',
+                  },
+                  body: JSON.stringify({
+                    prompt: { text: renderPrompt(failed, env) },
+                    repos: [{ url: env.QA_REPO_URL, prUrl: env.QA_PR_URL }],
+                    workOnCurrentBranch: true,
+                    name: `store-qa-autofix-${headSha.slice(0, 7)}`,
+                  }),
+                });
+                if (res.ok) status = 'triggered';
+                else core.warning(`Auto-fix request failed (HTTP ${res.status}).`);
+              } catch (err) {
+                core.warning(`Auto-fix request failed (${err.message}).`);
+              }
+            }
+            core.info(`Auto-fix: ${status}`);
+
+            if (status === 'triggered') {
               await github.rest.issues.createComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
+                ...repo,
                 issue_number,
-                body,
+                body: `<!-- climaybe-qa-autofix-attempted -->\nStore QA auto-fix agent launched for this PR (head \`${headSha}\`). **Exactly one attempt per PR.** After the agent pushes, tests re-run; if they still fail, owner action is required. Never auto-merges.`,
+              });
+            }
+            if (status === 'failed-still') {
+              await github.rest.issues.createComment({
+                ...repo,
+                issue_number,
+                body: `<!-- climaybe-qa-autofix-failed-still -->\n## Store QA — owner action required\n\nAuto-fix already ran once on this PR and automated tests are still failing on \`${headSha}\`. No further agents will be launched. Please inspect the qa-auto report and artifacts.`,
               });
             }
 
-      - name: Upload Playwright artifacts
-        if: always() && steps.pr.outputs.run == 'true' && steps.gate.outputs.run == 'true' && steps.preview.outputs.preview_ready == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: store-qa-${{ steps.pr.outputs.pr_number }}-${{ steps.pr.outputs.head_sha }}
-          path: |
-            qa-results/
-          if-no-files-found: ignore
-
-      - name: Fail job when tests failed
-        if: steps.pw.outputs.failed == 'true'
-        run: |
-          echo "Store QA automated tests failed (qa-auto)."
-          exit 1
+            // The report comment again, now with the auto-fix line.
+            const body = readReport(`auto-comment.${status}.md`, 'climaybe-qa-auto', '');
+            if (!body) return;
+            const existing = comments.find((c) => {
+              const bot = c.user?.type === 'Bot' || String(c.user?.login || '').endsWith('[bot]');
+              return bot && (c.body || '').includes(marker);
+            });
+            if (existing) await github.rest.issues.updateComment({ ...repo, comment_id: existing.id, body });
+            else await github.rest.issues.createComment({ ...repo, issue_number, body });

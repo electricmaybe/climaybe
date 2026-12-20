@@ -4,11 +4,49 @@
 
 ---
 
+## PR previews: a prepare job, then one publish job per store (EM-4677)
+
+**Jobs.** `pr-update.yml` and `/redeploy` (`pr-preview-redeploy.yml`) now run the same three parts:
+
+1. `prepare` (new `reusable-prepare-pr-preview.yml`, no store secret): decides whether a preview is needed, resolves the stores, copies the theme files, adds the store JSON and the highlight, and uploads one artifact `preview-themes` (kept 1 day). The PR checkout is only read and copied; nothing in it is run.
+2. `publish` (`reusable-publish-pr-preview-store.yml`, one job per store): has the secrets of its own store, takes the artifact and pushes it. No checkout, no helper call.
+3. `comment-on-pr`: renders the comment from the fragments of the publish jobs. No store secret.
+
+**From the base branch.** The store list, `preview_links` (domains, samples) and the helper `.github/climaybe/look-here.mjs` are read from the base commit of the PR; `/redeploy` takes the helper from the default branch. If the base has no helper yet, the preview goes out without "Look here" lines and highlight. If the base has no `climaybe.config.json` yet, there is no preview and the run stays green.
+
+**Store alias.** Letters `a-z`, digits and `-` only, and it must be in `stores` of the base config. This also applies to `staging-<alias>` / `live-<alias>` branches: a name after the dash that is not a store stops the run with a message.
+
+**Theme copy.** Regular files from the theme folders, `.shopifyignore`, `AGENTS.md` and `DESIGN.md` (what `shopify theme push` uploads). A symbolic link in a theme folder stops the preparation; one in `stores/<alias>/` leaves out that store only, and the other stores are published. `shopify.theme.toml` is not part of the copy.
+
+**Shopify CLI.** The publish, share, rename and cleanup jobs install the pinned CLI into `runner.temp` with their own npm cache and home folder. A CLI on the runner is used when its version matches and the runner user cannot change it (for example installed by root). These jobs no longer use the Actions cache `shopify-cli-*` or `~/shopify-cli`.
+
+**Permissions.** Every preview and Store QA job names its own permissions. `actions: write` is gone from the preview jobs; the publish jobs have no GitHub permission at all.
+
+**Store QA** (`store-qa.yml`) has four jobs: `resolve`, `qa-auto` (installs the packages and runs the tests; read-only token, no secret, no Actions cache), `report` (comments and checks) and `autofix` (the only job with `CURSOR_API_KEY`; no checkout, no npm). Check names, comments and the one-round rule are the same.
+
+**"Look here" links and highlight**
+
+- Paths are checked on the address the browser opens (after `new URL()`), with the same rules in the helper and in the comment: no `.` or `..` segments, nothing below `/cart/`, no `/checkout` or `/admin`, also behind a locale folder (`/en/`, `/en-us/`, `/zh-hant/`).
+- Text stays text: `#64`, `GH-12`, commit ids and `$...$` do not become links or math.
+- Long input is cut before the patterns run; the helper steps stop after 2 minutes and each API request after 15 seconds.
+- The scroll leaves room for a fixed or sticky header. A section that fills after the page load is scrolled to once, unless the reader already scrolled. With the same path on two hosts, the note shows the text of the host that is open.
+- The render line goes before the last real `</body>`; one in a comment, script or raw block is skipped.
+- The preview comment starts with a hidden copy of the first general preview address, so every Store QA version without a store alias takes that one.
+
+**Existing repositories**
+
+- Run `npx climaybe@latest update-workflows` and merge the result. The PR that brings the update still gets a normal preview; "Look here" lines and highlight start when the helper is on the base branch of a PR (`main`, and `staging` where PRs go there). `/redeploy` uses the default branch, so it changes when the update is on that branch.
+- Check names changed: `preview` is now `prepare / prepare` and `publish (<alias>, <ALIAS>) / publish`. Only a repository that requires `preview` in its branch rules has to change that. `qa-auto` and `qa-manual` are the same.
+- Own workflows that call `reusable-publish-pr-preview-store.yml` need the prepare job first, pass the store's secrets by name, and no longer pass `store_alias_secret` or `checkout_ref` (see `pr-update.yml`).
+- Secret names, theme names, the comment, the cleanup workflows and custom jobs in `build-pipeline.yml` are the same.
+
+Covered by `tests/workflows/preview-jobs.test.js`, `look-here.test.js` and `look-highlight.test.js`.
+
 ## Highlight the changed sections on PR previews (EM-4621)
 
 - "Look here" links now end in `#climaybe-look`. On that page the preview scrolls to the first changed section and outlines each changed section with a small "Changed" label. A button at the bottom turns the highlight on or off (remembered for the browser tab). A changed section that is not on the page shows a note: "The changed part is not visible here. It may need a login, or it is empty." plus the "what is needed" text, when there is one. The general preview links have no `#climaybe-look`, so clients and Store QA see a clean page.
-- **Only in the preview copy, never committed.** `look-here.mjs inject <copy> <data>` adds `snippets/climaybe-look.liquid` and one render line before the last `</body>` of `layout/theme.liquid`, in the temporary copy that is pushed (`$RUNNER_TEMP/theme-<i>` in `pr-update.yml`), after the `stores/<alias>/` overlay. It refuses a directory with `.git`. No `</body>` → skipped with a log line; the preview still goes out. A second run does not add it twice.
-- `reusable-publish-pr-preview-store.yml` (used by `/redeploy`) no longer changes the checkout: the step `Prepare the preview copy (stores/<alias>/ overlay, highlight)` builds `$RUNNER_TEMP/preview-theme`, and both `shopify theme push` calls use `--path` on it.
+- **Only in the preview copy, never committed.** `look-here.mjs inject <copy> <data>` adds `snippets/climaybe-look.liquid` and one render line before the last `</body>` of `layout/theme.liquid`, in the temporary copy that is pushed, after the `stores/<alias>/` overlay. It refuses a directory with `.git`. No `</body>` → skipped with a log line; the preview still goes out. A second run does not add it twice.
+- The checkout is never changed: overlay and highlight go into a copy, and every `shopify theme push` uses `--path` on it.
 - Second lock: the render line is wrapped in `{% if theme.role != 'main' %}` and `{% unless request.design_mode %}`, so it stays silent if the preview theme is published by hand and in the theme editor.
 - The helper data has `sections: [{ t, k }]` per link: section keys from the JSON template (`shopify-section-template--<n>__<k>`), section groups (`shopify-section-sections--<n>__<k>`) and fixed sections (`shopify-section-<k>`). Data goes into the page as JSON with `< > & { } %` escaped in strings.
 - The on/off button and the note sit above Shopify's preview bar (`bottom: calc(80px + env(safe-area-inset-bottom, 0px))`).
@@ -21,10 +59,9 @@
 ## Preview comment links to the changed page (EM-4620)
 
 - The PR preview comment now shows, per store, up to 3 **"Look here"** links that open the exact page the PR changed (with `?view=<suffix>` for alternate templates), above the general preview links. The general `[<alias> preview]` and `[<alias> editor preview]` links are unchanged.
-- New managed helper **`.github/climaybe/look-here.mjs`** (plain Node, no dependencies). It is installed, updated and removed together with the preview workflows. It runs in its own step in `pr-update.yml` and `reusable-publish-pr-preview-store.yml`, **without any store secret**; the push step only adds its data to `fragment-*.json`, and `reusable-comment-on-pr.yml` renders it.
+- New managed helper **`.github/climaybe/look-here.mjs`** (plain Node, no dependencies). It is installed, updated and removed together with the preview workflows. It runs in its own step **without any store secret**; the publish job only adds its data to `fragment-*.json`, and `reusable-comment-on-pr.yml` renders it.
 - Source 1: a ```` ```look-here ```` block in the PR description (`store | path | what to look at | what is needed`). Source 2 (fallback): the changed templates, sections, snippets and blocks.
 - New optional `climaybe.config.json` key **`preview_links`** (per store: `domains`, `samples`). Without it, sample pages come from `qa/config.yml` or safe defaults (`/`, `/cart`, `/search?q=a`, `/collections/all`).
-- `reusable-publish-pr-preview-store.yml` job permissions gain `pull-requests: read` (the helper reads the PR description and file list).
 - Store QA: `pickPreviewUrlFromComment` ignores the "Look here" block.
 - Agent rule (`branch-and-pr-rules.mdc`): every theme PR with a visible change has a `look-here` block.
 - A theme repo gets this with `climaybe update-workflows`. Without the new key, nothing changes except better links. If the helper fails or finds nothing, the comment is the same as before.

@@ -62,44 +62,46 @@ jobs:
       skipped_reason: ${{ steps.cleanup.outputs.skipped_reason }}
       store_hint: ${{ steps.cleanup.outputs.store_hint }}
     steps:
-      - name: Detect preinstalled Shopify CLI
-        id: shopify-cli-pre
+      # Own copy of the Shopify CLI, own npm cache and own home folder, all in runner.temp (emptied
+      # for every job). No Actions cache and no folder that other jobs can write. A CLI installed on
+      # the runner is used only when the runner user cannot change it.
+      - name: Shopify CLI for this job
         run: |
           set -euo pipefail
           PIN="5.2.1"
-          if command -v shopify >/dev/null 2>&1; then
+          CLI_DIR="$(mktemp -d "$RUNNER_TEMP/shopify-cli.XXXXXX")"
+          mkdir -p "$CLI_DIR/home" "$CLI_DIR/npm-cache"
+          cd "$CLI_DIR"
+          export HOME="$CLI_DIR/home"
+          export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share" XDG_CACHE_HOME="$HOME/.cache" XDG_STATE_HOME="$HOME/.local/state"
+          {
+            echo "HOME=$HOME"
+            echo "XDG_CONFIG_HOME=$XDG_CONFIG_HOME"
+            echo "XDG_DATA_HOME=$XDG_DATA_HOME"
+            echo "XDG_CACHE_HOME=$XDG_CACHE_HOME"
+            echo "XDG_STATE_HOME=$XDG_STATE_HOME"
+          } >> "$GITHUB_ENV"
+          # True when the runner user can change neither the path nor a folder above it.
+          fixed() {
+            local p="$1"
+            while :; do
+              if [ -w "$p" ]; then return 1; fi
+              if [ "$p" = "/" ]; then return 0; fi
+              p="$(dirname "$p")"
+            done
+          }
+          PRE="$(command -v shopify || true)"
+          if [ -n "$PRE" ] && REAL="$(realpath "$PRE" 2>/dev/null)" && fixed "$PRE" && fixed "$REAL"; then
             CUR="$(shopify version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
-            echo "Runner Shopify CLI: ${CUR:-unknown}"
             if [ "$CUR" = "$PIN" ]; then
-              echo "hit=true" >> "$GITHUB_OUTPUT"
               echo "Using preinstalled Shopify CLI $CUR"
               exit 0
             fi
+            echo "Runner Shopify CLI: ${CUR:-unknown}; installing $PIN for this job."
           fi
-          echo "hit=false" >> "$GITHUB_OUTPUT"
-
-      - name: Cache Shopify CLI
-        id: shopify-cli-cache
-        if: steps.shopify-cli-pre.outputs.hit != 'true'
-        uses: actions/cache@v4
-        with:
-          path: ~/shopify-cli
-          key: shopify-cli-${{ runner.os }}-${{ runner.arch }}-5.2.1
-
-      - name: Install Shopify CLI
-        if: steps.shopify-cli-pre.outputs.hit != 'true' && steps.shopify-cli-cache.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          mkdir -p "$HOME/shopify-cli"
-          npm install -g --prefix "$HOME/shopify-cli" @shopify/cli@5.2.1
-
-      - name: Shopify CLI on PATH
-        if: steps.shopify-cli-pre.outputs.hit != 'true'
-        run: |
-          set -euo pipefail
-          echo "$HOME/shopify-cli/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/shopify-cli/bin:$PATH"
-          shopify version
+          npm install -g --prefix "$CLI_DIR/cli" --cache "$CLI_DIR/npm-cache" --no-audit --no-fund "@shopify/cli@$PIN"
+          echo "$CLI_DIR/cli/bin" >> "$GITHUB_PATH"
+          "$CLI_DIR/cli/bin/shopify" version
 
       - name: Cleanup PR preview themes
         id: cleanup

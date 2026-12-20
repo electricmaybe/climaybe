@@ -27,91 +27,117 @@ on:
         value: ${{ jobs.share.outputs.share_output }}
 
 jobs:
+  # The theme copy is made in a job without store secrets (see reusable-prepare-pr-preview.yml).
+  prepare:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/reusable-prepare-pr-preview.yml
+    with:
+      head_sha: ${{ github.sha }}
+      config_sha: ${{ github.event.pull_request.base.sha || github.sha }}
+      helper_sha: ${{ github.event.pull_request.base.sha || github.sha }}
+      store_mode: given
+      store_alias: ${{ inputs.store_alias }}
+
   share:
+    needs: [prepare]
     runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
+    permissions: {}
     outputs:
       theme_id: ${{ steps.share.outputs.theme_id }}
       theme_name: ${{ steps.share.outputs.theme_name }}
       share_output: ${{ steps.share.outputs.share_output }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Validate theme root
-        run: |
-          if [ ! -f "layout/theme.liquid" ]; then
-            echo "layout/theme.liquid not found. Ensure workflow runs at theme repository root."
-            exit 1
-          fi
-
-      - name: Sync stores/<alias>/ JSON to root for preview
-        env:
-          STORE_ALIAS: ${{ inputs.store_alias }}
-        run: |
-          ALIAS="${STORE_ALIAS}"
-          if [ -z "$ALIAS" ]; then
-            echo "No store alias provided; using root JSON as-is."
-            exit 0
-          fi
-          STORE_DIR="stores/${ALIAS}"
-          if [ ! -d "$STORE_DIR" ]; then
-            echo "Store directory $STORE_DIR does not exist; using root JSON as-is."
-            exit 0
-          fi
-          echo "Overlaying stores/${ALIAS}/ config, templates, and sections onto root..."
-          for DIR in config templates sections; do
-            SRC="${STORE_DIR}/${DIR}"
-            if [ -d "$SRC" ]; then
-              find "$SRC" -name "*.json" | while read -r FILE; do
-                REL_PATH="${FILE#$STORE_DIR/}"
-                if [ "$REL_PATH" = "config/settings_schema.json" ]; then
-                  continue
-                fi
-                mkdir -p "$(dirname "$REL_PATH")"
-                cp "$FILE" "$REL_PATH"
-                echo "  Copied: $REL_PATH"
-              done
-            fi
-          done
-
-      - name: Detect preinstalled Shopify CLI
-        id: shopify-cli-pre
+      # Own copy of the Shopify CLI, own npm cache and own home folder, all in runner.temp (emptied
+      # for every job). No Actions cache and no folder that other jobs can write. A CLI installed on
+      # the runner is used only when the runner user cannot change it.
+      - name: Shopify CLI for this job
         run: |
           set -euo pipefail
           PIN="5.2.1"
-          if command -v shopify >/dev/null 2>&1; then
+          CLI_DIR="$(mktemp -d "$RUNNER_TEMP/shopify-cli.XXXXXX")"
+          mkdir -p "$CLI_DIR/home" "$CLI_DIR/npm-cache"
+          cd "$CLI_DIR"
+          export HOME="$CLI_DIR/home"
+          export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share" XDG_CACHE_HOME="$HOME/.cache" XDG_STATE_HOME="$HOME/.local/state"
+          {
+            echo "HOME=$HOME"
+            echo "XDG_CONFIG_HOME=$XDG_CONFIG_HOME"
+            echo "XDG_DATA_HOME=$XDG_DATA_HOME"
+            echo "XDG_CACHE_HOME=$XDG_CACHE_HOME"
+            echo "XDG_STATE_HOME=$XDG_STATE_HOME"
+          } >> "$GITHUB_ENV"
+          # True when the runner user can change neither the path nor a folder above it.
+          fixed() {
+            local p="$1"
+            while :; do
+              if [ -w "$p" ]; then return 1; fi
+              if [ "$p" = "/" ]; then return 0; fi
+              p="$(dirname "$p")"
+            done
+          }
+          PRE="$(command -v shopify || true)"
+          if [ -n "$PRE" ] && REAL="$(realpath "$PRE" 2>/dev/null)" && fixed "$PRE" && fixed "$REAL"; then
             CUR="$(shopify version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
-            echo "Runner Shopify CLI: ${CUR:-unknown}"
             if [ "$CUR" = "$PIN" ]; then
-              echo "hit=true" >> "$GITHUB_OUTPUT"
               echo "Using preinstalled Shopify CLI $CUR"
               exit 0
             fi
+            echo "Runner Shopify CLI: ${CUR:-unknown}; installing $PIN for this job."
           fi
-          echo "hit=false" >> "$GITHUB_OUTPUT"
+          npm install -g --prefix "$CLI_DIR/cli" --cache "$CLI_DIR/npm-cache" --no-audit --no-fund "@shopify/cli@$PIN"
+          echo "$CLI_DIR/cli/bin" >> "$GITHUB_PATH"
+          "$CLI_DIR/cli/bin/shopify" version
 
-      - name: Cache Shopify CLI
-        id: shopify-cli-cache
-        if: steps.shopify-cli-pre.outputs.hit != 'true'
-        uses: actions/cache@v4
+      - name: Download the prepared theme copy
+        uses: actions/download-artifact@v4
         with:
-          path: ~/shopify-cli
-          key: shopify-cli-${{ runner.os }}-${{ runner.arch }}-5.2.1
+          name: preview-themes
+          path: ${{ runner.temp }}/preview-in
 
-      - name: Install Shopify CLI
-        if: steps.shopify-cli-pre.outputs.hit != 'true' && steps.shopify-cli-cache.outputs.cache-hit != 'true'
+      # Regular files only, also when the copy arrives: the archives are listed before they are
+      # unpacked. No checkout in this job, so nothing of the PR can be run here.
+      - name: Unpack the theme copy
+        env:
+          STORE_ALIAS: ${{ inputs.store_alias }}
         run: |
           set -euo pipefail
-          mkdir -p "$HOME/shopify-cli"
-          npm install -g --prefix "$HOME/shopify-cli" @shopify/cli@5.2.1
-
-      - name: Shopify CLI on PATH
-        if: steps.shopify-cli-pre.outputs.hit != 'true'
-        run: |
-          set -euo pipefail
-          echo "$HOME/shopify-cli/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/shopify-cli/bin:$PATH"
-          shopify version
+          IN="$RUNNER_TEMP/preview-in"
+          DIR="$RUNNER_TEMP/preview-theme"
+          cd "$RUNNER_TEMP"
+          rm -rf "$DIR"; mkdir -p "$DIR"
+          unpack() {
+            local list
+            list="$(tar -tvzf "$1")"
+            if [ -n "$(printf '%s\n' "$list" | grep -v '^[-d]' || true)" ]; then
+              echo "::error::The theme copy has an entry that is not a regular file."
+              exit 1
+            fi
+            tar -xzf "$1" -C "$DIR" --no-same-owner --no-same-permissions
+          }
+          unpack "$IN/theme.tar.gz"
+          if [ -n "$STORE_ALIAS" ]; then
+            (LC_ALL=C; [[ "$STORE_ALIAS" =~ ^[a-z0-9-]+$ ]]) || { echo "::error::Store alias may only have a-z, 0-9 and -."; exit 1; }
+            if [ ! -f "$IN/$STORE_ALIAS/overlay.tar.gz" ]; then
+              echo "::error::No prepared theme copy for store ${STORE_ALIAS}; see the prepare job."
+              exit 1
+            fi
+            unpack "$IN/$STORE_ALIAS/overlay.tar.gz"
+          fi
+          if [ -n "$(find "$DIR" ! -type f ! -type d -print -quit)" ]; then
+            echo "::error::The theme copy has an entry that is not a regular file."
+            exit 1
+          fi
+          # The CLI looks for shopify.theme.toml in the theme folder and in the folders above it.
+          rm -f "$DIR/shopify.theme.toml"
+          UP="$DIR"
+          while [ "$UP" != "/" ]; do
+            UP="$(dirname "$UP")"
+            if [ -e "$UP/shopify.theme.toml" ]; then
+              echo "::error::Remove $UP/shopify.theme.toml from the runner; the Shopify CLI would read it."
+              exit 1
+            fi
+          done
 
       - name: Share theme
         id: share
@@ -124,7 +150,9 @@ jobs:
             exit 1
           fi
 
+          cd "$RUNNER_TEMP"
           OUTPUT=$(shopify theme share \
+            --path "$RUNNER_TEMP/preview-theme" \
             --store "$SHOPIFY_STORE_URL" \
             --password "$SHOPIFY_THEME_ACCESS_TOKEN" 2>&1)
           STATUS=$?

@@ -70,7 +70,7 @@ Plus `qa/config.yml` with `base_branches: [live-*]` and store fixtures. A follow
 - **Preview navigation:** `gotoPath` joins the preview base with the storefront path via the URL API so `?preview_theme_id=` stays a query param (never `…?preview_theme_id=ID/products/…`).
 - **Comments:** one auto results comment + one manual task-list comment (updated in place; manual ticks preserved across synchronize).
 - **Auto-fix:** on failure, one Cursor agent via `CURSOR_API_KEY` **per PR** (`climaybe-qa-autofix-attempted`); after the fix push, still-failing → owner comment, no more agents. No auto-merge.
-- **Cost:** single job, browser cache, selected tests only, `workflow_run` instead of polling.
+- **Cost:** selected tests only, short helper jobs, `workflow_run` instead of polling.
 
 ## CLI (CI helpers)
 

@@ -52,7 +52,7 @@ function loadRenderer() {
   return new Function(`${yml.slice(start, end)}\nreturn renderLookHere;`)();
 }
 
-describe('look-here: path rules (PR text is untrusted)', () => {
+describe('look-here: path rules (text from the PR)', () => {
   it('accepts plain storefront paths', () => {
     for (const p of ['/', '/pages/contact?view=quick-order', '/products/sample', '/search?q=a&type=product', '/collections/all%20x']) {
       assert.ok(validatePath(p).ok, p);
@@ -575,20 +575,15 @@ describe('look-here: workflow files', () => {
     return next >= 0 ? rest.slice(0, next) : rest;
   };
 
-  for (const file of ['pr-update.yml', 'reusable-publish-pr-preview-store.yml']) {
-    it(`${file}: the helper step has no secrets and runs before the push`, () => {
-      const yml = readFileSync(join(PREVIEW_DIR, file), 'utf8');
-      const step = stepBlock(yml, 'Find the changed pages (look here)');
-      assert.ok(!/secrets|SECRETS_JSON|SHOPIFY_|SHOP_/.test(step), step);
-      assert.ok(!/\$\{\{[^}]*(body|title|head_ref|comment)[^}]*\}\}/.test(step), 'no PR text in expressions');
-      assert.match(step, /continue-on-error: true/);
-      assert.match(step, /node \.github\/climaybe\/look-here\.mjs/);
-      assert.match(step, /-u GITHUB_ENV/);
-      const pushIdx = yml.indexOf(file === 'pr-update.yml' ? '- name: Push unpublished preview theme per store' : '- name: Push unpublished preview theme');
-      assert.ok(yml.indexOf('- name: Find the changed pages (look here)') < pushIdx);
-      assert.match(yml, /look_here/);
-    });
-  }
+  it('reusable-prepare-pr-preview.yml: the helper step has no secrets and runs the helper of the base branch', () => {
+    const yml = readFileSync(join(PREVIEW_DIR, 'reusable-prepare-pr-preview.yml'), 'utf8');
+    assert.ok(!/\$\{\{[^}]*secrets|SHOPIFY_|SHOP_/.test(yml));
+    const step = stepBlock(yml, 'Find the changed pages (look here)');
+    assert.ok(!/\$\{\{[^}]*(body|title|head_ref|comment)[^}]*\}\}/.test(step), 'no PR text in expressions');
+    assert.match(step, /continue-on-error: true/);
+    assert.match(step, /node "\$RUNNER_TEMP\/climaybe-base\/look-here\.mjs"/);
+    assert.match(step, /-u GITHUB_ENV/);
+  });
 
   it('reusable-comment-on-pr.yml renders the block without a checkout', () => {
     const yml = readFileSync(join(PREVIEW_DIR, 'reusable-comment-on-pr.yml'), 'utf8');
