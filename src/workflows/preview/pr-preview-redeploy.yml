@@ -8,26 +8,24 @@ on:
   issue_comment:
     types: [created]
 
-permissions:
-  contents: read
-  pull-requests: write
-  actions: write
+permissions: {}
 
 jobs:
-  prepare:
+  gate:
     if: >
       github.event.issue.pull_request &&
       startsWith(github.event.comment.body, '/redeploy')
     runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      # Reads the PR, reacts to the comment.
+      pull-requests: write
     outputs:
       allowed: ${{ steps.gate.outputs.allowed }}
       pr_number: ${{ steps.gate.outputs.pr_number }}
       head_sha: ${{ steps.gate.outputs.head_sha }}
       head_ref: ${{ steps.gate.outputs.head_ref }}
       base_ref: ${{ steps.gate.outputs.base_ref }}
-      preview_targets_json: ${{ steps.resolve.outputs.preview_targets_json }}
-      store_alias: ${{ steps.resolve.outputs.store_alias }}
-      store_alias_secret: ${{ steps.resolve.outputs.store_alias_secret }}
+      base_sha: ${{ steps.gate.outputs.base_sha }}
     steps:
       - name: Gate /redeploy command
         id: gate
@@ -42,7 +40,22 @@ jobs:
               core.setOutput('allowed', 'false');
               return;
             }
-            if (!allowedAssocs.has(assoc)) {
+            // Both count: the association and the permission on the repository. The API answers
+            // "write" for the maintain role. No answer: not allowed.
+            const canWrite = async () => {
+              try {
+                const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  username: context.payload.comment.user.login,
+                });
+                return ['admin', 'write'].includes(data.permission);
+              } catch (err) {
+                core.warning(`Could not read the repository permission of the commenter (${err.status || 'no status'}).`);
+                return false;
+              }
+            };
+            if (!allowedAssocs.has(assoc) || !(await canWrite())) {
               core.setOutput('allowed', 'false');
               await github.rest.issues.createComment({
                 owner: context.repo.owner,
@@ -82,144 +95,65 @@ jobs:
             core.setOutput('head_sha', pr.head.sha);
             core.setOutput('head_ref', pr.head.ref);
             core.setOutput('base_ref', pr.base.ref);
+            core.setOutput('base_sha', pr.base.sha);
 
-      - name: Checkout for store config
-        if: steps.gate.outputs.allowed == 'true'
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ steps.gate.outputs.head_sha }}
+  prepare:
+    needs: [gate]
+    if: needs.gate.outputs.allowed == 'true'
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/reusable-prepare-pr-preview.yml
+    with:
+      pr_number: ${{ needs.gate.outputs.pr_number }}
+      head_sha: ${{ needs.gate.outputs.head_sha }}
+      head_ref: ${{ needs.gate.outputs.head_ref }}
+      base_ref: ${{ needs.gate.outputs.base_ref }}
+      config_sha: ${{ needs.gate.outputs.base_sha }}
+      # issue_comment runs on the default branch: its last commit has the helper.
+      helper_sha: ${{ github.sha }}
 
-      - name: Resolve preview store targets
-        if: steps.gate.outputs.allowed == 'true'
-        id: resolve
-        env:
-          BASE_REF: ${{ steps.gate.outputs.base_ref }}
-          HEAD_REF: ${{ steps.gate.outputs.head_ref }}
-        run: |
-          node <<'NODE' >>"$GITHUB_OUTPUT"
-          const fs = require('fs');
-          const cfg = JSON.parse(fs.readFileSync('climaybe.config.json', 'utf8'));
-          const stores = cfg?.stores || {};
-          const keys = Object.keys(stores);
-          const baseRef = process.env.BASE_REF || '';
-          const headRef = process.env.HEAD_REF || '';
-          const branchRef = headRef || baseRef;
-          const isMulti = keys.length > 1;
-          const isStagingLive =
-            branchRef && (/^staging-/.test(branchRef) || /^live-/.test(branchRef));
-
-          const aliasToSecret = (a) => String(a).toUpperCase().replace(/-/g, '_');
-          const normalizeDomain = (v) =>
-            String(v || '')
-              .toLowerCase()
-              .replace(/^https?:\/\//, '')
-              .replace(/\/.*$/, '');
-
-          let targets = [];
-          if (isMulti && !isStagingLive) {
-            targets = keys.map((alias) => ({ alias, alias_secret: aliasToSecret(alias) }));
-          } else if (isStagingLive) {
-            let a = branchRef.replace(/^staging-/, '').replace(/^live-/, '');
-            targets = [{ alias: a, alias_secret: aliasToSecret(a) }];
-          } else {
-            const defaultStoreNorm = normalizeDomain(cfg?.default_store);
-            let alias = '';
-            if (defaultStoreNorm) {
-              for (const [k, d] of Object.entries(stores)) {
-                if (normalizeDomain(d) === defaultStoreNorm) {
-                  alias = k;
-                  break;
-                }
-              }
-            }
-            if (!alias) alias = keys[0] || '';
-            if (!alias && cfg?.default_store) {
-              const sub = normalizeDomain(cfg.default_store).split('.')[0] || 'default';
-              alias = sub.replace(/[^a-z0-9-]/g, '-').replace(/-+/g, '-') || 'default';
-            }
-            if (!alias) alias = 'default';
-            targets = [{ alias, alias_secret: aliasToSecret(alias) }];
-          }
-
-          if (targets.length === 0 || targets.some((t) => !t.alias)) {
-            console.error('Could not resolve store targets from climaybe.config.json');
-            process.exit(1);
-          }
-
-          console.log('preview_targets_json<<PT_JSON');
-          console.log(JSON.stringify(targets));
-          console.log('PT_JSON');
-          console.log(`store_alias=${targets[0].alias}`);
-          console.log(`store_alias_secret=${targets[0].alias_secret}`);
-          NODE
-
-  validate-secrets-per-store:
-    needs: [prepare]
-    if: needs.prepare.outputs.allowed == 'true'
+  publish:
+    needs: [gate, prepare]
+    if: needs.prepare.outputs.theme == 'true'
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJson(needs.prepare.outputs.preview_targets_json) }}
-    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
-    steps:
-      - name: Require Shopify URL + auth for this store
-        env:
-          SHOPIFY_STORE_URL_SCOPED: ${{ secrets[format('SHOPIFY_STORE_URL_{0}', matrix.alias_secret)] }}
-          SHOPIFY_THEME_ACCESS_TOKEN_SCOPED: ${{ secrets[format('SHOPIFY_THEME_ACCESS_TOKEN_{0}', matrix.alias_secret)] }}
-          SHOPIFY_STORE_URL_DEFAULT: ${{ secrets.SHOPIFY_STORE_URL }}
-          SHOPIFY_THEME_ACCESS_TOKEN_DEFAULT: ${{ secrets.SHOPIFY_THEME_ACCESS_TOKEN }}
-          SHOP_CLIENT_ID: ${{ secrets.SHOP_CLIENT_ID }}
-          SHOP_CLIENT_SECRET: ${{ secrets.SHOP_CLIENT_SECRET }}
-          SHOP_ACCESS_TOKEN: ${{ secrets.SHOP_ACCESS_TOKEN }}
-        run: |
-          SHOPIFY_STORE_URL="${SHOPIFY_STORE_URL_SCOPED:-$SHOPIFY_STORE_URL_DEFAULT}"
-          SHOPIFY_THEME_ACCESS_TOKEN="${SHOPIFY_THEME_ACCESS_TOKEN_SCOPED:-$SHOPIFY_THEME_ACCESS_TOKEN_DEFAULT}"
-          HAS_AUTH=false
-          if [ -n "$SHOP_CLIENT_ID" ] && [ -n "$SHOP_CLIENT_SECRET" ]; then
-            HAS_AUTH=true
-          elif [ -n "$SHOPIFY_THEME_ACCESS_TOKEN" ] || [ -n "$SHOP_ACCESS_TOKEN" ]; then
-            HAS_AUTH=true
-          fi
-          if [ -z "$SHOPIFY_STORE_URL" ] || [ "$HAS_AUTH" != "true" ]; then
-            echo "Missing SHOPIFY_STORE_URL or auth for ${{ matrix.alias }}."
-            exit 1
-          fi
-
-  publish-preview-store:
-    needs: [prepare, validate-secrets-per-store]
-    if: needs.prepare.outputs.allowed == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJson(needs.prepare.outputs.preview_targets_json) }}
+    permissions: {}
     uses: ./.github/workflows/reusable-publish-pr-preview-store.yml
     with:
-      pr_number: ${{ needs.prepare.outputs.pr_number }}
+      pr_number: ${{ needs.gate.outputs.pr_number }}
       store_alias: ${{ matrix.alias }}
-      store_alias_secret: ${{ matrix.alias_secret }}
-      checkout_ref: ${{ needs.prepare.outputs.head_sha }}
-    secrets: inherit
+    # One job per store. The lookup by name happens here, so that job receives the values of its
+    # own store and no other secret. SHOPIFY_*_<ALIAS> first, then the unscoped name.
+    secrets:
+      SHOPIFY_STORE_URL: ${{ secrets[format('SHOPIFY_STORE_URL_{0}', matrix.alias_secret)] || secrets.SHOPIFY_STORE_URL }}
+      SHOPIFY_THEME_ACCESS_TOKEN: ${{ secrets[format('SHOPIFY_THEME_ACCESS_TOKEN_{0}', matrix.alias_secret)] || secrets.SHOPIFY_THEME_ACCESS_TOKEN }}
+      SHOP_CLIENT_ID: ${{ secrets.SHOP_CLIENT_ID }}
+      SHOP_CLIENT_SECRET: ${{ secrets.SHOP_CLIENT_SECRET }}
+      SHOP_ACCESS_TOKEN: ${{ secrets.SHOP_ACCESS_TOKEN }}
 
   comment-on-pr:
-    needs: [prepare, publish-preview-store]
-    if: needs.prepare.outputs.allowed == 'true'
+    needs: [gate, prepare, publish]
+    permissions:
+      pull-requests: write
     uses: ./.github/workflows/reusable-comment-on-pr.yml
     with:
-      theme_id: ${{ needs.publish-preview-store.outputs.theme_id }}
-      share_output: ${{ needs.publish-preview-store.outputs.share_output }}
-      pr_number: ${{ needs.prepare.outputs.pr_number }}
+      theme_id: ${{ needs.publish.outputs.theme_id }}
+      pr_number: ${{ needs.gate.outputs.pr_number }}
       store_alias: ${{ needs.prepare.outputs.store_alias }}
-      store_alias_secret: ${{ needs.prepare.outputs.store_alias_secret }}
       use_preview_fragments: 'true'
       # issue_comment payload has no pull_request.head; pass the published PR head.
-      head_ref: ${{ needs.prepare.outputs.head_ref }}
-      head_sha: ${{ needs.prepare.outputs.head_sha }}
-    secrets: inherit
+      head_ref: ${{ needs.gate.outputs.head_ref }}
+      head_sha: ${{ needs.gate.outputs.head_sha }}
 
   acknowledge:
-    needs: [prepare, comment-on-pr]
-    if: needs.prepare.outputs.allowed == 'true' && always()
+    needs: [gate, comment-on-pr]
+    if: needs.gate.outputs.allowed == 'true' && always()
     runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      pull-requests: write
     steps:
       - name: React to /redeploy comment
         uses: actions/github-script@v7

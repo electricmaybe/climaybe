@@ -1,5 +1,7 @@
 # Push an unpublished theme named climaybe-pr-<n>[-<alias>] for one Shopify store (reused by
 # exact name; created only when missing). Uploads a JSON fragment for PR comment fan-in.
+# Takes the theme copy that reusable-prepare-pr-preview.yml uploaded in the same run. This job has
+# the store secrets, so it has no checkout, runs no file of the PR and no look-here helper.
 # Unpublished themes show in Online Store → Themes and count against the store's theme limit.
 
 name: Publish PR preview (single store)
@@ -15,16 +17,18 @@ on:
         required: true
         type: string
         description: "Store alias (for artifact naming, comment JSON, and multi-store context suffix)"
-      store_alias_secret:
+    secrets:
+      # The values of this one store only; the caller looks them up by name (see pr-update.yml).
+      SHOPIFY_STORE_URL:
         required: false
-        type: string
-        default: ''
-        description: "Upper snake-case secret suffix; empty uses default SHOPIFY_STORE_URL / theme token"
-      checkout_ref:
+      SHOPIFY_THEME_ACCESS_TOKEN:
         required: false
-        type: string
-        default: ''
-        description: "Git ref/SHA to checkout (PR head). Empty uses the event default (pull_request head)."
+      SHOP_CLIENT_ID:
+        required: false
+      SHOP_CLIENT_SECRET:
+        required: false
+      SHOP_ACCESS_TOKEN:
+        required: false
     outputs:
       theme_id:
         description: "Unpublished preview theme ID after push"
@@ -39,110 +43,117 @@ on:
 jobs:
   publish:
     runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
-    permissions:
-      contents: read
-      actions: write
+    permissions: {}
     outputs:
       theme_id: ${{ steps.push.outputs.theme_id }}
       theme_name: ${{ steps.push.outputs.theme_name }}
       share_output: ${{ steps.push.outputs.share_output }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.checkout_ref != '' && inputs.checkout_ref || github.event.pull_request.head.sha || github.sha }}
-
-      - name: Validate theme root
-        run: |
-          if [ ! -f "layout/theme.liquid" ]; then
-            echo "layout/theme.liquid not found. Ensure workflow runs at theme repository root."
-            exit 1
-          fi
-
-      - name: Sync stores/<alias>/ JSON to root for preview
-        env:
-          STORE_ALIAS: ${{ inputs.store_alias }}
-        run: |
-          ALIAS="${STORE_ALIAS}"
-          if [ -z "$ALIAS" ]; then
-            echo "No store alias provided; using root JSON as-is."
-            exit 0
-          fi
-          STORE_DIR="stores/${ALIAS}"
-          if [ ! -d "$STORE_DIR" ]; then
-            echo "Store directory $STORE_DIR does not exist; using root JSON as-is."
-            exit 0
-          fi
-          echo "Overlaying stores/${ALIAS}/ config, templates, and sections onto root..."
-          for DIR in config templates sections; do
-            SRC="${STORE_DIR}/${DIR}"
-            if [ -d "$SRC" ]; then
-              find "$SRC" -name "*.json" | while read -r FILE; do
-                REL_PATH="${FILE#$STORE_DIR/}"
-                if [ "$REL_PATH" = "config/settings_schema.json" ]; then
-                  continue
-                fi
-                mkdir -p "$(dirname "$REL_PATH")"
-                cp "$FILE" "$REL_PATH"
-                echo "  Copied: $REL_PATH"
-              done
-            fi
-          done
-
-      - name: Detect preinstalled Shopify CLI
-        id: shopify-cli-pre
+      # Own copy of the Shopify CLI, own npm cache and own home folder, all in runner.temp (emptied
+      # for every job). No Actions cache and no folder that other jobs can write. A CLI installed on
+      # the runner is used only when the runner user cannot change it.
+      - name: Shopify CLI for this job
         run: |
           set -euo pipefail
           PIN="5.2.1"
-          if command -v shopify >/dev/null 2>&1; then
+          CLI_DIR="$(mktemp -d "$RUNNER_TEMP/shopify-cli.XXXXXX")"
+          mkdir -p "$CLI_DIR/home" "$CLI_DIR/npm-cache"
+          cd "$CLI_DIR"
+          export HOME="$CLI_DIR/home"
+          export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share" XDG_CACHE_HOME="$HOME/.cache" XDG_STATE_HOME="$HOME/.local/state"
+          {
+            echo "HOME=$HOME"
+            echo "XDG_CONFIG_HOME=$XDG_CONFIG_HOME"
+            echo "XDG_DATA_HOME=$XDG_DATA_HOME"
+            echo "XDG_CACHE_HOME=$XDG_CACHE_HOME"
+            echo "XDG_STATE_HOME=$XDG_STATE_HOME"
+          } >> "$GITHUB_ENV"
+          # True when the runner user can change neither the path nor a folder above it.
+          fixed() {
+            local p="$1"
+            while :; do
+              if [ -w "$p" ]; then return 1; fi
+              if [ "$p" = "/" ]; then return 0; fi
+              p="$(dirname "$p")"
+            done
+          }
+          PRE="$(command -v shopify || true)"
+          if [ -n "$PRE" ] && REAL="$(realpath "$PRE" 2>/dev/null)" && fixed "$PRE" && fixed "$REAL"; then
             CUR="$(shopify version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
-            echo "Runner Shopify CLI: ${CUR:-unknown}"
             if [ "$CUR" = "$PIN" ]; then
-              echo "hit=true" >> "$GITHUB_OUTPUT"
               echo "Using preinstalled Shopify CLI $CUR"
               exit 0
             fi
+            echo "Runner Shopify CLI: ${CUR:-unknown}; installing $PIN for this job."
           fi
-          echo "hit=false" >> "$GITHUB_OUTPUT"
+          npm install -g --prefix "$CLI_DIR/cli" --cache "$CLI_DIR/npm-cache" --no-audit --no-fund "@shopify/cli@$PIN"
+          echo "$CLI_DIR/cli/bin" >> "$GITHUB_PATH"
+          "$CLI_DIR/cli/bin/shopify" version
 
-      - name: Cache Shopify CLI
-        id: shopify-cli-cache
-        if: steps.shopify-cli-pre.outputs.hit != 'true'
-        uses: actions/cache@v4
+      - name: Download the prepared theme copy
+        uses: actions/download-artifact@v4
         with:
-          path: ~/shopify-cli
-          key: shopify-cli-${{ runner.os }}-${{ runner.arch }}-5.2.1
+          name: preview-themes
+          path: ${{ runner.temp }}/preview-in
 
-      - name: Install Shopify CLI
-        if: steps.shopify-cli-pre.outputs.hit != 'true' && steps.shopify-cli-cache.outputs.cache-hit != 'true'
+      # Regular files only, also when the copy arrives: the archives are listed before they are
+      # unpacked. No checkout in this job, so nothing of the PR can be run here.
+      - name: Unpack the theme copy
+        env:
+          STORE_ALIAS: ${{ inputs.store_alias }}
         run: |
           set -euo pipefail
-          mkdir -p "$HOME/shopify-cli"
-          npm install -g --prefix "$HOME/shopify-cli" @shopify/cli@5.2.1
-
-      - name: Shopify CLI on PATH
-        if: steps.shopify-cli-pre.outputs.hit != 'true'
-        run: |
-          set -euo pipefail
-          echo "$HOME/shopify-cli/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/shopify-cli/bin:$PATH"
-          shopify version
+          IN="$RUNNER_TEMP/preview-in"
+          DIR="$RUNNER_TEMP/preview-theme"
+          cd "$RUNNER_TEMP"
+          rm -rf "$DIR"; mkdir -p "$DIR"
+          unpack() {
+            local list
+            list="$(tar -tvzf "$1")"
+            if [ -n "$(printf '%s\n' "$list" | grep -v '^[-d]' || true)" ]; then
+              echo "::error::The theme copy has an entry that is not a regular file."
+              exit 1
+            fi
+            tar -xzf "$1" -C "$DIR" --no-same-owner --no-same-permissions
+          }
+          unpack "$IN/theme.tar.gz"
+          (LC_ALL=C; [[ "$STORE_ALIAS" =~ ^[a-z0-9-]+$ ]]) || { echo "::error::Store alias may only have a-z, 0-9 and -."; exit 1; }
+          if [ ! -f "$IN/$STORE_ALIAS/overlay.tar.gz" ]; then
+            echo "::error::No prepared theme copy for store ${STORE_ALIAS}; see the prepare job."
+            exit 1
+          fi
+          unpack "$IN/$STORE_ALIAS/overlay.tar.gz"
+          if [ -n "$(find "$DIR" ! -type f ! -type d -print -quit)" ]; then
+            echo "::error::The theme copy has an entry that is not a regular file."
+            exit 1
+          fi
+          # The CLI looks for shopify.theme.toml in the theme folder and in the folders above it.
+          rm -f "$DIR/shopify.theme.toml"
+          UP="$DIR"
+          while [ "$UP" != "/" ]; do
+            UP="$(dirname "$UP")"
+            if [ -e "$UP/shopify.theme.toml" ]; then
+              echo "::error::Remove $UP/shopify.theme.toml from the runner; the Shopify CLI would read it."
+              exit 1
+            fi
+          done
 
       - name: Push unpublished preview theme
         id: push
         env:
-          SHOPIFY_STORE_URL: ${{ inputs.store_alias_secret && secrets[format('SHOPIFY_STORE_URL_{0}', inputs.store_alias_secret)] || secrets.SHOPIFY_STORE_URL }}
+          SHOPIFY_STORE_URL: ${{ secrets.SHOPIFY_STORE_URL }}
           SHOP_CLIENT_ID: ${{ secrets.SHOP_CLIENT_ID }}
           SHOP_CLIENT_SECRET: ${{ secrets.SHOP_CLIENT_SECRET }}
-          SHOPIFY_THEME_ACCESS_TOKEN: ${{ inputs.store_alias_secret && secrets[format('SHOPIFY_THEME_ACCESS_TOKEN_{0}', inputs.store_alias_secret)] || secrets.SHOPIFY_THEME_ACCESS_TOKEN }}
+          SHOPIFY_THEME_ACCESS_TOKEN: ${{ secrets.SHOPIFY_THEME_ACCESS_TOKEN }}
           SHOP_ACCESS_TOKEN: ${{ secrets.SHOP_ACCESS_TOKEN }}
           PR_NUMBER: ${{ inputs.pr_number }}
           STORE_ALIAS: ${{ inputs.store_alias }}
         run: |
           set -euo pipefail
+          cd "$RUNNER_TEMP"
 
           if [ -z "${SHOPIFY_STORE_URL:-}" ]; then
-            echo "Missing SHOPIFY_STORE_URL."
+            echo "Missing SHOPIFY_STORE_URL for ${STORE_ALIAS}."
             exit 1
           fi
 
@@ -252,6 +263,7 @@ jobs:
 
           TOKEN_RC=0
           CLI_TOKEN="$(resolve_shopify_cli_token)" || TOKEN_RC=$?
+          [ -z "$CLI_TOKEN" ] || echo "::add-mask::$CLI_TOKEN"
           if [ "$TOKEN_RC" -ne 0 ]; then
             report_shopify_token_failure "$TOKEN_RC" "${STORE_ALIAS:-}"
             exit 1
@@ -259,9 +271,8 @@ jobs:
 
           UNPADDED=$((10#${PR_NUMBER}))
           PREVIEW_THEME_NAME="climaybe-pr-${UNPADDED}"
-          ALIAS_SAFE="$(printf '%s' "${STORE_ALIAS:-}" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g')"
-          if [ -n "$ALIAS_SAFE" ] && [ "$ALIAS_SAFE" != "default" ]; then
-            PREVIEW_THEME_NAME="${PREVIEW_THEME_NAME}-${ALIAS_SAFE}"
+          if [ "$STORE_ALIAS" != "default" ]; then
+            PREVIEW_THEME_NAME="${PREVIEW_THEME_NAME}-${STORE_ALIAS}"
           fi
 
           # One unpublished theme per PR and store: reuse it by exact name, create only if missing.
@@ -282,6 +293,7 @@ jobs:
           if [ -n "$EXISTING_ID" ]; then
             echo "Updating unpublished theme ${PREVIEW_THEME_NAME} (id ${EXISTING_ID})"
             shopify theme push \
+              --path "$RUNNER_TEMP/preview-theme" \
               --store "$SHOPIFY_STORE_URL" \
               --password "$CLI_TOKEN" \
               --theme "$EXISTING_ID" \
@@ -290,6 +302,7 @@ jobs:
           else
             echo "Creating unpublished theme ${PREVIEW_THEME_NAME}"
             shopify theme push \
+              --path "$RUNNER_TEMP/preview-theme" \
               --store "$SHOPIFY_STORE_URL" \
               --password "$CLI_TOKEN" \
               --unpublished \
@@ -333,27 +346,36 @@ jobs:
         env:
           STORE_ALIAS: ${{ inputs.store_alias }}
           THEME_ID: ${{ steps.push.outputs.theme_id }}
-          SHOPIFY_STORE_URL: ${{ inputs.store_alias_secret && secrets[format('SHOPIFY_STORE_URL_{0}', inputs.store_alias_secret)] || secrets.SHOPIFY_STORE_URL }}
+          SHOPIFY_STORE_URL: ${{ secrets.SHOPIFY_STORE_URL }}
         run: |
+          cd "$RUNNER_TEMP"
           node <<'NODE'
           const fs = require('fs');
-          const alias = process.env.STORE_ALIAS || 'store';
-          const safeAlias = alias.toLowerCase().replace(/[^a-z0-9_-]/g, '-');
-          const fileName = `fragment-${safeAlias || 'store'}.json`;
-          const url = (process.env.SHOPIFY_STORE_URL || '')
-            .replace(/^https?:\/\//, '')
-            .replace(/\/.*$/, '');
+          const path = require('path');
+          const alias = process.env.STORE_ALIAS;
           const payload = {
             alias,
             theme_id: process.env.THEME_ID || '',
-            store_host: url,
+            store_host: (process.env.SHOPIFY_STORE_URL || '').replace(/^https?:\/\//, '').replace(/\/.*$/, ''),
           };
-          fs.writeFileSync(fileName, JSON.stringify(payload, null, 0));
+          // "Look here" data from the prepare job (data only; checked again when the comment is rendered).
+          try {
+            const lhFile = path.join(process.env.RUNNER_TEMP, 'preview-in', alias, 'look-here.json');
+            if (fs.statSync(lhFile).size <= 65536) {
+              const lh = JSON.parse(fs.readFileSync(lhFile, 'utf8'));
+              if (lh && typeof lh === 'object' && !Array.isArray(lh)) payload.look_here = lh;
+            }
+          } catch {
+            // no look-here lines
+          }
+          fs.mkdirSync('fragments', { recursive: true });
+          fs.writeFileSync(path.join('fragments', `fragment-${alias}.json`), JSON.stringify(payload));
           NODE
 
       - name: Upload preview fragment
         uses: actions/upload-artifact@v4
         with:
           name: preview-fragment-${{ inputs.store_alias }}
-          path: fragment-*.json
+          path: ${{ runner.temp }}/fragments/fragment-*.json
           retention-days: 2
+          overwrite: true

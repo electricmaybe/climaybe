@@ -39,8 +39,6 @@ jobs:
   comment:
     runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     permissions:
-      contents: read
-      actions: read
       pull-requests: write
     steps:
       - name: Download preview fragments (multi-store / matrix publish)
@@ -50,7 +48,8 @@ jobs:
         with:
           pattern: preview-fragment-*
           merge-multiple: true
-          path: preview-fragments
+          # runner.temp is emptied for every job; a work folder can keep files of older runs.
+          path: ${{ runner.temp }}/preview-fragments
 
       - name: Post preview comment
         uses: actions/github-script@v7
@@ -80,8 +79,9 @@ jobs:
                 for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
                   const p = path.join(d, ent.name);
                   if (ent.isDirectory()) stack.push(p);
-                  else if (ent.name === 'fragment.json' || ent.name.endsWith('.json')) {
+                  else if (ent.isFile() && ent.name.endsWith('.json')) {
                     try {
+                      if (fs.statSync(p).size > 131072) continue;
                       out.push(JSON.parse(fs.readFileSync(p, 'utf8')));
                     } catch {
                       // ignore
@@ -94,8 +94,127 @@ jobs:
 
             let fragments = [];
             if (useFragments) {
-              fragments = walkJsonFiles('preview-fragments');
+              fragments = walkJsonFiles(path.join(process.env.RUNNER_TEMP || '.', 'preview-fragments'));
             }
+
+            // look-here-render:start
+            // "Look here" lines: the pages this PR changed, per store (data from the publish job's
+            // fragment-*.json, written by .github/climaybe/look-here.mjs). That data comes from PR
+            // text, so every value is checked again here: path rules, host, plain text only.
+            const LOOK_HERE_MAX_LINKS = 3;
+            const LOOK_HERE_MAX_RAW = 2000;
+            // path-rules:start
+            // The same text is in look-here.mjs and in reusable-comment-on-pr.yml (a job without a checkout).
+            // A test compares the two.
+            // Locale folder in front of a storefront path: /en/, /en-us/, /zh-hant-tw/, /en-europe/, /fil/.
+            const PATH_LOCALE = /^\/[a-z]{2,3}(?:[-_][a-z0-9]+)*(?=\/)/i;
+            // "/cart/" covers every page below the cart: add, clear, change, update and cart permalinks.
+            const PATH_REFUSED = ['/admin', '/account/logout', '/cart/', '/checkout', '/customer_authentication'];
+            // The rule that refuses a page, or ''. pathname: decoded and in lower case; query: URLSearchParams.
+            const refusedPath = (pathname, query) => {
+              for (const p of [pathname, pathname.replace(PATH_LOCALE, '')]) {
+                // "/cart/" alone is the cart page itself.
+                const hit = p !== '/cart/' && PATH_REFUSED.find((r) => p.startsWith(r));
+                if (hit) return hit;
+                // A discount link may not lead on to another page.
+                if (p.startsWith('/discount/') && [...query.keys()].some((k) => /^\s*(?:redirect|return)/i.test(k))) {
+                  return '/discount/ with a redirect';
+                }
+              }
+              return '';
+            };
+            // path-rules:end
+            // A plain host name only; anything else (path, @, port, spaces) is refused, not repaired.
+            const lhHost = (raw) => {
+              const v = String(raw || '').slice(0, LOOK_HERE_MAX_RAW).trim().toLowerCase();
+              if (v.length > 253) return '';
+              return /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(v) ? v : '';
+            };
+            const lhPath = (raw) => {
+              if (typeof raw !== 'string') return '';
+              const p = raw.trim();
+              if (!p || p.length > 200 || !p.startsWith('/') || p.startsWith('//')) return '';
+              if (!/^[A-Za-z0-9/_\-.=&?%]+$/.test(p)) return '';
+              let d;
+              try { d = decodeURIComponent(p); } catch { return ''; }
+              for (const x of [p, d]) {
+                if (x.includes('..') || x.includes('\\') || /[\u0000-\u001f\u007f]/.test(x)) return '';
+                if (x.includes('//') || /preview_theme_id/i.test(x)) return '';
+              }
+              // Same rules as validatePath in look-here.mjs, on the address the browser will open.
+              let u;
+              try { u = new URL(p, 'https://look-here.invalid'); } catch { return ''; }
+              if (u.host !== 'look-here.invalid' || u.protocol !== 'https:') return '';
+              if (u.pathname !== p.split('?')[0]) return '';
+              const pathname = decodeURIComponent(u.pathname).toLowerCase();
+              if (/%[0-9a-f]{2}/.test(pathname) || /[?#:]/.test(pathname)) return '';
+              if (pathname.split('/').some((part) => part === '.' || part === '..')) return '';
+              return refusedPath(pathname, u.searchParams) ? '' : p;
+            };
+            const lhText = (raw, max) => {
+              let t = String(raw ?? '').slice(0, LOOK_HERE_MAX_RAW);
+              t = t.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g, ' ');
+              t = t.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+              if (t.length > max) t = `${t.slice(0, max - 1).trimEnd()}\u2026`;
+              // Plain text: escape Markdown/HTML. GitHub still turns escaped text into links and
+              // math, so @mentions, web addresses, #64, GH-12 and commit ids get an invisible
+              // break (&#8203;), and a dollar sign gets its own <span> (GitHub's way to show one).
+              const gap = '&#8203;';
+              return t
+                .replace(/[0-9a-f]{7,}/gi, (m) => m.replace(/.{6}(?=.)/g, '$&\u200b'))
+                .replace(/\b(?:ghsa-|[a-z][a-z0-9]*-(?=[0-9]))/gi, (m) => `${m}\u200b`)
+                .replace(/[\\`*_{}\[\]()<>#!|~&]/g, (c) => `\\${c}`)
+                .replace(/\\#/g, `\\#${gap}`)
+                .replace(/\u200b/g, gap)
+                .replace(/\$/g, '<span>$</span>')
+                .replace(/@/g, `@${gap}`)
+                .replace(/:\/\//g, `:${gap}//`)
+                .replace(/www\./gi, (m) => `${m.slice(0, 3)}${gap}.`);
+            };
+            const lhSentence = (raw) => {
+              const t = lhText(raw, 140);
+              return t && !/[.!?\u2026]$/.test(t) ? `${t}.` : t;
+            };
+            const renderLookHere = (frags) => {
+              const out = [];
+              const list = [...frags].sort((a, b) => String(a?.alias).localeCompare(String(b?.alias)));
+              for (const f of list) {
+                const lh = f && f.look_here;
+                if (!lh || typeof lh !== 'object' || !Array.isArray(lh.links)) continue;
+                const tid = String(f.theme_id || '');
+                if (!/^\d+$/.test(tid)) continue;
+                const defaultHost = lhHost(lh.domain) || lhHost(String(f.store_host || '').replace(/^https?:\/\//, '').replace(/\/$/, ''));
+                const items = [];
+                for (const link of lh.links) {
+                  if (items.length >= LOOK_HERE_MAX_LINKS) break;
+                  if (!link || typeof link !== 'object') continue;
+                  const host = lhHost(link.domain) || defaultHost;
+                  const path = lhPath(link.path);
+                  if (!host || !path) continue;
+                  let url;
+                  try { url = new URL(path, `https://${host}`); } catch { continue; }
+                  if (url.protocol !== 'https:' || url.host !== host) continue;
+                  url.searchParams.set('preview_theme_id', tid);
+                  // Turns on the changed-section highlight on the preview page (off without it).
+                  url.hash = 'climaybe-look';
+                  items.push({ link, host, url });
+                }
+                // Links to more than one domain: the domain goes into the link text, so two
+                // links with the same label can be told apart. (host is a checked plain host name.)
+                const manyHosts = new Set(items.map((x) => x.host)).size > 1;
+                const lines = items.map(({ link, host, url }) => {
+                  const label = `${lhText(link.label, 60) || 'Page'}${manyHosts ? ` (${host})` : ''}`;
+                  const what = lhSentence(link.what);
+                  const needs = lhSentence(link.needs);
+                  return `- [${label}](${url.toString()})${what ? ` : ${what}` : ''}${needs ? ` ${needs}` : ''}`;
+                });
+                if (lines.length) out.push('', `**Look here (${lhText(f.alias || 'store', 64)})**`, '', ...lines);
+              }
+              if (!out.length) return [];
+              // Markers let Store QA skip these links (pickPreviewUrlFromComment).
+              return ['', '<!-- climaybe-look-here:start -->', ...out, '', '<!-- climaybe-look-here:end -->'];
+            };
+            // look-here-render:end
 
             const fullSha = process.env.HEAD_SHA_INPUT || context.payload.pull_request?.head?.sha || context.sha || '';
             const parts = [
@@ -109,13 +228,25 @@ jobs:
             ].filter(Boolean);
 
             if (fragments.length > 0) {
-              parts.push('', '### Preview links (per store)');
               const uniqueByAlias = new Map();
               for (const f of fragments) {
                 const alias = String(f.alias || '').trim() || 'store';
                 uniqueByAlias.set(alias, f);
               }
               const byAlias = [...uniqueByAlias.values()].sort((a, b) => String(a.alias).localeCompare(String(b.alias)));
+              // Hidden copy of the first general link: every Store QA version takes the first
+              // preview address of the comment when it has no store alias, so it must come first.
+              const general = byAlias.find((f) => lhHost(f.store_host) && /^\d+$/.test(String(f.theme_id || '')));
+              if (general) {
+                parts.splice(1, 0, `<!-- climaybe-preview-url: https://${lhHost(general.store_host)}?preview_theme_id=${general.theme_id} -->`);
+              }
+              // "Look here" lines above the general links; any problem only drops them.
+              try {
+                parts.push(...renderLookHere(byAlias));
+              } catch (err) {
+                core.info(`look-here: not rendered (${err.message})`);
+              }
+              parts.push('', '### Preview links (per store)');
               for (const f of byAlias) {
                 const host = (f.store_host || '').replace(/\/$/, '');
                 const tid = f.theme_id || '';

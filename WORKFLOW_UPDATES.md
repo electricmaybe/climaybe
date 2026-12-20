@@ -15,6 +15,82 @@
 - **Safety:** the theme id comes only from the repository variable `STAGING_THEME_ID` (a `theme_id` input must equal it when the variable is set). The job checks out `staging` only, confirms the id exists on the store with `shopify theme list`, and never reads or writes any other theme, `main` or `live-*`. Without `STAGING_THEME_ID` the job skips with a warning. Uses the same `SHOPIFY_STORE_URL` + `SHOP_CLIENT_ID`/`SHOP_CLIENT_SECRET` (or legacy `SHOPIFY_THEME_ACCESS_TOKEN` / `SHOP_ACCESS_TOKEN`) secrets and the same token helpers as the preview workflows; token values are never printed (client-credentials tokens are masked with `::add-mask::`).
 - Covered by `tests/lib/staging-theme-sync-check.test.js`, which runs the generated step against throwaway git repos and a fake `shopify` CLI (in sync, missed push, repair, waiting for / skipping on Build Pipeline, bot asset commit, newer push, JSON header, deletion, `scope=all`, wrong theme id, no credentials), and by the token-helper and `runs-on` checks in `tests/lib/workflows.test.js`.
 
+## PR previews: a prepare job, then one publish job per store (EM-4677)
+
+**Jobs.** `pr-update.yml` and `/redeploy` (`pr-preview-redeploy.yml`) now run the same three parts:
+
+1. `prepare` (new `reusable-prepare-pr-preview.yml`, no store secret): decides whether a preview is needed, resolves the stores, copies the theme files, adds the store JSON and the highlight, and uploads one artifact `preview-themes` (kept 1 day). The PR checkout is only read and copied; nothing in it is run.
+2. `publish` (`reusable-publish-pr-preview-store.yml`, one job per store): has the secrets of its own store, takes the artifact and pushes it. No checkout, no helper call.
+3. `comment-on-pr`: renders the comment from the fragments of the publish jobs. No store secret.
+
+**From the base branch.** The store list, `preview_links` (domains, samples) and the helper `.github/climaybe/look-here.mjs` are read from the base commit of the PR; `/redeploy` takes the helper from the default branch. If the base has no helper yet, the preview goes out without "Look here" lines and highlight. If the base has no `climaybe.config.json` yet, there is no preview and the run stays green.
+
+**Store alias.** Letters `a-z`, digits and `-` only, and it must be in `stores` of the base config. A `staging-<alias>` / `live-<alias>` branch selects that one store when `<alias>` is in the config; any other name after the dash (`staging-header-fix`) is a normal branch. `pr-close.yml` follows the same rule.
+
+**Theme copy.** Regular files from the theme folders, `.shopifyignore`, `AGENTS.md` and `DESIGN.md` (what `shopify theme push` uploads). A symbolic link in a theme folder stops the preparation; one in `stores/<alias>/` leaves out that store only, and the other stores are published. `shopify.theme.toml` is not part of the copy.
+
+**Shopify CLI.** The publish, share, rename and cleanup jobs install the pinned CLI into `runner.temp` with their own npm cache and home folder. A CLI on the runner is used when its version matches and the runner user cannot change it (for example installed by root). These jobs no longer use the Actions cache `shopify-cli-*` or `~/shopify-cli`.
+
+**Secrets.** `pr-close.yml` passes the five named values of one store to the cleanup job, like the publish jobs. Tokens made at run time are masked in the line after they are made.
+
+**`/redeploy`.** The commenter needs write permission on the repository, in addition to the author association.
+
+**Share.** `reusable-share-theme.yml` uses an artifact name of its own per call (`unique_artifact` and the output `artifact_name` of the prepare workflow), so it can be called more than once in a run.
+
+**Permissions.** Every preview and Store QA job names its own permissions. `actions: write` is gone from the preview jobs; the publish jobs have no GitHub permission at all.
+
+**Store QA** (`store-qa.yml`) has four jobs: `resolve`, `qa-auto` (installs the packages and runs the tests; read-only token, no secret, no Actions cache), `report` (comments and checks) and `autofix` (the only job with `CURSOR_API_KEY`; no checkout, no npm). Check names, comments and the one-round rule are the same.
+
+**"Look here" links and highlight**
+
+- Paths are checked on the address the browser opens (after `new URL()`), with the same rules in the helper and in the comment: no `.` or `..` segments, nothing below `/cart/`, no `/checkout`, `/admin` or `/customer_authentication`, no `/discount/...` with a redirect, also behind a locale folder (`/en/`, `/en-us/`, `/zh-hant/`, `/en-europe/`). The rule set is the same text in both files; a test compares them.
+- Text stays text: `#64`, `GH-12`, commit ids and `$...$` do not become links or math.
+- Long input is cut before the patterns run; the helper steps stop after 2 minutes and each API request after 15 seconds.
+- The scroll leaves room for a fixed or sticky header. A section that fills after the page load is scrolled to once, unless the reader already scrolled. With the same path on two hosts, the note shows the text of the host that is open.
+- The render line goes before the last real `</body>`; one in a comment, script or raw block is skipped.
+- The preview comment starts with a hidden copy of the first general preview address, so every Store QA version without a store alias takes that one.
+
+**Existing repositories**
+
+- Run `npx climaybe@latest update-workflows` and merge the result. The PR that brings the update still gets a normal preview; "Look here" lines and highlight start when the helper is on the base branch of a PR (`main`, and `staging` where PRs go there). `/redeploy` uses the default branch, so it changes when the update is on that branch.
+- Check names changed: `preview` is now `prepare / prepare` and `publish (<alias>, <ALIAS>) / publish`. Only a repository that requires `preview` in its branch rules has to change that. `qa-auto` and `qa-manual` are the same.
+- Own workflows that call `reusable-publish-pr-preview-store.yml` need the prepare job first, pass the store's secrets by name, and no longer pass `store_alias_secret` or `checkout_ref` (see `pr-update.yml`).
+- Secret names, theme names, the comment, the cleanup workflows and custom jobs in `build-pipeline.yml` are the same.
+
+Covered by `tests/workflows/preview-jobs.test.js`, `look-here.test.js` and `look-highlight.test.js`.
+
+## Highlight the changed sections on PR previews (EM-4621)
+
+- "Look here" links now end in `#climaybe-look`. On that page the preview scrolls to the first changed section and outlines each changed section with a small "Changed" label. A button at the bottom turns the highlight on or off (remembered for the browser tab). A changed section that is not on the page shows a note: "The changed part is not visible here. It may need a login, or it is empty." plus the "what is needed" text, when there is one. The general preview links have no `#climaybe-look`, so clients and Store QA see a clean page.
+- **Only in the preview copy, never committed.** `look-here.mjs inject <copy> <data>` adds `snippets/climaybe-look.liquid` and one render line before the last `</body>` of `layout/theme.liquid`, in the temporary copy that is pushed, after the `stores/<alias>/` overlay. It refuses a directory with `.git`. No `</body>` → skipped with a log line; the preview still goes out. A second run does not add it twice.
+- The checkout is never changed: overlay and highlight go into a copy, and every `shopify theme push` uses `--path` on it.
+- Second lock: the render line is wrapped in `{% if theme.role != 'main' %}` and `{% unless request.design_mode %}`, so it stays silent if the preview theme is published by hand and in the theme editor.
+- The helper data has `sections: [{ t, k }]` per link: section keys from the JSON template (`shopify-section-template--<n>__<k>`), section groups (`shopify-section-sections--<n>__<k>`) and fixed sections (`shopify-section-<k>`). Data goes into the page as JSON with `< > & { } %` escaped in strings.
+- The on/off button and the note sit above Shopify's preview bar (`bottom: calc(80px + env(safe-area-inset-bottom, 0px))`).
+- A section without visible size (empty, closed drawer) counts as missing, so the note shows. This is decided again on `load` and when a size changes (sections filled by script). Outlines follow the page: scroll, resize, load and a `ResizeObserver` on the sections and `body` (when the browser has it). On `load` the scroll to the section is repeated once, only when the reader has not scrolled yet.
+- After a redirect (e.g. to a translated handle on a second domain) no path matches: the links with the same non-empty `?view=` are used, else all links. Their "what is needed" text is used only when they all have the same one, and the note shows only when none of the sections is visible.
+- When one store's "Look here" links go to more than one domain, the link text gets the domain: `[Quick order page (example.no)](...)`.
+- Helper fixes: `content_for "block"` is found also when other arguments come before `type:`; a section with `"disabled": true` gives no link and no highlight key.
+- No workflow for staging, main, live or release calls the inject step. Covered by `tests/workflows/look-highlight.test.js`.
+
+## Preview comment links to the changed page (EM-4620)
+
+- The PR preview comment now shows, per store, up to 3 **"Look here"** links that open the exact page the PR changed (with `?view=<suffix>` for alternate templates), above the general preview links. The general `[<alias> preview]` and `[<alias> editor preview]` links are unchanged.
+- New managed helper **`.github/climaybe/look-here.mjs`** (plain Node, no dependencies). It is installed, updated and removed together with the preview workflows. It runs in its own step **without any store secret**; the publish job only adds its data to `fragment-*.json`, and `reusable-comment-on-pr.yml` renders it.
+- Source 1: a ```` ```look-here ```` block in the PR description (`store | path | what to look at | what is needed`). Source 2 (fallback): the changed templates, sections, snippets and blocks.
+- New optional `climaybe.config.json` key **`preview_links`** (per store: `domains`, `samples`). Without it, sample pages come from `qa/config.yml` or safe defaults (`/`, `/cart`, `/search?q=a`, `/collections/all`).
+- Store QA: `pickPreviewUrlFromComment` ignores the "Look here" block.
+- Agent rule (`branch-and-pr-rules.mdc`): every theme PR with a visible change has a `look-here` block.
+- A theme repo gets this with `climaybe update-workflows`. Without the new key, nothing changes except better links. If the helper fails or finds nothing, the comment is the same as before.
+- Covered by `tests/workflows/look-here.test.js`.
+
+## Linear status sync writes as the OpenBot app (EM-4534)
+
+- `linear-status-sync.yml` accepts two new optional secrets: `LINEAR_OPENBOT_CLIENT_ID` and `LINEAR_OPENBOT_CLIENT_SECRET`. With both set, a client repo's Linear moves show the OpenBot app instead of a person. The `sync` job mints one OAuth `client_credentials` token per run (scope exactly `read,write`), masks it, reads `viewer { id app }` and continues only when `app` is `true` (a person's account is refused), and sends it as `Bearer`.
+- **Nothing changes until both secrets are set.** With one or none, the job uses `LINEAR_API_KEY` exactly as before. A failed mint or refused viewer check writes nothing, never falls back to the personal key, and shows one `::warning::`; the job still succeeds. Unreachable issues (e.g. "Entity not found" for a team the app cannot access) are a warning each; the others still move.
+- A client repo gets this with `climaybe update` (refreshes the workflow). Set the secrets with `climaybe update:linear-key` (both optional; values never printed or written to config).
+- Covered by `tests/workflows/linear-status-sync.test.js` (runs the workflow's gate and Node step against a mocked Linear).
+
 ## Self-hosted runner via `CLIMAYBE_RUNNER`
 
 - Every generated job now uses `runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}`. With the repository variable unset, nothing changes: jobs run on `ubuntu-latest`.
@@ -77,7 +153,7 @@ When skipped, path-filter publish/comment jobs do not run; job summary records t
 
 ## Linear issue status sync
 
-Optional `linear-status-sync.yml` (scaffolded when `linear_workflows` is true) updates Linear issues from pushes to `staging`, `main`, `staging-*`, and `live-*`. Mapping (overridable via `linear_statuses`): exact `staging` → `Staged @staging`; `staging-*` or multi-store `main` → literal `Staged @staging-<alias>`; `live-*` or single-store `main` → `Done`. Covers store-alias hops Linear’s native git automations cannot see. Secret: `LINEAR_API_KEY` (never stored in config). Command: `climaybe update:linear-key`.
+Optional `linear-status-sync.yml` (scaffolded when `linear_workflows` is true) updates Linear issues from pushes to `staging`, `main`, `staging-*`, and `live-*`. Mapping (overridable via `linear_statuses`): exact `staging` → `Staged @staging`; `staging-*` or multi-store `main` → literal `Staged @staging-<alias>`; `live-*` or single-store `main` → `Done`. Covers store-alias hops Linear’s native git automations cannot see. Secret: `LINEAR_API_KEY`, or both `LINEAR_OPENBOT_CLIENT_ID` + `LINEAR_OPENBOT_CLIENT_SECRET` to write as the OpenBot app (never stored in config). Command: `climaybe update:linear-key`.
 
 ## Orphan script asset cleanup
 

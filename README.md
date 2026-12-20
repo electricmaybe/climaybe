@@ -190,7 +190,7 @@ npx climaybe check --write-baseline   # deterministic, sorted baseline JSON
 
 ### `climaybe update:linear-key` / `climaybe theme update:linear-key`
 
-Set or rotate the GitHub secret `LINEAR_API_KEY` (or GitLab CI/CD variable) and enable Linear issue status sync. Hyphen form `update-linear-key` works as an alias. This is a one-shot command: it does not re-run the rest of init.
+Set or rotate the GitHub secret `LINEAR_API_KEY` (or GitLab CI/CD variable), optionally the OpenBot app secrets `LINEAR_OPENBOT_CLIENT_ID` + `LINEAR_OPENBOT_CLIENT_SECRET`, and enable Linear issue status sync. Hyphen form `update-linear-key` works as an alias. This is a one-shot command: it does not re-run the rest of init.
 
 ```bash
 npx climaybe update:linear-key
@@ -198,9 +198,10 @@ npx climaybe update:linear-key --team VOL
 ```
 
 - Prompts (hidden) for a Linear personal API key; leave blank to skip uploading the secret
+- Then prompts (hidden, optional) for `LINEAR_OPENBOT_CLIENT_ID` and `LINEAR_OPENBOT_CLIENT_SECRET`; leave blank to keep writing with the personal key
 - Optionally updates `linear_team` in `climaybe.config.json` (or pass `--team`)
 - Sets `linear_workflows: true` and scaffolds `.github/workflows/linear-status-sync.yml`
-- Never prints or writes the key to git/config
+- Never prints or writes a key or secret to git/config
 
 Get a key at [Linear → Settings → Account → Security & access → Personal API keys](https://linear.app/settings/account/security).
 
@@ -215,7 +216,7 @@ npx climaybe update:runner --clear      # back to ubuntu-latest
 ```
 
 - Needs a GitHub `origin` remote and an authenticated `gh` CLI
-- `lighthouse-ci` (Docker action) and Store QA `qa-auto` (Playwright) always stay on `ubuntu-latest`
+- `lighthouse-ci` (Docker action) and Store QA `qa-auto` (Playwright) and `autofix` always stay on `ubuntu-latest`
 - The runner must be registered for the repo with that label. Details: [CI/CD reference → Actions runner](docs/CI_CD_REFERENCE.md#actions-runner-climaybe_runner)
 
 ### `climaybe setup-commitlint`
@@ -271,6 +272,17 @@ The CLI writes config into `climaybe.config.json`:
 `linear_team` is the Linear team key (from IDs like `VOL-77`). `linear_statuses.store` is a **literal** Linear workflow state name (angle brackets included), not interpolated with a store alias. Do **not** put `LINEAR_API_KEY` in this file.
 
 `lighthouse_workflows` gates the `lighthouse.yml` workflow, which runs only on non-draft pull requests from `staging` into `main` (with the right secrets). `store_qa_workflows: true` opts into change-aware Playwright store QA on non-draft PRs into `main` (single-store) or `live-*` (multi-store); see [Store QA](#store-qa-optional). `nightly_hotfix: true` opts into the scheduled Nightly Hotfix Tag workflow (off by default). `staging_theme_sync_check: true` opts into `staging-theme-sync-check.yml`, which checks that the theme connected to `staging` through Shopify's GitHub integration (repository variable `STAGING_THEME_ID`) actually received each push, with an opt-in repair (see [WORKFLOW_UPDATES.md](WORKFLOW_UPDATES.md)). `ai_editors` records which editors are bridged to `.config/ai/`. `harness` opts into the coding-agent harness (and lets `update` create only missing harness files). Optional `base_branch` defaults to `staging`. Optional `dev_store` overrides which domain AGENTS.md labels as the default/dev store (falls back to `default_store`). Older configs without these keys keep working: Lighthouse defaults to on when build workflows exist.
+
+Optional `preview_links` sets, per store alias, the domains and sample pages for the ["Look here" links](#look-here-links-changed-pages) in the PR preview comment. The first domain is the default for that store (without `domains`, the store host is used); `samples` maps a template key (`product`, `page.quick-order`, …) to a real storefront path:
+
+```json
+"preview_links": {
+  "store-a": {
+    "domains": ["example.com", "example.no"],
+    "samples": { "page.quick-order": "/pages/contact", "product": "/products/sample" }
+  }
+}
+```
 
 Workflows read this config at runtime — no hardcoded values in YAML files.
 
@@ -359,12 +371,42 @@ Optional package, enabled via the `climaybe init` prompt (`Enable preview + clea
 | `pr-preview-redeploy.yml` | PR comment `/redeploy` | Re-pushes the PR's unpublished preview theme(s) (same publish path as `pr-update`) |
 | `pr-close.yml` | PR closed (same branch set) | Deletes this PR’s preview themes using the **same store matrix rule** as `pr-update`; PR comment shows **total** deleted count across stores. |
 | `cleanup-orphan-preview-themes.yml` | PR closed (same branch set) + weekly (Mon 06:00 UTC) + `workflow_dispatch` | Per store: deletes themes ending with `-PR<n>` when PR `#n` is **not** open (merged/closed without cleanup). Uses `gh pr list` (limit 1000 open PRs). |
-| `reusable-publish-pr-preview-store.yml` | workflow_call | Share + rename + upload comment fragment for **one** store (matrix leg in `pr-update`). |
+| `reusable-prepare-pr-preview.yml` | workflow_call | Resolves the stores from the base branch config, copies the theme files (store JSON, highlight) and uploads them for the publish jobs. No store secret. |
+| `reusable-publish-pr-preview-store.yml` | workflow_call | Pushes the prepared copy and uploads the comment fragment for **one** store (matrix in `pr-update` and `/redeploy`). |
 | `reusable-share-theme.yml` | workflow_call | Shares Shopify draft theme and returns `theme_id` (still available if you call it elsewhere) |
 | `reusable-rename-theme.yml` | workflow_call | Renames shared theme to include `PR<number>` (still available for custom flows) |
 | `reusable-comment-on-pr.yml` | workflow_call | Upserts one bot preview comment; aggregates `preview-fragment-*` artifacts when `use_preview_fragments` is true and removes older bot preview comments |
 | `reusable-cleanup-themes.yml` | workflow_call | `cleanup_mode: by_pr` deletes names ending with `-PR{padded}`; `orphan_pr` deletes `-PR<n>` when PR `n` is not open. Optional `result_artifact_prefix` for matrix fan-in on `pr-close` |
 | `reusable-extract-pr-number.yml` | workflow_call | Extracts padded/unpadded PR number outputs for naming and API-safe usage |
+
+#### How a preview is made
+
+`prepare` copies the theme files of the PR, the store JSON and the highlight, without any store secret. Then one `publish` job per store pushes that copy with the secrets of its own store, and `comment-on-pr` writes the comment. Stores, domains and the helper come from the base branch. Store aliases have `a-z`, `0-9` and `-` only. Symbolic links in the theme folders are refused. Details, also for self-hosted runners: [CI/CD reference → PR preview jobs](docs/CI_CD_REFERENCE.md#pr-preview-jobs).
+
+#### "Look here" links (changed pages)
+
+Above the general preview links, the preview comment shows up to 3 links per store that open the exact page the PR changed:
+
+> **Look here (store-a)**
+>
+> - [Quick order page](https://example.com/pages/contact?view=quick-order&preview_theme_id=123#climaybe-look) : The heading is now translated. Only with a B2B login.
+
+The managed helper `.github/climaybe/look-here.mjs` (plain Node, no dependencies; installed, updated and removed with the preview workflows) finds the pages in the prepare job, **without any store secret**. The helper and `preview_links` are read from the base branch of the PR, so a change to them works after it is merged:
+
+1. **A `look-here` block in the PR description** (read at run time, so `/redeploy` takes a later edit). One line per place: store alias (optional `@domain` from `preview_links`), path, what to look at, what is needed to see it (may be empty):
+
+   ````
+   ```look-here
+   store-a | /pages/contact?view=quick-order | The heading is now translated | Only with a B2B login
+   store-a@example.com | /products/sample | New stock line under the price |
+   ```
+   ````
+
+2. **Fallback: the changed files.** `templates/<type>[.<suffix>].json|liquid` (also `stores/<alias>/templates/…` for that store only), and sections, snippets and theme blocks through the templates that use them. A section in a section group (header, footer) or in the layout gives the home page ("header/footer, on every page"). Deleted files, locales, config and assets give no link.
+
+Sample pages per page type, in this order: `preview_links.<alias>.samples` in `climaybe.config.json`, then `qa/config.yml` (`products.sample`, `collections.sample`, `pages.sample`, per store under `stores:`), then safe defaults (`/`, `/cart`, `/search?q=a`, `/collections/all`). Without a known sample, a product or page gets no link (handles are never guessed). Paths from the PR text are checked on the address the browser opens (no host, no `.` or `..` segments, no `/admin`, `/checkout`, `/customer_authentication` or anything below `/cart/`, no discount link with a redirect, …), texts become plain text, refused lines are skipped with a note in the job log. If the helper fails or finds nothing, the comment is the same as before.
+
+**Highlight on the preview page.** A "Look here" link ends in `#climaybe-look`. On that page the preview scrolls to the first changed section (below a fixed header), outlines each changed section with a small "Changed" label and shows a highlight on/off button at the bottom. A changed section that is not on the page gives a note ("The changed part is not visible here. It may need a login, or it is empty.") plus the "what is needed" text. The general preview links do not have `#climaybe-look`, so they show a clean page. The script is added only to the temporary copy that is pushed to the preview theme (a snippet plus one render line before `</body>`, guarded by `theme.role != 'main'` and `request.design_mode`); it is never in your repository, so there is nothing to remove on merge.
 
 ### Optional Liquid performance profiling package
 
@@ -392,15 +434,17 @@ Linear’s native git automations do not fire on climaybe’s second hop: `main-
 | `live-<alias>` | `Done` |
 | `main` in single-store | `Done` (main is production) |
 
-Status names are overridable via `linear_statuses` in `climaybe.config.json`. Issues are never moved backward (for example `Done` will not return to a Staged state). Loop commits (`[skip-store-sync]`, `[stores-to-root]`, `[root-to-stores]`, `[hotfix-backport]`, `chore(release)`) are skipped. If `LINEAR_API_KEY` is missing, the job succeeds as a no-op. Linear API errors fail per issue only; the GitHub job still succeeds.
+Status names are overridable via `linear_statuses` in `climaybe.config.json`. Issues are never moved backward (for example `Done` will not return to a Staged state). Loop commits (`[skip-store-sync]`, `[stores-to-root]`, `[root-to-stores]`, `[hotfix-backport]`, `chore(release)`) are skipped. If no Linear credentials are set, the job succeeds as a no-op. Linear problems never fail the GitHub job: a failed app token, a refused viewer check or an unreachable issue shows as one `::warning::`, and the other issues still move.
+
+**Who writes to Linear.** When both secrets `LINEAR_OPENBOT_CLIENT_ID` and `LINEAR_OPENBOT_CLIENT_SECRET` are set, the job writes as the OpenBot app: it mints one OAuth `client_credentials` token per run (scope `read,write`), masks it in the log and sends it as `Bearer`. If the token cannot be minted, or its viewer is a person's account, nothing is written and the job does **not** fall back to `LINEAR_API_KEY`. If only one of the two is set, or neither, the personal `LINEAR_API_KEY` is used exactly as before. The app can only reach Linear teams it has access to; other issues answer "Entity not found" and are reported as a warning.
 
 Configure Linear team workflow **regexes** in the Linear UI as usual; this Action only covers the store-alias hops Linear cannot see.
 
 | Workflow | Trigger | What it does |
 |----------|---------|-------------|
-| `linear-status-sync.yml` | Push to `staging`, `main`, `staging-*`, `live-*` | Gate on `LINEAR_API_KEY`, scan `git log` (+ associated PR titles) for Linear IDs, `issueUpdate` to the mapped workflow state |
+| `linear-status-sync.yml` | Push to `staging`, `main`, `staging-*`, `live-*` | Gate on `LINEAR_OPENBOT_CLIENT_ID` + `LINEAR_OPENBOT_CLIENT_SECRET` or `LINEAR_API_KEY`, scan `git log` (+ associated PR titles) for Linear IDs, `issueUpdate` to the mapped workflow state |
 
-Requires secret `LINEAR_API_KEY` (Linear personal API key). Do not store the key in `climaybe.config.json`.
+Requires secret `LINEAR_API_KEY` (Linear personal API key), or both `LINEAR_OPENBOT_CLIENT_ID` and `LINEAR_OPENBOT_CLIENT_SECRET` (OpenBot app). Do not store any of them in `climaybe.config.json`.
 
 ### Store QA (optional)
 
@@ -609,6 +653,8 @@ Add the following secrets to your GitHub repository (or use **GitLab CI/CD varia
 |--------|----------|-------------|
 | `GEMINI_API_KEY` | Optional | Google Gemini API key for AI-generated release notes fallback |
 | `LINEAR_API_KEY` | Optional* | Linear personal API key for issue status sync (needed when `linear_workflows` is enabled). Create one at Linear → Settings → Account → Security & access → Personal API keys. Rotate with `climaybe update:linear-key`. |
+| `LINEAR_OPENBOT_CLIENT_ID` | Optional | OpenBot app OAuth client ID. With `LINEAR_OPENBOT_CLIENT_SECRET`, status sync writes as the app instead of the personal key. Set with `climaybe update:linear-key`. |
+| `LINEAR_OPENBOT_CLIENT_SECRET` | Optional | OpenBot app OAuth client secret. Used only when `LINEAR_OPENBOT_CLIENT_ID` is set too. |
 | `SHOPIFY_STORE_URL` | Set from config | Store URL is set automatically from the store domain(s) you add during init (no prompt). |
 | `SHOPIFY_THEME_ACCESS_TOKEN` | Optional* | Legacy Theme Access password for preview (prefer `SHOP_CLIENT_ID` / `SHOP_CLIENT_SECRET`) |
 | `SHOP_CLIENT_ID` | Optional* | Dev Dashboard / agency app client ID for **preview + Lighthouse** (with `SHOP_CLIENT_SECRET`) |

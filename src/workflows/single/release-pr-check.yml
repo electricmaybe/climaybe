@@ -24,8 +24,10 @@ jobs:
       is_staging: ${{ steps.check.outputs.is_staging }}
     steps:
       - id: check
+        env:
+          HEAD_REF: ${{ github.head_ref }}
         run: |
-          if [[ "${{ github.head_ref }}" == "staging" ]]; then
+          if [[ "$HEAD_REF" == "staging" ]]; then
             echo "is_staging=true" >> $GITHUB_OUTPUT
           else
             echo "is_staging=false" >> $GITHUB_OUTPUT

@@ -26,438 +26,60 @@ concurrency:
   group: pr-update-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
+permissions: {}
+
 jobs:
-  preview:
-    # Single job: filter + resolve store targets + push a preview theme per store
-    # (sequential). Replaces ~5 + 2N tiny jobs that each billed a full minute.
+  prepare:
+    # Filter, stores, theme copies: one job for all stores, without any store secret.
     # Skip drafts entirely; ignore unrelated label churn.
     if: >
       github.event.pull_request.draft == false && (
       (github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
       github.event.label.name == 'skip-preview')
-    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
-      # dorny/paths-filter lists PR files through the Pull Request API.
+      # The changed files and the PR description are read through the API.
       pull-requests: read
-      actions: write
-    outputs:
-      theme: ${{ steps.decide.outputs.theme }}
-      skip_preview: ${{ steps.decide.outputs.skip_preview }}
-      pr_number: ${{ github.event.pull_request.number }}
-      store_alias: ${{ steps.resolve.outputs.store_alias }}
-      store_alias_secret: ${{ steps.resolve.outputs.store_alias_secret }}
-      theme_id: ${{ steps.push.outputs.theme_id }}
-      share_output: ${{ steps.push.outputs.share_output }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 1
+    uses: ./.github/workflows/reusable-prepare-pr-preview.yml
+    with:
+      pr_number: ${{ format('{0}', github.event.pull_request.number) }}
+      head_sha: ${{ github.event.pull_request.head.sha }}
+      head_ref: ${{ github.event.pull_request.head.ref }}
+      base_ref: ${{ github.event.pull_request.base.ref }}
+      config_sha: ${{ github.event.pull_request.base.sha }}
+      helper_sha: ${{ github.event.pull_request.base.sha }}
+      check_changes: 'true'
 
-      - name: Detect skip-preview opt-out
-        id: skip
-        env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-          HAS_SKIP_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'skip-preview') }}
-        run: |
-          SKIP=false
-          REASON=""
-
-          if [ "$HAS_SKIP_LABEL" = "true" ]; then
-            SKIP=true
-            REASON="PR has label skip-preview"
-          elif printf '%s' "$PR_TITLE" | grep -qiE '\[skip-preview\]'; then
-            SKIP=true
-            REASON="PR title contains [skip-preview]"
-          elif printf '%s' "$PR_BODY" | grep -qiE '\[skip-preview\]'; then
-            SKIP=true
-            REASON="PR body contains [skip-preview]"
-          else
-            HEAD_MSG=$(git log -1 --format=%B)
-            if printf '%s' "$HEAD_MSG" | grep -qiE '\[skip-preview\]'; then
-              SKIP=true
-              REASON="head commit message contains [skip-preview]"
-            fi
-          fi
-
-          echo "skip_preview=$SKIP" >> "$GITHUB_OUTPUT"
-          if [ "$SKIP" = "true" ]; then
-            echo "Skipping Shopify theme preview: $REASON"
-            {
-              echo "### Preview skipped"
-              echo ""
-              echo "$REASON"
-              echo ""
-              echo "Remove the \`skip-preview\` label / \`[skip-preview]\` marker to publish again."
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-      - uses: dorny/paths-filter@v3
-        id: paths
-        if: steps.skip.outputs.skip_preview != 'true'
-        with:
-          filters: |
-            theme:
-              - 'assets/**'
-              - 'blocks/**'
-              - 'config/**'
-              - 'layout/**'
-              - 'locales/**'
-              - 'sections/**'
-              - 'snippets/**'
-              - 'templates/**'
-              - '_scripts/**'
-              - '_styles/**'
-              - 'shopify.theme.toml'
-              - 'stores/**'
-
-      - name: Decide whether to publish preview
-        id: decide
-        run: |
-          SKIP="${{ steps.skip.outputs.skip_preview }}"
-          THEME="${{ steps.paths.outputs.theme }}"
-          if [ "$SKIP" = "true" ]; then
-            echo "skip_preview=true" >> "$GITHUB_OUTPUT"
-            echo "theme=false" >> "$GITHUB_OUTPUT"
-          elif [ "$THEME" = "true" ]; then
-            echo "skip_preview=false" >> "$GITHUB_OUTPUT"
-            echo "theme=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "skip_preview=false" >> "$GITHUB_OUTPUT"
-            echo "theme=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Resolve preview store targets from source branch
-        id: resolve
-        if: steps.decide.outputs.theme == 'true'
-        env:
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-          HEAD_REF: ${{ github.event.pull_request.head.ref }}
-        run: |
-          node <<'NODE' >>"$GITHUB_OUTPUT"
-          const fs = require('fs');
-          const cfg = JSON.parse(fs.readFileSync('climaybe.config.json', 'utf8'));
-          const stores = cfg?.stores || {};
-          const keys = Object.keys(stores);
-          const baseRef = process.env.BASE_REF || '';
-          const headRef = process.env.HEAD_REF || '';
-          const branchRef = headRef || baseRef;
-          const isMulti = keys.length > 1;
-          const isStagingLive =
-            branchRef && (/^staging-/.test(branchRef) || /^live-/.test(branchRef));
-
-          const aliasToSecret = (a) => String(a).toUpperCase().replace(/-/g, '_');
-          const normalizeDomain = (v) =>
-            String(v || '')
-              .toLowerCase()
-              .replace(/^https?:\/\//, '')
-              .replace(/\/.*$/, '');
-
-          let targets = [];
-          if (isMulti && !isStagingLive) {
-            targets = keys.map((alias) => ({ alias, alias_secret: aliasToSecret(alias) }));
-          } else if (isStagingLive) {
-            let a = branchRef.replace(/^staging-/, '').replace(/^live-/, '');
-            targets = [{ alias: a, alias_secret: aliasToSecret(a) }];
-          } else {
-            const defaultStoreNorm = normalizeDomain(cfg?.default_store);
-            let alias = '';
-            if (defaultStoreNorm) {
-              for (const [k, d] of Object.entries(stores)) {
-                if (normalizeDomain(d) === defaultStoreNorm) {
-                  alias = k;
-                  break;
-                }
-              }
-            }
-            if (!alias) alias = keys[0] || '';
-            if (!alias && cfg?.default_store) {
-              const sub = normalizeDomain(cfg.default_store).split('.')[0] || 'default';
-              alias = sub.replace(/[^a-z0-9-]/g, '-').replace(/-+/g, '-') || 'default';
-            }
-            if (!alias) alias = 'default';
-            targets = [{ alias, alias_secret: aliasToSecret(alias) }];
-          }
-
-          if (targets.length === 0 || targets.some((t) => !t.alias)) {
-            console.error('Could not resolve store targets from climaybe.config.json');
-            process.exit(1);
-          }
-
-          console.log('preview_targets_json<<PT_JSON');
-          console.log(JSON.stringify(targets));
-          console.log('PT_JSON');
-          console.log(`store_alias=${targets[0].alias}`);
-          console.log(`store_alias_secret=${targets[0].alias_secret}`);
-          NODE
-
-      - name: Detect preinstalled Shopify CLI
-        if: steps.decide.outputs.theme == 'true'
-        id: shopify-cli-pre
-        run: |
-          set -euo pipefail
-          PIN="5.2.1"
-          if command -v shopify >/dev/null 2>&1; then
-            CUR="$(shopify version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
-            echo "Runner Shopify CLI: ${CUR:-unknown}"
-            if [ "$CUR" = "$PIN" ]; then
-              echo "hit=true" >> "$GITHUB_OUTPUT"
-              echo "Using preinstalled Shopify CLI $CUR"
-              exit 0
-            fi
-          fi
-          echo "hit=false" >> "$GITHUB_OUTPUT"
-
-      - name: Cache Shopify CLI
-        id: shopify-cli-cache
-        if: steps.decide.outputs.theme == 'true' && steps.shopify-cli-pre.outputs.hit != 'true'
-        uses: actions/cache@v4
-        with:
-          path: ~/shopify-cli
-          key: shopify-cli-${{ runner.os }}-${{ runner.arch }}-5.2.1
-
-      - name: Install Shopify CLI
-        if: steps.decide.outputs.theme == 'true' && steps.shopify-cli-pre.outputs.hit != 'true' && steps.shopify-cli-cache.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          mkdir -p "$HOME/shopify-cli"
-          npm install -g --prefix "$HOME/shopify-cli" @shopify/cli@5.2.1
-
-      - name: Shopify CLI on PATH
-        if: steps.decide.outputs.theme == 'true' && steps.shopify-cli-pre.outputs.hit != 'true'
-        run: |
-          set -euo pipefail
-          echo "$HOME/shopify-cli/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/shopify-cli/bin:$PATH"
-          shopify version
-
-      - name: Push unpublished preview theme per store
-        id: push
-        if: steps.decide.outputs.theme == 'true'
-        env:
-          # Per-store scoped secrets (SHOPIFY_STORE_URL_<ALIAS>, ...) are looked up by
-          # name at runtime, so all stores can be pushed from one job. Values stay masked.
-          SECRETS_JSON: ${{ toJSON(secrets) }}
-          TARGETS_JSON: ${{ steps.resolve.outputs.preview_targets_json }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          if [ ! -f "layout/theme.liquid" ]; then
-            echo "layout/theme.liquid not found. Ensure workflow runs at theme repository root."
-            exit 1
-          fi
-          sec() { printf '%s' "$SECRETS_JSON" | jq -r --arg k "$1" '.[$k] // empty'; }
-          SHOP_CLIENT_ID="$(sec SHOP_CLIENT_ID)"
-          SHOP_CLIENT_SECRET="$(sec SHOP_CLIENT_SECRET)"
-          SHOP_ACCESS_TOKEN="$(sec SHOP_ACCESS_TOKEN)"
-          
-          SHOPIFY_TOKEN_ERROR_FILE="$(mktemp)"
-          # Shopify token for the CLI. Return codes: 0 = token on stdout; 1 = the client-credentials
-          # request failed or was refused (status + redacted error body on stderr and in
-          # $SHOPIFY_TOKEN_ERROR_FILE); 2 = no Shopify credentials are set at all.
-          # Never prints the client id, the client secret, the request body or a token.
-          resolve_shopify_cli_token() {
-            local err_file="${SHOPIFY_TOKEN_ERROR_FILE:-/dev/null}"
-            : > "$err_file"
-            if [ -n "${SHOP_CLIENT_ID:-}" ] && [ -n "${SHOP_CLIENT_SECRET:-}" ]; then
-              local body_file hdr_file http_code token err_body request_id msg
-              body_file="$(mktemp)"
-              hdr_file="$(mktemp)"
-              if ! http_code="$(curl -sS -o "$body_file" -D "$hdr_file" -w '%{http_code}' -X POST "https://${STORE_HOST}/admin/oauth/access_token" \
-                -H "Content-Type: application/x-www-form-urlencoded" \
-                -H "Accept: application/json" \
-                --data-urlencode "grant_type=client_credentials" \
-                --data-urlencode "client_id=${SHOP_CLIENT_ID}" \
-                --data-urlencode "client_secret=${SHOP_CLIENT_SECRET}")"; then
-                rm -f "$body_file" "$hdr_file"
-                msg="Shopify client-credentials token request failed before Shopify answered (see the curl error above)."
-                echo "::error::${msg}" >&2
-                printf '%s\n' "$msg" > "$err_file"
-                return 1
-              fi
-              case "$http_code" in
-                2??)
-                  token="$(jq -r '.access_token // empty' "$body_file" 2>/dev/null || true)"
-                  rm -f "$body_file" "$hdr_file"
-                  if [ -n "$token" ] && [ "$token" != "null" ]; then
-                    printf '%s' "$token"
-                    return 0
-                  fi
-                  # Never print the body of a 2xx answer: it can contain a token.
-                  msg="Shopify answered the client-credentials token request with HTTP ${http_code} but without an access_token (body not printed)."
-                  echo "::error::${msg}" >&2
-                  printf '%s\n' "$msg" > "$err_file"
-                  return 1
-                  ;;
-              esac
-              # Only Shopify's x-request-id header is read; no other header is printed.
-              request_id="$(grep -i '^x-request-id:' "$hdr_file" 2>/dev/null | head -n 1 | cut -d: -f2- | tr -cd 'A-Za-z0-9._-' || true)"
-              err_body="$(head -c 65536 "$body_file" | tr '\r\n\t' '   ')"
-              rm -f "$body_file" "$hdr_file"
-              err_body="${err_body//"$SHOP_CLIENT_SECRET"/[REDACTED]}"
-              err_body="${err_body//"$SHOP_CLIENT_ID"/[REDACTED]}"
-              case "${err_body,,}" in *'<!doctype'* | *'<html'* | *'<head'* | *'<body'*)
-                # HTML error page: drop <style>/<script> blocks and tags so the title and the
-                # explanation survive the 500-character cut.
-                err_body="$(printf '%s' "$err_body" | sed -E \
-                  -e 's#</[Ss][Tt][Yy][Ll][Ee][[:space:]]*>#\x01#g' -e 's#<[Ss][Tt][Yy][Ll][Ee]([[:space:]][^>]*)?>[^\x01]*\x01# #g' \
-                  -e 's#</[Ss][Cc][Rr][Ii][Pp][Tt][[:space:]]*>#\x02#g' -e 's#<[Ss][Cc][Rr][Ii][Pp][Tt]([[:space:]][^>]*)?>[^\x02]*\x02# #g' \
-                  -e 's#<!--[^>]*-->##g' -e 's#<[^>]*># #g' \
-                  -e 's#&nbsp;# #g; s#&lt;#<#g; s#&gt;#>#g; s#&quot;#"#g; s#&\#39;#'"'"'#g; s#&amp;#\&#g' \
-                  -e 's#[[:space:]]+# #g; s#^ ##; s# $##')"
-                ;;
-              esac
-              err_body="$(printf '%s' "$err_body" | sed -E 's/("?(access_token|refresh_token|client_secret|client_id)"?[[:space:]]*[:=][[:space:]]*"?)[^",&[:space:]}]+/\1[REDACTED]/g' | cut -c1-500)"
-              msg="Shopify refused the client-credentials token request (HTTP ${http_code}). SHOP_CLIENT_ID and SHOP_CLIENT_SECRET are set; the legacy token is not used."
-              echo "::error::${msg}" >&2
-              echo "Shopify error body: ${err_body:-<empty>}" >&2
-              printf '%s\n%s\n' "$msg" "Shopify error body: ${err_body:-<empty>}" > "$err_file"
-              if [ -n "$request_id" ]; then
-                echo "Shopify x-request-id: ${request_id}" >&2
-                printf '%s\n' "Shopify x-request-id: ${request_id}" >> "$err_file"
-              fi
-              return 1
-            fi
-            if [ -n "${SHOPIFY_THEME_ACCESS_TOKEN:-}" ]; then
-              printf '%s' "$SHOPIFY_THEME_ACCESS_TOKEN"
-              return 0
-            fi
-            if [ -n "${SHOP_ACCESS_TOKEN:-}" ]; then
-              printf '%s' "$SHOP_ACCESS_TOKEN"
-              return 0
-            fi
-            return 2
-          }
-
-          # Log + step summary for a non-zero resolve_shopify_cli_token return code.
-          report_shopify_token_failure() {
-            local rc="$1" label="${2:-}"
-            local summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
-            if [ "$rc" -eq 2 ]; then
-              echo "Missing Shopify auth${label:+ for ${label}}: set SHOP_CLIENT_ID+SHOP_CLIENT_SECRET (preferred), or legacy SHOPIFY_THEME_ACCESS_TOKEN / SHOP_ACCESS_TOKEN."
-              {
-                echo ""
-                echo "**Missing Shopify auth${label:+ for ${label}}**: set SHOP_CLIENT_ID+SHOP_CLIENT_SECRET (preferred), or legacy SHOPIFY_THEME_ACCESS_TOKEN / SHOP_ACCESS_TOKEN."
-              } >> "$summary"
-              return 0
-            fi
-            {
-              echo ""
-              echo "#### ❌ Shopify token request failed${label:+ (${label})}"
-              echo ""
-              echo '```text'
-              cat "${SHOPIFY_TOKEN_ERROR_FILE:-/dev/null}" 2>/dev/null || true
-              echo '```'
-            } >> "$summary"
-          }
-
-          mkdir -p "$RUNNER_TEMP/fragments"
-          FAILED=0
-          FIRST_ID=""; FIRST_OUT=""
-          COUNT=$(printf '%s' "$TARGETS_JSON" | jq 'length')
-          for i in $(seq 0 $((COUNT - 1))); do
-            ALIAS="$(printf '%s' "$TARGETS_JSON" | jq -r ".[$i].alias")"
-            ALIAS_SECRET="$(printf '%s' "$TARGETS_JSON" | jq -r ".[$i].alias_secret")"
-            echo "::group::Store ${ALIAS}"
-            SHOPIFY_STORE_URL="$(sec "SHOPIFY_STORE_URL_${ALIAS_SECRET}")"
-            [ -n "$SHOPIFY_STORE_URL" ] || SHOPIFY_STORE_URL="$(sec SHOPIFY_STORE_URL)"
-            SHOPIFY_THEME_ACCESS_TOKEN="$(sec "SHOPIFY_THEME_ACCESS_TOKEN_${ALIAS_SECRET}")"
-            [ -n "$SHOPIFY_THEME_ACCESS_TOKEN" ] || SHOPIFY_THEME_ACCESS_TOKEN="$(sec SHOPIFY_THEME_ACCESS_TOKEN)"
-            if [ -z "$SHOPIFY_STORE_URL" ]; then
-              echo "Missing SHOPIFY_STORE_URL for ${ALIAS} (secret suffix ${ALIAS_SECRET})."
-              FAILED=1; echo "::endgroup::"; continue
-            fi
-            STORE_HOST="${SHOPIFY_STORE_URL#https://}"; STORE_HOST="${STORE_HOST#http://}"; STORE_HOST="${STORE_HOST%%/*}"
-            TOKEN_RC=0
-            CLI_TOKEN="$(resolve_shopify_cli_token)" || TOKEN_RC=$?
-            if [ "$TOKEN_RC" -ne 0 ]; then
-              report_shopify_token_failure "$TOKEN_RC" "$ALIAS"
-              FAILED=1; echo "::endgroup::"; continue
-            fi
-            echo "::add-mask::$CLI_TOKEN"
-
-            # Isolated copy per store so stores/<alias>/ overlays never leak between stores.
-            DIR="$RUNNER_TEMP/theme-${i}"
-            rm -rf "$DIR"; mkdir -p "$DIR"
-            tar --exclude=./.git -cf - . | tar -xf - -C "$DIR"
-            STORE_DIR="$DIR/stores/${ALIAS}"
-            if [ -d "$STORE_DIR" ]; then
-              echo "Overlaying stores/${ALIAS}/ config, templates, and sections onto root..."
-              for SUB in config templates sections; do
-                [ -d "$STORE_DIR/$SUB" ] || continue
-                (cd "$STORE_DIR" && find "$SUB" -name "*.json") | while read -r REL_PATH; do
-                  [ "$REL_PATH" = "config/settings_schema.json" ] && continue
-                  mkdir -p "$DIR/$(dirname "$REL_PATH")"
-                  cp "$STORE_DIR/$REL_PATH" "$DIR/$REL_PATH"
-                done
-              done
-            fi
-
-            PREVIEW_THEME_NAME="climaybe-pr-$((10#${PR_NUMBER}))"
-            ALIAS_SAFE="$(printf '%s' "$ALIAS" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g')"
-            if [ -n "$ALIAS_SAFE" ] && [ "$ALIAS_SAFE" != "default" ]; then PREVIEW_THEME_NAME="${PREVIEW_THEME_NAME}-${ALIAS_SAFE}"; fi
-
-            # One unpublished theme per PR and store: reuse it by exact name, create only if missing.
-            # (Development themes are not used: Shopify's storefront intermittently answers 422
-            # "Theme cannot be previewed" for ?preview_theme_id=<development theme>.)
-            if ! LIST_OUT="$(shopify theme list --store "$SHOPIFY_STORE_URL" --password "$CLI_TOKEN" --json 2>"$RUNNER_TEMP/list-err-${i}")"; then
-              echo "shopify theme list failed for ${ALIAS}."; cat "$RUNNER_TEMP/list-err-${i}" || true
-              FAILED=1; echo "::endgroup::"; continue
-            fi
-            EXISTING_ID="$(printf '%s' "$LIST_OUT" | jq -r --arg n "$PREVIEW_THEME_NAME" \
-              '[ .. | objects | select(has("id") and has("name")) | select(.name == $n and ((.role // "") | ascii_downcase) == "unpublished") | .id ] | sort | first // empty' 2>/dev/null || true)"
-
-            set +e
-            if [ -n "$EXISTING_ID" ]; then
-              echo "Updating unpublished theme ${PREVIEW_THEME_NAME} (id ${EXISTING_ID})"
-              OUTPUT="$(shopify theme push --path "$DIR" --store "$SHOPIFY_STORE_URL" --password "$CLI_TOKEN" \
-                --theme "$EXISTING_ID" --json 2>"$RUNNER_TEMP/err-${i}")"
-            else
-              echo "Creating unpublished theme ${PREVIEW_THEME_NAME}"
-              OUTPUT="$(shopify theme push --path "$DIR" --store "$SHOPIFY_STORE_URL" --password "$CLI_TOKEN" \
-                --unpublished --theme "$PREVIEW_THEME_NAME" --json 2>"$RUNNER_TEMP/err-${i}")"
-            fi
-            STATUS=$?
-            set -e
-            echo "$OUTPUT"; [ -s "$RUNNER_TEMP/err-${i}" ] && { echo "--- stderr ---"; cat "$RUNNER_TEMP/err-${i}"; }
-            THEME_ID="$(printf '%s' "$OUTPUT" | jq -r '.theme.id // empty' 2>/dev/null || true)"
-            if [ $STATUS -ne 0 ] || [ -z "$THEME_ID" ]; then
-              echo "Theme push (unpublished) failed for ${ALIAS}. If the store reached its theme limit, delete unused themes in Online Store → Themes."
-              FAILED=1; echo "::endgroup::"; continue
-            fi
-            jq -cn --arg alias "$ALIAS" --arg id "$THEME_ID" --arg host "$STORE_HOST" \
-              '{alias:$alias, theme_id:$id, store_host:$host}' > "$RUNNER_TEMP/fragments/fragment-${ALIAS_SAFE:-store}.json"
-            if [ -z "$FIRST_ID" ]; then FIRST_ID="$THEME_ID"; FIRST_OUT="$OUTPUT"; fi
-            rm -rf "$DIR"
-            echo "::endgroup::"
-          done
-
-          echo "theme_id=$FIRST_ID" >> "$GITHUB_OUTPUT"
-          { echo "share_output<<SHARE_EOF"; echo "$FIRST_OUT"; echo "SHARE_EOF"; } >> "$GITHUB_OUTPUT"
-          # Same semantics as the old fail-fast:false matrix: other stores still publish,
-          # the run still fails if any store failed.
-          exit $FAILED
-
-      - name: Upload preview fragments
-        if: always() && steps.decide.outputs.theme == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: preview-fragment-all
-          path: ${{ runner.temp }}/fragments/fragment-*.json
-          if-no-files-found: ignore
-          retention-days: 2
+  publish:
+    needs: [prepare]
+    if: needs.prepare.outputs.theme == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.prepare.outputs.preview_targets_json) }}
+    permissions: {}
+    uses: ./.github/workflows/reusable-publish-pr-preview-store.yml
+    with:
+      pr_number: ${{ format('{0}', github.event.pull_request.number) }}
+      store_alias: ${{ matrix.alias }}
+    # One job per store. The lookup by name happens here, so that job receives the values of its
+    # own store and no other secret. SHOPIFY_*_<ALIAS> first, then the unscoped name.
+    secrets:
+      SHOPIFY_STORE_URL: ${{ secrets[format('SHOPIFY_STORE_URL_{0}', matrix.alias_secret)] || secrets.SHOPIFY_STORE_URL }}
+      SHOPIFY_THEME_ACCESS_TOKEN: ${{ secrets[format('SHOPIFY_THEME_ACCESS_TOKEN_{0}', matrix.alias_secret)] || secrets.SHOPIFY_THEME_ACCESS_TOKEN }}
+      SHOP_CLIENT_ID: ${{ secrets.SHOP_CLIENT_ID }}
+      SHOP_CLIENT_SECRET: ${{ secrets.SHOP_CLIENT_SECRET }}
+      SHOP_ACCESS_TOKEN: ${{ secrets.SHOP_ACCESS_TOKEN }}
 
   comment-on-pr:
-    needs: [preview]
-    if: always() && needs.preview.outputs.theme == 'true' && needs.preview.outputs.theme_id != ''
+    needs: [prepare, publish]
+    # Also when one store failed: the comment lists the stores that were published.
+    if: always() && needs.prepare.outputs.theme == 'true' && needs.publish.outputs.theme_id != ''
+    permissions:
+      pull-requests: write
     uses: ./.github/workflows/reusable-comment-on-pr.yml
     with:
-      theme_id: ${{ needs.preview.outputs.theme_id }}
-      share_output: ${{ needs.preview.outputs.share_output }}
-      pr_number: ${{ needs.preview.outputs.pr_number }}
-      store_alias: ${{ needs.preview.outputs.store_alias }}
-      store_alias_secret: ${{ needs.preview.outputs.store_alias_secret }}
+      theme_id: ${{ needs.publish.outputs.theme_id }}
+      pr_number: ${{ format('{0}', github.event.pull_request.number) }}
+      store_alias: ${{ needs.prepare.outputs.store_alias }}
       use_preview_fragments: 'true'
-    secrets: inherit
