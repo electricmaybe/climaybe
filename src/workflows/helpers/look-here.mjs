@@ -29,9 +29,12 @@
 //   LOOK_HERE_OUT       output directory
 //   PR_NUMBER           pull request number
 //   GITHUB_REPOSITORY, GITHUB_TOKEN, GITHUB_API_URL  (read the PR body and file list)
+//   LOOK_HERE_ROOT      checkout of the PR, only read (default: the current folder)
+//   LOOK_HERE_CONFIG    climaybe.config.json of the base branch: preview_links (domains, samples)
+//                       come from there (default: the one in the checkout)
 //   LOOK_HERE_PR_JSON   optional local file { body, files: [{ filename, status }] } instead of the API
 
-import { existsSync, readFileSync, readdirSync, statSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -46,15 +49,20 @@ const SAFE_DEFAULT_SAMPLES = {
   collection: '/collections/all',
 };
 
-const REFUSED_PATH_PREFIXES = [
-  '/admin',
-  '/account/logout',
-  '/cart/add',
-  '/cart/clear',
-  '/cart/change',
-  '/cart/update',
-  '/checkout',
-];
+/** Text is cut to this length before any regular expression runs on it. */
+const MAX_RAW_TEXT = 2000;
+/** GitHub's own limit for a PR description. */
+const MAX_BODY_LENGTH = 65536;
+const MAX_BLOCK_LINES = 100;
+const FETCH_TIMEOUT_MS = 15000;
+/** Larger theme files are not read (Shopify's own limit for a Liquid file is 256 KB). */
+const MAX_FILE_BYTES = 512 * 1024;
+
+// "/cart/" covers every page below the cart: add, clear, change, update and cart permalinks.
+const REFUSED_PATH_PREFIXES = ['/admin', '/account/logout', '/cart/', '/checkout'];
+
+/** Locale folder in front of a storefront path: /en/, /en-us/, /zh-hant/, /es-419/. */
+const LOCALE_PREFIX = /^\/[a-z]{2}(?:-[a-z0-9]{2,4})?(?=\/)/i;
 
 const DUMMY_HOST = 'look-here.invalid';
 
@@ -89,16 +97,8 @@ export function validatePath(raw) {
     if (p.includes('//')) return { ok: false, reason: 'path contains // (scheme or host)' };
     if (/preview_theme_id/i.test(p)) return { ok: false, reason: 'path must not set preview_theme_id' };
   }
-  const pathname = decoded.split(/[?#]/)[0].toLowerCase();
-  // Also catch the same paths behind a locale prefix (/en/checkout, /en-us/admin).
-  const withoutLocale = pathname.replace(/^\/[a-z]{2}(?:-[a-z]{2})?(?=\/)/, '');
-  for (const p of [pathname, withoutLocale]) {
-    for (const refused of REFUSED_PATH_PREFIXES) {
-      if (p === refused || p.startsWith(`${refused}/`) || p.startsWith(refused)) {
-        return { ok: false, reason: `path ${refused} is not allowed` };
-      }
-    }
-  }
+  // The rules look at the address the browser will open, not at the text: new URL() resolves
+  // "." and ".." (also written as %2e), so a path that changes there is refused.
   let url;
   try {
     url = new URL(path, `https://${DUMMY_HOST}`);
@@ -106,6 +106,18 @@ export function validatePath(raw) {
     return { ok: false, reason: 'path is not a valid URL path' };
   }
   if (url.host !== DUMMY_HOST || url.protocol !== 'https:') return { ok: false, reason: 'path changes the host' };
+  if (url.pathname !== path.split('?')[0]) return { ok: false, reason: 'path contains . or .. segments' };
+  const pathname = decodeURIComponent(url.pathname).toLowerCase();
+  if (/%[0-9a-f]{2}/.test(pathname)) return { ok: false, reason: 'path is escaped twice' };
+  if (/[?#:]/.test(pathname)) return { ok: false, reason: 'path has an escaped ? # or :' };
+  if (pathname.split('/').some((part) => part === '.' || part === '..')) return { ok: false, reason: 'path contains . or .. segments' };
+  // Also the same paths behind a locale folder (/en/checkout, /zh-hant/cart/add).
+  for (const p of [pathname, pathname.replace(LOCALE_PREFIX, '')]) {
+    for (const refused of REFUSED_PATH_PREFIXES) {
+      // "/cart/" alone is the cart page itself.
+      if (p.startsWith(refused) && p !== '/cart/') return { ok: false, reason: `path ${refused} is not allowed` };
+    }
+  }
   return { ok: true, path };
 }
 
@@ -115,12 +127,13 @@ export function validatePath(raw) {
  */
 export function normalizeDomain(raw) {
   const v = String(raw || '')
+    .slice(0, MAX_RAW_TEXT)
     .trim()
     .toLowerCase()
     .replace(/^https?:\/\//, '')
     .replace(/\/.*$/, '');
-  if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(v)) return '';
   if (v.length > 253) return '';
+  if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(v)) return '';
   return v;
 }
 
@@ -131,7 +144,7 @@ export function normalizeDomain(raw) {
  * @param {number} [max]
  */
 export function cleanText(raw, max = MAX_TEXT_LENGTH) {
-  let t = String(raw ?? '');
+  let t = String(raw ?? '').slice(0, MAX_RAW_TEXT);
   // eslint-disable-next-line no-control-regex
   t = t.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g, ' ');
   t = t.replace(/<[^>]*>/g, ' ');
@@ -150,7 +163,10 @@ export function cleanText(raw, max = MAX_TEXT_LENGTH) {
  * @returns {string[] | null} null when there is no block
  */
 export function extractLookHereBlock(body) {
-  const lines = String(body || '').split(/\r?\n/);
+  const lines = String(body || '')
+    .slice(0, MAX_BODY_LENGTH)
+    .split(/\r?\n/)
+    .map((l) => l.slice(0, MAX_RAW_TEXT));
   let inBlock = false;
   let fence = '';
   const out = [];
@@ -165,7 +181,7 @@ export function extractLookHereBlock(body) {
     }
     const close = line.match(/^\s{0,3}(`{3,}|~{3,})\s*$/);
     if (close && close[1][0] === fence[0] && close[1].length >= fence.length) return out;
-    if (line.trim()) out.push(line);
+    if (line.trim() && out.length < MAX_BLOCK_LINES) out.push(line);
   }
   return inBlock ? out : null;
 }
@@ -230,7 +246,7 @@ export function parseLookHereLines(rawLines, ctx) {
 
 /** Shopify template type for a storefront path (best effort). */
 export function pageTypeForPath(pathname) {
-  const p = String(pathname || '/').replace(/^\/[a-z]{2}(?:-[a-z]{2})?(?=\/)/i, '');
+  const p = String(pathname || '/').replace(LOCALE_PREFIX, '');
   if (p === '/' || p === '') return 'index';
   if (/^\/products\/[^/]+/.test(p)) return 'product';
   if (/^\/collections\/?$/.test(p)) return 'list-collections';
@@ -438,9 +454,19 @@ export function qaSamplesForStore(qaConfig, alias) {
 // Theme graph (fallback from changed files)
 // ---------------------------------------------------------------------------
 
+/** True for a real file or folder inside root: no symbolic link in any part of the path. */
+function isInside(root, p) {
+  try {
+    return realpathSync(p) === join(realpathSync(root), relative(root, p));
+  } catch {
+    return false;
+  }
+}
+
+/** Regular files below dir, relative to root. Symbolic links are skipped. */
 function listFiles(dir, root) {
   const out = [];
-  if (!existsSync(dir)) return out;
+  if (!existsSync(dir) || !isInside(root, dir)) return out;
   const stack = [dir];
   while (stack.length) {
     const d = stack.pop();
@@ -454,12 +480,12 @@ function listFiles(dir, root) {
       const p = join(d, name);
       let st;
       try {
-        st = statSync(p);
+        st = lstatSync(p);
       } catch {
         continue;
       }
       if (st.isDirectory()) stack.push(p);
-      else out.push(relative(root, p).split(sep).join('/'));
+      else if (st.isFile()) out.push(relative(root, p).split(sep).join('/'));
     }
   }
   return out.sort();
@@ -467,7 +493,9 @@ function listFiles(dir, root) {
 
 function readText(root, rel) {
   try {
-    return readFileSync(join(root, rel), 'utf8');
+    const p = join(root, rel);
+    if (!isInside(root, p) || lstatSync(p).size > MAX_FILE_BYTES) return '';
+    return readFileSync(p, 'utf8');
   } catch {
     return '';
   }
@@ -530,7 +558,7 @@ export function liquidRefs(text) {
   add(/\bsection\s+['"]([^'"]+)['"]/g, 'section');
   add(/\bsections\s+['"]([^'"]+)['"]/g, 'group');
   // Static theme blocks: `type:` may come after other arguments (id: "x", type: "y").
-  add(/\bcontent_for\s+['"]block['"]\s*,(?:[^%}'"]|'[^']*'|"[^"]*")*?\btype\s*:\s*['"]([^'"]+)['"]/g, 'block');
+  add(/\bcontent_for\s+['"]block['"]\s*,(?:[^%}'"]|'[^']{0,200}'|"[^"]{0,200}"){0,500}?\btype\s*:\s*['"]([^'"]+)['"]/g, 'block');
   return refs;
 }
 
@@ -898,7 +926,8 @@ export function safeJsonForScript(value) {
 /**
  * Only what the page needs, checked again: path, the "what is needed" text, section keys.
  * @param {{ links?: Array<{ path?: string, needs?: string, sections?: Array<{ t: string, k: string }> }> }} lookHere
- * @returns {{ links: Array<{ path: string, needs: string, sections: Array<{ t: string, k: string }> }> }}
+ * `host` is the host name of the link; left out when the store host is used.
+ * @returns {{ links: Array<{ path: string, host?: string, needs: string, sections: Array<{ t: string, k: string }> }> }}
  */
 export function pageData(lookHere) {
   const links = [];
@@ -910,7 +939,8 @@ export function pageData(lookHere) {
       .filter((s) => s && ['template', 'group', 'static'].includes(s.t) && SECTION_KEY_RE.test(String(s.k)))
       .slice(0, MAX_SECTION_KEYS)
       .map((s) => ({ t: s.t, k: String(s.k) }));
-    links.push({ path: checked.path, needs: cleanText(l.needs), sections });
+    const host = normalizeDomain(l.domain) || normalizeDomain(lookHere.domain);
+    links.push({ path: checked.path, ...(host ? { host } : {}), needs: cleanText(l.needs), sections });
   }
   return { links };
 }
@@ -932,7 +962,7 @@ export function lookScript(data, win, doc) {
   if (String(win.location.hash) !== HASH) return null;
 
   var norm = function (p) {
-    var x = String(p || '/').toLowerCase().replace(/^\/[a-z]{2}(?:-[a-z]{2})?(?=\/)/, '');
+    var x = String(p || '/').toLowerCase().replace(/^\/[a-z]{2}(?:-[a-z0-9]{2,4})?(?=\/)/, '');
     if (x.length > 1) x = x.replace(/\/+$/, '');
     return x || '/';
   };
@@ -942,47 +972,48 @@ export function lookScript(data, win, doc) {
   };
   var here = norm(win.location.pathname);
   var hereView = viewOf(win.location.search);
-  var link = null;
+  var hereHost = String(win.location.hostname || '').toLowerCase();
+  // Of several links, the ones of this host. A link without a host is for the store host, so it
+  // comes second. No link of either kind (the store sent the reader to another host): all of them.
+  var forHost = function (list) {
+    var same = [];
+    var plain = [];
+    for (var h = 0; h < list.length; h += 1) {
+      if (!list[h].host) plain.push(list[h]);
+      else if (String(list[h].host).toLowerCase() === hereHost) same.push(list[h]);
+    }
+    return same.length ? same : plain.length ? plain : list;
+  };
+  var matched = [];
+  var sameView = [];
   for (var i = 0; i < data.links.length; i += 1) {
     var l = data.links[i];
     var q = String(l.path).indexOf('?');
     var p = q >= 0 ? String(l.path).slice(0, q) : String(l.path);
-    if (norm(p) === here && viewOf(q >= 0 ? String(l.path).slice(q) : '') === hereView) {
-      link = l;
-      break;
+    var lv = viewOf(q >= 0 ? String(l.path).slice(q) : '');
+    if (lv === hereView && norm(p) === here) matched.push(l);
+    if (hereView && lv === hereView) sameView.push(l);
+  }
+  // No path matches (redirect to a translated handle, locale, other page): prefer the links with
+  // the same non-empty ?view=, else all links. Their keys may belong to another page.
+  var link = matched.length > 0;
+  var pool = link ? forHost(matched) : sameView.length ? sameView : data.links;
+  var keys = [];
+  var seenKey = {};
+  for (var j = 0; j < pool.length; j += 1) {
+    var ks = pool[j].sections || [];
+    for (var jk = 0; jk < ks.length; jk += 1) {
+      var id0 = ks[jk].t + ':' + ks[jk].k;
+      if (seenKey[id0]) continue;
+      seenKey[id0] = true;
+      keys.push(ks[jk]);
     }
   }
-  var keys = [];
-  var needs = '';
-  if (link) {
-    keys = link.sections || [];
-    needs = link.needs || '';
-  } else {
-    // No path matches (redirect to a translated handle, locale, other page). Prefer the links
-    // with the same non-empty ?view=, else all links. Their keys may belong to another page.
-    var pool = [];
-    if (hereView) {
-      for (var v = 0; v < data.links.length; v += 1) {
-        var lp = String(data.links[v].path);
-        var lq = lp.indexOf('?');
-        if (lq >= 0 && viewOf(lp.slice(lq)) === hereView) pool.push(data.links[v]);
-      }
-    }
-    if (!pool.length) pool = data.links;
-    var seenKey = {};
-    for (var j = 0; j < pool.length; j += 1) {
-      var ks = pool[j].sections || [];
-      for (var jk = 0; jk < ks.length; jk += 1) {
-        var id0 = ks[jk].t + ':' + ks[jk].k;
-        if (seenKey[id0]) continue;
-        seenKey[id0] = true;
-        keys.push(ks[jk]);
-      }
-    }
-    needs = pool[0].needs || '';
-    for (var jn = 1; jn < pool.length; jn += 1) {
-      if ((pool[jn].needs || '') !== needs) needs = '';
-    }
+  // "What is needed": only when every link that can be meant here says the same.
+  var said = forHost(pool);
+  var needs = said.length ? said[0].needs || '' : '';
+  for (var jn = 1; jn < said.length; jn += 1) {
+    if ((said[jn].needs || '') !== needs) needs = '';
   }
   if (!keys.length) return null;
 
@@ -1111,12 +1142,15 @@ export function lookScript(data, win, doc) {
     note.hidden = !on || !needNote;
   };
   var queued = false;
+  var scrolledTo = null;
   var schedule = function () {
     if (queued || !on) return;
     queued = true;
     var run = function () {
       queued = false;
       update();
+      // A section that fills after the page load: go there once, unless the reader moved on.
+      if (!scrolledTo && !readerScrolled) scrollToFirst();
     };
     if (win.requestAnimationFrame) win.requestAnimationFrame(run);
     else run();
@@ -1132,10 +1166,61 @@ export function lookScript(data, win, doc) {
     }
     update();
   };
-  var scrollToFirst = function () {
-    if (on && found.length && found[0].scrollIntoView) {
-      found[0].scrollIntoView({ block: 'start', behavior: reduced ? 'auto' : 'smooth' });
+  // Height that a sticky or fixed header covers at the top of the window once `el` is up there.
+  var headerHeight = function (el) {
+    if (!win.getComputedStyle || !doc.body.querySelectorAll) return 0;
+    var vh = win.innerHeight || 0;
+    var vw = win.innerWidth || 0;
+    var elTop = el.getBoundingClientRect().top;
+    var list = doc.body.querySelectorAll('*');
+    var most = 0;
+    for (var c = 0; c < list.length && c < 5000; c += 1) {
+      var node = list[c];
+      if (node === el || (el.contains && el.contains(node)) || String(node.className).indexOf('climaybe-look') === 0) continue;
+      var cs = win.getComputedStyle(node);
+      if (!cs || (cs.position !== 'fixed' && cs.position !== 'sticky')) continue;
+      if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+      var nr = node.getBoundingClientRect();
+      // A bar over the page: wide, not tall (no drawers, overlays or small buttons).
+      if (!nr.height || nr.width < vw / 2 || nr.height > vh / 2) continue;
+      var bottom = 0;
+      if (cs.position === 'fixed') {
+        if (nr.top < vh / 2 && nr.bottom > 0) bottom = nr.bottom;
+      } else {
+        // Sticky: it stays at `top` as long as its parent is in view, so the parent must reach `el`.
+        var stickAt = parseFloat(cs.top);
+        var parent = node.parentElement;
+        var reaches = !parent || parent.getBoundingClientRect().bottom > elTop;
+        if (!isNaN(stickAt) && nr.top <= elTop && reaches) bottom = stickAt + nr.height;
+      }
+      if (bottom > most && bottom <= vh / 2) most = bottom;
     }
+    return Math.ceil(most);
+  };
+  var scrollToFirst = function () {
+    if (!on || !found.length || !found[0].scrollIntoView) return;
+    scrolledTo = found[0];
+    // Room for the header. scroll-margin changes where the scroll stops, never the layout;
+    // a scroll-padding of the theme already counts, so only the rest is added.
+    var pad = 0;
+    try {
+      pad = win.getComputedStyle ? parseFloat(win.getComputedStyle(doc.documentElement).scrollPaddingTop) || 0 : 0;
+      scrolledTo.style.scrollMarginTop = Math.max(0, headerHeight(scrolledTo) - pad) + 'px';
+    } catch (e) {
+      /* unknown header: scroll without extra room */
+    }
+    scrolledTo.scrollIntoView({ block: 'start', behavior: reduced ? 'auto' : 'smooth' });
+    if (!win.setTimeout) return;
+    // Some headers only become fixed after a scroll: look once more when the page is at rest.
+    var target = scrolledTo;
+    win.setTimeout(function () {
+      if (!on || readerScrolled || target !== scrolledTo) return;
+      var before = target.style.scrollMarginTop;
+      var after = Math.max(0, headerHeight(target) - pad) + 'px';
+      if (after === before) return;
+      target.style.scrollMarginTop = after;
+      target.scrollIntoView({ block: 'start', behavior: 'auto' });
+    }, 900);
   };
   // The reader scrolled by hand: never scroll for them again. (Our own scrollIntoView also fires
   // "scroll", so only input events count.)
@@ -1146,6 +1231,10 @@ export function lookScript(data, win, doc) {
   win.addEventListener('wheel', byReader, { passive: true });
   win.addEventListener('touchmove', byReader, { passive: true });
   win.addEventListener('keydown', byReader);
+  // A press on the page itself, not on an element in it, is the scroll bar.
+  win.addEventListener('mousedown', function (ev) {
+    if (ev && ev.target && ev.target === doc.documentElement) byReader();
+  });
   btn.addEventListener('click', function () {
     setOn(!on);
   });
@@ -1191,6 +1280,71 @@ export function lookSnippet(lookHere) {
   ].join('\n');
 }
 
+/**
+ * Position of the last real </body> of a layout, or -1. One inside a Liquid comment, raw or
+ * other literal block, an HTML comment, or a <script>/<style>/<template>/<textarea> is text.
+ * Plain forward scans (indexOf), so the time grows with the length of the file only.
+ * @param {string} layout
+ */
+export function lastBodyClose(layout) {
+  // Liquid first (Shopify renders it before the browser sees HTML): blank out tags, outputs and
+  // literal blocks with spaces, so that all positions stay the same.
+  const src = String(layout);
+  const parts = [];
+  let pos = 0;
+  while (pos < src.length) {
+    const open = src.indexOf('{', pos);
+    if (open < 0) break;
+    const kind = src[open + 1];
+    if (kind !== '%' && kind !== '{') {
+      parts.push(src.slice(pos, open + 1));
+      pos = open + 1;
+      continue;
+    }
+    const close = src.indexOf(kind === '%' ? '%}' : '}}', open + 2);
+    let end = close < 0 ? src.length : close + 2;
+    const tag = kind === '%' && close >= 0 ? /^\{%-?\s*(comment|raw|doc|schema|javascript|stylesheet|style)\b/.exec(src.slice(open, open + 200)) : null;
+    if (tag) {
+      // Comments can be nested, the other blocks cannot.
+      const edge = new RegExp(`\\{%-?\\s{0,20}(end)?${tag[1]}\\s{0,20}-?%\\}`, 'g');
+      edge.lastIndex = end;
+      let depth = 1;
+      let m;
+      while (depth > 0 && (m = edge.exec(src))) {
+        if (m[1]) depth -= 1;
+        else if (tag[1] === 'comment') depth += 1;
+      }
+      end = m ? m.index + m[0].length : src.length;
+    }
+    parts.push(src.slice(pos, open), ' '.repeat(end - open));
+    pos = end;
+  }
+  parts.push(src.slice(pos));
+  const html = parts.join('').replace(/[A-Z]+/g, (c) => c.toLowerCase());
+  let at = -1;
+  pos = 0;
+  while (pos < html.length) {
+    const lt = html.indexOf('<', pos);
+    if (lt < 0) break;
+    if (html.startsWith('<!--', lt)) {
+      const end = html.indexOf('-->', lt + 4);
+      if (end < 0) break;
+      pos = end + 3;
+      continue;
+    }
+    const block = /^<(script|style|template|textarea|title|iframe|noscript)(?=[\s/>])/.exec(html.slice(lt, lt + 12));
+    if (block) {
+      const end = html.indexOf(`</${block[1]}`, lt + 1);
+      if (end < 0) break;
+      pos = end + 2;
+      continue;
+    }
+    if (/^<\/body\s*>/.test(html.slice(lt, lt + 100))) at = lt;
+    pos = lt + 1;
+  }
+  return at;
+}
+
 /** Render line before </body>: never on the live theme, never in the theme editor. */
 export function lookRenderLine() {
   return `{%- comment -%}${LOOK_MARKER}{%- endcomment -%}{%- if theme.role != 'main' -%}{%- unless request.design_mode -%}{%- render '${LOOK_SNIPPET}' -%}{%- endunless -%}{%- endif -%}`;
@@ -1215,8 +1369,7 @@ export function injectLook(dir, lookHere, log = () => {}) {
     if (!existsSync(layoutPath)) return done(false, 'layout/theme.liquid not found');
     const layout = readFileSync(layoutPath, 'utf8');
     if (layout.includes(LOOK_MARKER)) return done(false, 'already added');
-    let at = -1;
-    for (const m of layout.matchAll(/<\/body\s*>/gi)) at = m.index;
+    const at = lastBodyClose(layout);
     if (at < 0) return done(false, 'layout/theme.liquid has no </body>; the preview goes out without the highlight');
     const snippetPath = join(dir, 'snippets', `${LOOK_SNIPPET}.liquid`);
     if (existsSync(snippetPath) && !readFileSync(snippetPath, 'utf8').startsWith(SNIPPET_HEADER)) {
@@ -1250,24 +1403,24 @@ function readJsonFile(path) {
 
 /**
  * Compute the look-here data for every target store.
- * @param {{ root: string, targets: string[], body: string, files: Array<{filename:string,status?:string}>, log?: (m:string)=>void }} input
+ * @param {{ root: string, configFile?: string, targets: string[], body: string, files: Array<{filename:string,status?:string}>, log?: (m:string)=>void }} input
  * @returns {Map<string, { version: 1, alias: string, domain: string, links: object[] }>}
  */
-export function computeLookHere({ root, targets, body, files, log = () => {} }) {
-  const config = readJsonFile(join(root, 'climaybe.config.json')) || {};
+export function computeLookHere({ root, configFile = join(root, 'climaybe.config.json'), targets, body, files, log = () => {} }) {
+  const config = readJsonFile(configFile) || {};
   const previewLinks = config.preview_links && typeof config.preview_links === 'object' ? config.preview_links : {};
   let qaConfig = null;
   for (const name of ['config.yml', 'config.yaml']) {
     const p = join(root, 'qa', name);
     if (!existsSync(p)) continue;
     try {
-      qaConfig = parseYamlLite(readFileSync(p, 'utf8'));
+      qaConfig = parseYamlLite(readText(root, `qa/${name}`));
     } catch (err) {
       log(`look-here: qa/${name} could not be read (${err.message}); using defaults`);
     }
     break;
   }
-  if (!qaConfig && existsSync(join(root, 'qa', 'config.json'))) qaConfig = readJsonFile(join(root, 'qa', 'config.json'));
+  if (!qaConfig && existsSync(join(root, 'qa', 'config.json'))) qaConfig = parseThemeJson(readText(root, 'qa/config.json'));
 
   const themes = new Map();
   const themeFor = (alias) => {
@@ -1311,7 +1464,7 @@ async function fetchPr({ repo, pr, token, api }) {
   };
   if (token) headers.Authorization = `Bearer ${token}`;
   const get = async (url) => {
-    const res = await fetch(url, { headers });
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
     if (!res.ok) throw new Error(`GitHub API ${res.status} for ${url.replace(api, '')}`);
     return res.json();
   };
@@ -1339,7 +1492,7 @@ function parseTargets(raw) {
   return [...new Set(list.map((t) => String(typeof t === 'object' && t ? t.alias : t).trim()).filter((a) => /^[A-Za-z0-9_-]{1,64}$/.test(a)))];
 }
 
-export async function main(env = process.env, root = process.cwd()) {
+export async function main(env = process.env, root = env.LOOK_HERE_ROOT || process.cwd()) {
   const log = (m) => console.log(m);
   const outDir = env.LOOK_HERE_OUT;
   const targets = parseTargets(env.LOOK_HERE_TARGETS);
@@ -1360,7 +1513,7 @@ export async function main(env = process.env, root = process.cwd()) {
     const api = String(env.GITHUB_API_URL || 'https://api.github.com').replace(/\/$/, '');
     pr = await fetchPr({ repo, pr: num, token: env.GITHUB_TOKEN, api });
   }
-  const result = computeLookHere({ root, targets, body: pr.body, files: pr.files, log });
+  const result = computeLookHere({ root, configFile: env.LOOK_HERE_CONFIG || undefined, targets, body: pr.body, files: pr.files, log });
   mkdirSync(outDir, { recursive: true });
   for (const [alias, data] of result) {
     const file = join(outDir, `look-here-${safeAliasName(alias)}.json`);

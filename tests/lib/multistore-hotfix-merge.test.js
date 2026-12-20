@@ -1,3 +1,4 @@
+import '../clear-git-env.js';
 // Runs the generated "Merge into main and push" step of
 // multistore-hotfix-to-main.yml against throwaway git repos, so the
 // version-conflict auto-resolution is exercised end to end (not just grepped).

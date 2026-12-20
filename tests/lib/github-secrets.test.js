@@ -1,3 +1,4 @@
+import '../clear-git-env.js';
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import { getSecretsToPrompt, getSecretsToPromptForNewStore, SECRET_DEFINITIONS } from '../../src/lib/github-secrets.js';

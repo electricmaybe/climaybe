@@ -1,3 +1,4 @@
+import '../clear-git-env.js';
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, readdirSync, statSync, copyFileSync } from 'node:fs';
@@ -14,6 +15,7 @@ import {
   pageData,
   lookScript,
   lookSnippet,
+  lastBodyClose,
   lookRenderLine,
   injectLook,
   mainInject,
@@ -148,6 +150,27 @@ describe('look-highlight: inject into the preview copy', () => {
     const layout = readFileSync(join(dir, 'layout', 'theme.liquid'), 'utf8');
     assert.ok(layout.indexOf(LOOK_MARKER) > layout.indexOf('<p></p>'));
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('the line goes before the last real </body>, not into text that looks like one', () => {
+    const real = '<main></main></body>';
+    const layouts = [
+      `${real}{% comment %}</body>{% endcomment %}`,
+      `${real}{%- comment -%}{% comment %}a{% endcomment %}</body>{%- endcomment -%}`,
+      `${real}<!-- </body> -->`,
+      `${real}<script>var a = "</body>";</script>`,
+      `${real}<SCRIPT type="x">var a = "</body>";</SCRIPT>`,
+      `${real}{% raw %}</body>{% endraw %}`,
+      `${real}{% # </body> %}`,
+      `${real}{{ '</body>' }}`,
+      `<!-- </body> --><script>"</body>"</script>${real}</html>`,
+    ];
+    for (const l of layouts) assert.strictEqual(lastBodyClose(l), l.indexOf(real) + '<main></main>'.length, l);
+    for (const l of ['<!-- </body> -->', '<script>"</body>"</script>', '{% comment %}</body>{% endcomment %}', '<!-- </body>']) assert.strictEqual(lastBodyClose(l), -1, l);
+    const started = Date.now();
+    lastBodyClose('{'.repeat(300000) + '<'.repeat(300000));
+    lastBodyClose('{% comment %}'.repeat(30000));
+    assert.ok(Date.now() - started < 2000, `${Date.now() - started} ms`);
   });
 
   it('a layout without </body> is skipped with a log line; nothing is written', () => {
@@ -658,6 +681,83 @@ describe('look-highlight: page script (DOM)', () => {
     lookScript(data([{ t: 'template', k: 'main' }]), s.win, s.doc);
     s.fire('load');
     assert.strictEqual(s.sections[0].scrolled, null);
+  });
+
+  it('leaves room for a fixed or sticky header above the section', () => {
+    const withHeader = (style, rect, parentBottom = 5000) => {
+      const p = page({ ids: ['shopify-section-template--1__main'] });
+      p.sections[0].rect = { top: 900, left: 0, width: 1000, height: 300, bottom: 1200 };
+      const bar = new El('header');
+      bar.rect = rect;
+      bar.parentElement = { getBoundingClientRect: () => ({ bottom: parentBottom }) };
+      p.body.querySelectorAll = () => [bar, p.sections[0]];
+      p.win.innerHeight = 800;
+      p.win.innerWidth = 1000;
+      p.win.getComputedStyle = (n) => (n === bar ? style : { position: 'static', scrollPaddingTop: 'auto' });
+      lookScript(data([{ t: 'template', k: 'main' }]), p.win, p.doc);
+      assert.ok(p.sections[0].scrolled);
+      return p.sections[0].style.scrollMarginTop;
+    };
+    assert.strictEqual(withHeader({ position: 'fixed' }, { top: 0, bottom: 90, width: 1000, height: 90 }), '90px');
+    // Sticky, still below an announcement bar: it sticks at top: 0 after the scroll.
+    assert.strictEqual(withHeader({ position: 'sticky', top: '0px' }, { top: 40, bottom: 110, width: 1000, height: 70 }), '70px');
+    // Sticky only inside a short wrapper: it has scrolled away by then.
+    assert.strictEqual(withHeader({ position: 'sticky', top: '0px' }, { top: 0, bottom: 70, width: 1000, height: 70 }, 70), '0px');
+    // A drawer and a small button are no header.
+    assert.strictEqual(withHeader({ position: 'fixed' }, { top: 0, bottom: 800, width: 1000, height: 800 }), '0px');
+    assert.strictEqual(withHeader({ position: 'fixed' }, { top: 0, bottom: 40, width: 40, height: 40 }), '0px');
+  });
+
+  it('a header that becomes fixed after the scroll gets its room too', () => {
+    const p = page({ ids: ['shopify-section-template--1__main'] });
+    const bar = new El('header');
+    bar.rect = { top: 0, bottom: 60, width: 1000, height: 60 };
+    let position = 'static';
+    const timers = [];
+    p.body.querySelectorAll = () => [bar];
+    Object.assign(p.win, { innerHeight: 800, innerWidth: 1000, getComputedStyle: (n) => ({ position: n === bar ? position : 'static' }), setTimeout: (f) => timers.push(f) });
+    lookScript(data([{ t: 'template', k: 'main' }]), p.win, p.doc);
+    assert.strictEqual(p.sections[0].style.scrollMarginTop, '0px');
+    position = 'fixed';
+    timers.shift()();
+    assert.strictEqual(p.sections[0].style.scrollMarginTop, '60px');
+  });
+
+  it('a section that fills after the page load is scrolled to once, unless the reader already scrolled', () => {
+    for (const input of ['', 'wheel']) {
+      const p = page({ ids: ['shopify-section-template--1__main'] });
+      p.sections[0].rect = { top: 0, left: 0, width: 300, height: 0 };
+      lookScript(data([{ t: 'template', k: 'main' }]), p.win, p.doc);
+      p.fire('load');
+      if (input) p.fire(input);
+      p.sections[0].rect = { top: 900, left: 0, width: 300, height: 120 };
+      p.resized();
+      assert.strictEqual(!!p.sections[0].scrolled, !input, input || 'no input');
+      p.sections[0].scrolled = null;
+      p.resized();
+      assert.strictEqual(p.sections[0].scrolled, null, 'only once');
+    }
+  });
+
+  it('the same path on two hosts: the text and the sections of this host are used', () => {
+    const look = {
+      domain: 'example.com',
+      links: [
+        { path: '/cart', needs: 'Login A.', sections: [{ t: 'template', k: 'a' }] },
+        { path: '/cart', domain: 'example.no', needs: 'Login B.', sections: [{ t: 'template', k: 'b' }] },
+      ],
+    };
+    const d = pageData(look);
+    assert.deepStrictEqual(d.links.map((l) => l.host), ['example.com', 'example.no']);
+    const textOn = (hostname) => {
+      const p = page({ path: '/cart', ids: [] });
+      p.win.location.hostname = hostname;
+      const api = lookScript(d, p.win, p.doc);
+      return [p.note().textContent.slice(LOOK_NOTE.length).trim(), api.missing.map((m) => m.k).join()];
+    };
+    assert.deepStrictEqual(textOn('example.com'), ['Login A.', 'a']);
+    assert.deepStrictEqual(textOn('example.no'), ['Login B.', 'b']);
+    assert.deepStrictEqual(textOn('other.example'), ['', 'a,b'], 'unknown host: no text, because the two differ');
   });
 
   it('the serialized snippet script runs and reads its own data', () => {

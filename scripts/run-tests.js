@@ -23,6 +23,11 @@ if (testFiles.length === 0) {
   process.exit(1);
 }
 
+// A git hook (pre-commit, pre-push) exports these for the repository it runs in. With them set,
+// the git calls of the tests would work on this repository instead of their temporary ones.
+const env = { ...process.env };
+for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']) delete env[name];
+
 // Run each test file in its own process, one after another. Command tests
 // chdir() into temp dirs and use process.cwd(); parallel file execution
 // caused cwd races and flaky failures in CI.
@@ -31,6 +36,7 @@ for (const file of testFiles) {
   const result = spawnSync(process.execPath, ['--test', file], {
     stdio: 'inherit',
     cwd: process.cwd(),
+    env,
   });
   if (result.status !== 0) failed = result.status ?? 1;
 }

@@ -1,12 +1,13 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import {
   validatePath,
   cleanText,
+  normalizeDomain,
   extractLookHereBlock,
   computeLookHere,
   loadThemeForStore,
@@ -95,6 +96,65 @@ describe('look-here: path rules (PR text is untrusted)', () => {
       '/pages/x#frag',
     ];
     for (const p of refused) assert.strictEqual(validatePath(p).ok, false, JSON.stringify(p));
+  });
+
+  const moreRefused = [
+    '/cart/./add?id=1',
+    '/./admin',
+    '/%2e/checkout',
+    '/cart/%2e/clear',
+    '/cart/%2E/clear',
+    '/zh-hant/cart/add?id=1',
+    '/es-419/checkout',
+    '/en-us/admin',
+    '/cart/1%3A1',
+    '/cart/1:1',
+    '/en/cart/1%3A1',
+    '/cart%2fadd?id=1',
+    '/cart%252fadd',
+    '/%63heckout',
+    '/CART/Add',
+    '/cart//add',
+    '//cart/add',
+    '/pages//x',
+    '/pages%2f%2fx',
+    '/../admin',
+    '/pages/../cart/add',
+    '/pages/%2e%2e/admin',
+    '/pages/.%2e/admin',
+    '/pages/..',
+    '/.',
+    '/pages/a/.',
+    '/cart/change',
+    '/cart/update',
+    '/cart/anything',
+    '/admin%3fx',
+  ];
+  const stillAccepted = ['/cart', '/cart/', '/en/cart', '/zh-hant/pages/x', '/products/v1.5-cable', '/pages/cart-help', '/search?q=1.5', '/collections/all?page=2'];
+
+  it('checks the address the browser opens: helper and comment agree on every path', () => {
+    const render = loadRenderer();
+    const inComment = (path) =>
+      render([{ alias: 'a', theme_id: '1', store_host: 'a.example.com', look_here: { links: [{ path, label: 'x', what: 'x' }] } }]).some((l) => l.startsWith('- ['));
+    for (const p of moreRefused) {
+      assert.strictEqual(validatePath(p).ok, false, `helper: ${p}`);
+      assert.strictEqual(inComment(p), false, `comment: ${p}`);
+    }
+    for (const p of stillAccepted) {
+      assert.strictEqual(validatePath(p).ok, true, `helper: ${p}`);
+      assert.strictEqual(inComment(p), true, `comment: ${p}`);
+    }
+  });
+
+  it('long text is cut before any pattern runs on it', () => {
+    const long = '<'.repeat(65536);
+    const started = Date.now();
+    cleanText(long);
+    extractLookHereBlock(`\`\`\`look-here\n${long}\n\`\`\``);
+    normalizeDomain('a-'.repeat(32768));
+    validatePath(`/${long}`);
+    loadRenderer()([{ alias: long, theme_id: '1', store_host: 'a.example.com', look_here: { domain: 'a-'.repeat(32768), links: [{ path: '/cart', label: long, what: long, needs: long }] } }]);
+    assert.ok(Date.now() - started < 1000, `${Date.now() - started} ms`);
   });
 
   it('cleanText keeps one plain line, max 140 characters', () => {
@@ -431,6 +491,55 @@ describe('look-here: comment rendering (reusable-comment-on-pr.yml)', () => {
     assert.ok(!/@someone/.test(line), line);
     assert.ok(!/https:\/\/evil/.test(line), line);
     assert.ok(!/www\.evil/.test(line), line);
+  });
+});
+
+describe('look-here: text in the comment stays text', () => {
+  const what = (text) =>
+    loadRenderer()([{ alias: 'a', theme_id: '1', store_host: 'a.example.com', look_here: { links: [{ path: '/cart', label: 'x', what: text }] } }])
+      .find((l) => l.startsWith('- ['))
+      .split(' : ')[1];
+
+  it('issue numbers, ids, commit ids and dollar signs do not become links or math', () => {
+    const sha = '0123456789abcdef0123456789abcdef01234567';
+    const out = what(`GH-12 #64 a/b#64 EM-12 ${sha} $x^2$ and $$y$$`);
+    assert.ok(!/GH-12/.test(out), out);
+    assert.strictEqual((out.match(/\\#&#8203;64/g) || []).length, 2, out);
+    assert.ok(!/[0-9a-f]{7,}/i.test(out), out);
+    assert.strictEqual((out.match(/\$/g) || []).length, (out.match(/<span>\$<\/span>/g) || []).length, out);
+    // What the reader sees is unchanged.
+    const seen = out.replace(/&#8203;/g, '').replace(/<\/?span>/g, '').replace(/\\/g, '');
+    assert.strictEqual(seen, `GH-12 #64 a/b#64 EM-12 ${sha} $x^2$ and $$y$$.`);
+  });
+});
+
+describe('look-here: files outside the theme', () => {
+  it('symbolic links in the checkout are not read', () => {
+    const outside = theme({ 'templates/page.json': tpl('main-page') });
+    const root = theme({ 'templates/product.json': tpl('main-product') });
+    symlinkSync(join(outside, 'templates', 'page.json'), join(root, 'templates', 'page.json'));
+    mkdirSync(join(root, 'stores'));
+    symlinkSync(outside, join(root, 'stores', 'store-a'));
+    assert.deepStrictEqual([...loadThemeForStore(root, 'store-a').templates.keys()], ['product']);
+  });
+
+  it('preview_links come from LOOK_HERE_CONFIG, not from the checkout', async () => {
+    const root = theme({
+      'templates/product.json': tpl('main-product'),
+      'climaybe.config.json': { preview_links: { 'store-a': { domains: ['changed.example.com'], samples: { product: '/products/changed' } } } },
+    });
+    const base = theme({ 'c.json': { preview_links: { 'store-a': { domains: ['shop.example.com'], samples: { product: '/products/sample' } } } }, 'pr.json': { body: '', files: changed('templates/product.json') } });
+    const out = join(base, 'out');
+    const log = console.log;
+    console.log = () => {};
+    try {
+      await main({ LOOK_HERE_TARGETS: 'store-a', LOOK_HERE_OUT: out, LOOK_HERE_ROOT: root, LOOK_HERE_CONFIG: join(base, 'c.json'), LOOK_HERE_PR_JSON: join(base, 'pr.json') });
+    } finally {
+      console.log = log;
+    }
+    const d = JSON.parse(readFileSync(join(out, 'look-here-store-a.json'), 'utf8'));
+    assert.strictEqual(d.domain, 'shop.example.com');
+    assert.strictEqual(d.links[0].path, '/products/sample');
   });
 });
 
