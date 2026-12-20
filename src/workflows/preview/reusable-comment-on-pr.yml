@@ -103,8 +103,27 @@ jobs:
             // text, so every value is checked again here: path rules, host, plain text only.
             const LOOK_HERE_MAX_LINKS = 3;
             const LOOK_HERE_MAX_RAW = 2000;
-            const LOOK_HERE_REFUSED = ['/admin', '/account/logout', '/cart/', '/checkout'];
-            const LOOK_HERE_LOCALE = /^\/[a-z]{2}(?:-[a-z0-9]{2,4})?(?=\/)/;
+            // path-rules:start
+            // The same text is in look-here.mjs and in reusable-comment-on-pr.yml (a job without a checkout).
+            // A test compares the two.
+            // Locale folder in front of a storefront path: /en/, /en-us/, /zh-hant-tw/, /en-europe/, /fil/.
+            const PATH_LOCALE = /^\/[a-z]{2,3}(?:[-_][a-z0-9]+)*(?=\/)/i;
+            // "/cart/" covers every page below the cart: add, clear, change, update and cart permalinks.
+            const PATH_REFUSED = ['/admin', '/account/logout', '/cart/', '/checkout', '/customer_authentication'];
+            // The rule that refuses a page, or ''. pathname: decoded and in lower case; query: URLSearchParams.
+            const refusedPath = (pathname, query) => {
+              for (const p of [pathname, pathname.replace(PATH_LOCALE, '')]) {
+                // "/cart/" alone is the cart page itself.
+                const hit = p !== '/cart/' && PATH_REFUSED.find((r) => p.startsWith(r));
+                if (hit) return hit;
+                // A discount link may not lead on to another page.
+                if (p.startsWith('/discount/') && [...query.keys()].some((k) => /^\s*(?:redirect|return)/i.test(k))) {
+                  return '/discount/ with a redirect';
+                }
+              }
+              return '';
+            };
+            // path-rules:end
             // A plain host name only; anything else (path, @, port, spaces) is refused, not repaired.
             const lhHost = (raw) => {
               const v = String(raw || '').slice(0, LOOK_HERE_MAX_RAW).trim().toLowerCase();
@@ -130,10 +149,7 @@ jobs:
               const pathname = decodeURIComponent(u.pathname).toLowerCase();
               if (/%[0-9a-f]{2}/.test(pathname) || /[?#:]/.test(pathname)) return '';
               if (pathname.split('/').some((part) => part === '.' || part === '..')) return '';
-              for (const x of [pathname, pathname.replace(LOOK_HERE_LOCALE, '')]) {
-                if (x !== '/cart/' && LOOK_HERE_REFUSED.some((r) => x.startsWith(r))) return '';
-              }
-              return p;
+              return refusedPath(pathname, u.searchParams) ? '' : p;
             };
             const lhText = (raw, max) => {
               let t = String(raw ?? '').slice(0, LOOK_HERE_MAX_RAW);

@@ -58,11 +58,27 @@ const FETCH_TIMEOUT_MS = 15000;
 /** Larger theme files are not read (Shopify's own limit for a Liquid file is 256 KB). */
 const MAX_FILE_BYTES = 512 * 1024;
 
+// path-rules:start
+// The same text is in look-here.mjs and in reusable-comment-on-pr.yml (a job without a checkout).
+// A test compares the two.
+// Locale folder in front of a storefront path: /en/, /en-us/, /zh-hant-tw/, /en-europe/, /fil/.
+const PATH_LOCALE = /^\/[a-z]{2,3}(?:[-_][a-z0-9]+)*(?=\/)/i;
 // "/cart/" covers every page below the cart: add, clear, change, update and cart permalinks.
-const REFUSED_PATH_PREFIXES = ['/admin', '/account/logout', '/cart/', '/checkout'];
-
-/** Locale folder in front of a storefront path: /en/, /en-us/, /zh-hant/, /es-419/. */
-const LOCALE_PREFIX = /^\/[a-z]{2}(?:-[a-z0-9]{2,4})?(?=\/)/i;
+const PATH_REFUSED = ['/admin', '/account/logout', '/cart/', '/checkout', '/customer_authentication'];
+// The rule that refuses a page, or ''. pathname: decoded and in lower case; query: URLSearchParams.
+const refusedPath = (pathname, query) => {
+  for (const p of [pathname, pathname.replace(PATH_LOCALE, '')]) {
+    // "/cart/" alone is the cart page itself.
+    const hit = p !== '/cart/' && PATH_REFUSED.find((r) => p.startsWith(r));
+    if (hit) return hit;
+    // A discount link may not lead on to another page.
+    if (p.startsWith('/discount/') && [...query.keys()].some((k) => /^\s*(?:redirect|return)/i.test(k))) {
+      return '/discount/ with a redirect';
+    }
+  }
+  return '';
+};
+// path-rules:end
 
 const DUMMY_HOST = 'look-here.invalid';
 
@@ -112,12 +128,8 @@ export function validatePath(raw) {
   if (/[?#:]/.test(pathname)) return { ok: false, reason: 'path has an escaped ? # or :' };
   if (pathname.split('/').some((part) => part === '.' || part === '..')) return { ok: false, reason: 'path contains . or .. segments' };
   // Also the same paths behind a locale folder (/en/checkout, /zh-hant/cart/add).
-  for (const p of [pathname, pathname.replace(LOCALE_PREFIX, '')]) {
-    for (const refused of REFUSED_PATH_PREFIXES) {
-      // "/cart/" alone is the cart page itself.
-      if (p.startsWith(refused) && p !== '/cart/') return { ok: false, reason: `path ${refused} is not allowed` };
-    }
-  }
+  const refused = refusedPath(pathname, url.searchParams);
+  if (refused) return { ok: false, reason: `path ${refused} is not allowed` };
   return { ok: true, path };
 }
 
@@ -246,7 +258,7 @@ export function parseLookHereLines(rawLines, ctx) {
 
 /** Shopify template type for a storefront path (best effort). */
 export function pageTypeForPath(pathname) {
-  const p = String(pathname || '/').replace(LOCALE_PREFIX, '');
+  const p = String(pathname || '/').replace(PATH_LOCALE, '');
   if (p === '/' || p === '') return 'index';
   if (/^\/products\/[^/]+/.test(p)) return 'product';
   if (/^\/collections\/?$/.test(p)) return 'list-collections';

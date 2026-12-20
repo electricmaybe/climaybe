@@ -97,10 +97,11 @@ jobs:
 
       - name: Commit and push changes
         if: steps.run.outputs.build_ran == 'true'
+        env:
+          BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
-          BRANCH_NAME=${{ github.head_ref || github.ref_name }}
           git fetch origin "$BRANCH_NAME" || echo "Branch does not exist yet"
           git checkout -B "$BRANCH_NAME" "origin/$BRANCH_NAME" 2>/dev/null || git checkout -B "$BRANCH_NAME"
           if ls assets/*.js >/dev/null 2>&1; then

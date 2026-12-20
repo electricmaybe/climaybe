@@ -14,11 +14,17 @@
 
 **From the base branch.** The store list, `preview_links` (domains, samples) and the helper `.github/climaybe/look-here.mjs` are read from the base commit of the PR; `/redeploy` takes the helper from the default branch. If the base has no helper yet, the preview goes out without "Look here" lines and highlight. If the base has no `climaybe.config.json` yet, there is no preview and the run stays green.
 
-**Store alias.** Letters `a-z`, digits and `-` only, and it must be in `stores` of the base config. This also applies to `staging-<alias>` / `live-<alias>` branches: a name after the dash that is not a store stops the run with a message.
+**Store alias.** Letters `a-z`, digits and `-` only, and it must be in `stores` of the base config. A `staging-<alias>` / `live-<alias>` branch selects that one store when `<alias>` is in the config; any other name after the dash (`staging-header-fix`) is a normal branch. `pr-close.yml` follows the same rule.
 
 **Theme copy.** Regular files from the theme folders, `.shopifyignore`, `AGENTS.md` and `DESIGN.md` (what `shopify theme push` uploads). A symbolic link in a theme folder stops the preparation; one in `stores/<alias>/` leaves out that store only, and the other stores are published. `shopify.theme.toml` is not part of the copy.
 
 **Shopify CLI.** The publish, share, rename and cleanup jobs install the pinned CLI into `runner.temp` with their own npm cache and home folder. A CLI on the runner is used when its version matches and the runner user cannot change it (for example installed by root). These jobs no longer use the Actions cache `shopify-cli-*` or `~/shopify-cli`.
+
+**Secrets.** `pr-close.yml` passes the five named values of one store to the cleanup job, like the publish jobs. Tokens made at run time are masked in the line after they are made.
+
+**`/redeploy`.** The commenter needs write permission on the repository, in addition to the author association.
+
+**Share.** `reusable-share-theme.yml` uses an artifact name of its own per call (`unique_artifact` and the output `artifact_name` of the prepare workflow), so it can be called more than once in a run.
 
 **Permissions.** Every preview and Store QA job names its own permissions. `actions: write` is gone from the preview jobs; the publish jobs have no GitHub permission at all.
 
@@ -26,7 +32,7 @@
 
 **"Look here" links and highlight**
 
-- Paths are checked on the address the browser opens (after `new URL()`), with the same rules in the helper and in the comment: no `.` or `..` segments, nothing below `/cart/`, no `/checkout` or `/admin`, also behind a locale folder (`/en/`, `/en-us/`, `/zh-hant/`).
+- Paths are checked on the address the browser opens (after `new URL()`), with the same rules in the helper and in the comment: no `.` or `..` segments, nothing below `/cart/`, no `/checkout`, `/admin` or `/customer_authentication`, no `/discount/...` with a redirect, also behind a locale folder (`/en/`, `/en-us/`, `/zh-hant/`, `/en-europe/`). The rule set is the same text in both files; a test compares them.
 - Text stays text: `#64`, `GH-12`, commit ids and `$...$` do not become links or math.
 - Long input is cut before the patterns run; the helper steps stop after 2 minutes and each API request after 15 seconds.
 - The scroll leaves room for a fixed or sticky header. A section that fills after the page load is scrolled to once, unless the reader already scrolled. With the same path on two hosts, the note shows the text of the host that is open.

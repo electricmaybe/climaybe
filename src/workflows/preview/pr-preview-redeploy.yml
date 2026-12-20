@@ -40,7 +40,22 @@ jobs:
               core.setOutput('allowed', 'false');
               return;
             }
-            if (!allowedAssocs.has(assoc)) {
+            // Both count: the association and the permission on the repository. The API answers
+            // "write" for the maintain role. No answer: not allowed.
+            const canWrite = async () => {
+              try {
+                const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  username: context.payload.comment.user.login,
+                });
+                return ['admin', 'write'].includes(data.permission);
+              } catch (err) {
+                core.warning(`Could not read the repository permission of the commenter (${err.status || 'no status'}).`);
+                return false;
+              }
+            };
+            if (!allowedAssocs.has(assoc) || !(await canWrite())) {
               core.setOutput('allowed', 'false');
               await github.rest.issues.createComment({
                 owner: context.repo.owner,

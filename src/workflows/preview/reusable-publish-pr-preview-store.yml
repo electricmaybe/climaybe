@@ -263,6 +263,7 @@ jobs:
 
           TOKEN_RC=0
           CLI_TOKEN="$(resolve_shopify_cli_token)" || TOKEN_RC=$?
+          [ -z "$CLI_TOKEN" ] || echo "::add-mask::$CLI_TOKEN"
           if [ "$TOKEN_RC" -ne 0 ]; then
             report_shopify_token_failure "$TOKEN_RC" "${STORE_ALIAS:-}"
             exit 1

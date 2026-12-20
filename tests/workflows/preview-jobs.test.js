@@ -26,6 +26,7 @@ after(() => tmp.forEach((d) => rmSync(d, { recursive: true, force: true })));
 const PREPARE = load('preview/reusable-prepare-pr-preview.yml').jobs.prepare;
 const PUBLISH = load('preview/reusable-publish-pr-preview-store.yml').jobs.publish;
 const COMMENT = load('preview/reusable-comment-on-pr.yml').jobs.comment;
+const AsyncFunction = (async () => {}).constructor;
 const stepOf = (job, name) => {
   const s = job.steps.find((x) => String(x.name).startsWith(name));
   assert.ok(s, `step "${name}"`);
@@ -144,7 +145,7 @@ function prepare(ctx, { helperSha = ctx.baseSha, storeMode = 'branch', storeAlia
 }
 
 /** The publish job of one store on a runner of its own, with a fake Shopify CLI and fake keys. */
-function publish(ctx, alias, { themes = [] } = {}) {
+function publish(ctx, alias, { themes = [], keys: given, curl } = {}) {
   const dir = tempDir();
   const job = { dir, workspace: join(dir, 'workspace'), runnerTemp: join(dir, 'temp') };
   mkdirSync(job.workspace);
@@ -162,8 +163,12 @@ case "$2" in
 esac
 `);
   chmodSync(join(bin, 'shopify'), 0o755);
+  if (curl) {
+    writeFileSync(join(bin, 'curl'), curl);
+    chmodSync(join(bin, 'curl'), 0o755);
+  }
   job.path = `${bin}:${process.env.PATH}`;
-  const keys = { SHOPIFY_STORE_URL: `https://${alias}.myshopify.com`, SHOPIFY_THEME_ACCESS_TOKEN: `fake-key-${alias}` };
+  const keys = given || { SHOPIFY_STORE_URL: `https://${alias}.myshopify.com`, SHOPIFY_THEME_ACCESS_TOKEN: `fake-key-${alias}` };
   const push = runStep(stepOf(PUBLISH, 'Push unpublished preview theme'), job, { ...keys, PR_NUMBER: '7', STORE_ALIAS: alias });
   assert.strictEqual(push.status, 0, push.log);
   const frag = runStep(stepOf(PUBLISH, 'Write preview fragment'), job, { STORE_ALIAS: alias, THEME_ID: push.outputs.theme_id, SHOPIFY_STORE_URL: keys.SHOPIFY_STORE_URL });
@@ -199,7 +204,6 @@ async function comment(fragments, existing = []) {
   const saved = { ...process.env };
   Object.assign(process.env, env);
   try {
-    const AsyncFunction = (async () => {}).constructor;
     await new AsyncFunction('github', 'context', 'core', 'require', stepOf(COMMENT, 'Post preview comment').with.script)(github, context, { info() {} }, createRequire(import.meta.url));
   } finally {
     for (const k of Object.keys(env)) if (k in saved) process.env[k] = saved[k]; else delete process.env[k];
@@ -261,6 +265,17 @@ describe('preview jobs: normal previews', () => {
     for (const headRef of ['staging-store-b', 'live-store-b']) {
       const p = prepare(setup({ base: base(CONFIG('store-a', 'store-b')), pr: {}, headRef }));
       assert.deepStrictEqual(p.targets, [{ alias: 'store-b', alias_secret: 'STORE_B' }]);
+    }
+  });
+
+  it('a staging- or live- branch whose suffix is no store gets the same stores as any other branch', () => {
+    const second = json({ ...JSON.parse(CONFIG('store-a', 'store-b')), default_store: 'store-b.myshopify.com' });
+    for (const config of [CONFIG('store-a'), CONFIG('store-a', 'store-b'), second]) {
+      const targets = (headRef) => prepare(setup({ base: base(config), pr: {}, headRef })).targets;
+      const other = targets('feature');
+      assert.ok(other.length > 0);
+      for (const headRef of ['staging-header-fix', 'live-chat', 'staging-', 'staging-store-a-fix', 'live-STORE-A']) assert.deepStrictEqual(targets(headRef), other, headRef);
+      assert.deepStrictEqual(targets('staging-store-a'), [{ alias: 'store-a', alias_secret: 'STORE_A' }]);
     }
   });
 
@@ -387,19 +402,20 @@ describe('preview jobs: the PR is data', () => {
     const ctx = setup({ base: base(CONFIG('store-a')), pr: {} });
     prepare(ctx);
     for (const alias of odd) assert.strictEqual(publish(ctx, alias).ok, false, json(alias));
-    // A branch name is an alias too.
-    assert.strictEqual(prepare(setup({ base: base(CONFIG('store-a')), pr: {}, headRef: 'staging-$(id)' })).ok, false);
+    // A branch name is an alias only when the base config has it.
+    assert.deepStrictEqual(prepare(setup({ base: base(CONFIG('store-a')), pr: {}, headRef: 'staging-$(id)' })).targets.map((t) => t.alias), ['store-a']);
   });
 
   it('a store that only the PR adds to the config is not used', () => {
     const pr = { 'climaybe.config.json': CONFIG('store-a', 'store-new') };
     assert.deepStrictEqual(prepare(setup({ base: base(CONFIG('store-a')), pr })).targets.map((t) => t.alias), ['store-a']);
-    const p = prepare(setup({ base: base(CONFIG('store-a')), pr, headRef: 'staging-store-new' }));
-    assert.strictEqual(p.ok, false);
-    assert.match(p.log, /"store-new" is not in climaybe\.config\.json of the base branch/);
-    for (const alias of ['constructor', '__proto__']) {
-      assert.strictEqual(prepare(setup({ base: base(CONFIG('store-a')), pr: {}, headRef: `staging-${alias}` })).ok, false);
+    for (const alias of ['store-new', 'constructor', '__proto__']) {
+      const p = prepare(setup({ base: base(CONFIG('store-a')), pr, headRef: `staging-${alias}` }));
+      assert.deepStrictEqual(p.targets.map((t) => t.alias), ['store-a'], alias);
     }
+    const given = prepare(setup({ base: base(CONFIG('store-a')), pr }), { storeMode: 'given', storeAlias: 'store-new' });
+    assert.strictEqual(given.ok, false);
+    assert.match(given.log, /"store-new" is not in climaybe\.config\.json of the base branch/);
   });
 
   it('domains and samples come from the base config', () => {
@@ -613,7 +629,6 @@ describe('Store QA: jobs and preview link', () => {
   it('the auto-fix job: one request per PR, then the report comment with that status', async () => {
     const script = stepOf(load('qa/store-qa.yml').jobs.autofix, 'Auto-fix round').with.script;
     const { createRequire } = await import('node:module');
-    const AsyncFunction = (async () => {}).constructor;
     const run = async ({ key, comments }) => {
       const dir = tempDir();
       for (const s of ['triggered', 'failed-still', 'skipped-missing-secret']) write(dir, { [`qa-report/auto-comment.${s}.md`]: `<!-- climaybe-qa-auto -->\n<!-- climaybe-preview-comment -->\n${s}` });
@@ -622,6 +637,7 @@ describe('Store QA: jobs and preview link', () => {
       const saved = { ...process.env };
       const sent = [];
       const posted = [];
+      const masked = [];
       const realFetch = globalThis.fetch;
       globalThis.fetch = async (url, o) => (sent.push([url, o]), { ok: true, status: 200 });
       Object.assign(process.env, env);
@@ -629,17 +645,19 @@ describe('Store QA: jobs and preview link', () => {
         await new AsyncFunction('github', 'context', 'core', 'require', script)(
           { paginate: async () => comments, rest: { issues: { listComments() {}, createComment: async (a) => posted.push(a.body), updateComment: async (a) => posted.push(a.body) } } },
           { repo: { owner: 'o', repo: 'r' } },
-          { info() {}, warning() {} },
+          { info() {}, warning() {}, setSecret: (v) => masked.push([v, sent.length]) },
           createRequire(import.meta.url)
         );
       } finally {
         globalThis.fetch = realFetch;
         for (const k of Object.keys(env)) if (k in saved) process.env[k] = saved[k]; else delete process.env[k];
       }
-      return { sent, posted };
+      return { sent, posted, masked };
     };
     const first = await run({ key: 'fake-key', comments: [] });
     assert.strictEqual(first.sent.length, 1);
+    const header = first.sent[0][1].headers.Authorization;
+    assert.deepStrictEqual(first.masked, [[header.replace('Basic ', ''), 0]], 'masked before the request');
     assert.match(first.posted[0], /climaybe-qa-autofix-attempted/);
     assert.match(first.posted[1], /triggered$/);
     assert.ok(!first.posted[1].includes('climaybe-preview-comment'), 'no marker of another comment');
@@ -649,5 +667,228 @@ describe('Store QA: jobs and preview link', () => {
     const without = await run({ key: '', comments: [] });
     assert.strictEqual(without.sent.length, 0);
     assert.match(without.posted[0], /skipped-missing-secret$/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Tokens made at run time
+// ---------------------------------------------------------------------------
+
+describe('preview jobs: tokens made at run time are masked', () => {
+  const MADE = 'made-at-run-time';
+
+  it('publish masks the store token before it is used, and prints it nowhere else', () => {
+    const ctx = setup({ base: base(CONFIG('store-a')), pr: {} });
+    prepare(ctx);
+    const curl = `#!/usr/bin/env bash\nwhile [ $# -gt 0 ]; do [ "$1" = "-o" ] && printf '{"access_token":"${MADE}"}' > "$2"; shift; done\nprintf 200\n`;
+    const keys = { SHOPIFY_STORE_URL: 'https://store-a.myshopify.com', SHOP_CLIENT_ID: 'fake-id', SHOP_CLIENT_SECRET: 'fake-secret' };
+    const r = publish(ctx, 'store-a', { keys, curl });
+    assert.ok(r.calls.includes(`--password ${MADE}`));
+    const lines = r.log.split('\n');
+    const at = lines.indexOf(`::add-mask::${MADE}`);
+    assert.ok(at >= 0, 'mask line');
+    assert.ok(at < lines.findIndex((l) => l.startsWith('Creating unpublished theme')));
+    assert.strictEqual(r.log.split(MADE).length, 2, 'only in the mask line');
+  });
+
+  it('every workflow masks the store token in the line after it is made', () => {
+    const seen = [];
+    for (const { name: dir } of readdirSync(SRC, { withFileTypes: true }).filter((d) => d.isDirectory())) {
+      for (const f of readdirSync(join(SRC, dir)).filter((x) => x.endsWith('.yml'))) {
+        const lines = readFileSync(join(SRC, dir, f), 'utf8').split('\n').map((l) => l.trim());
+        lines.forEach((l, i) => {
+          if (!l.includes('$(resolve_shopify_cli_token)')) return;
+          seen.push(f);
+          assert.strictEqual(lines[i + 1], '[ -z "$CLI_TOKEN" ] || echo "::add-mask::$CLI_TOKEN"', `${f}:${i + 1}`);
+        });
+      }
+    }
+    assert.deepStrictEqual(seen.sort(), ['reusable-cleanup-themes.yml', 'reusable-liquid-profile.yml', 'reusable-liquid-profile.yml', 'reusable-publish-pr-preview-store.yml']);
+  });
+
+  it('prepare masks the header value it makes from the job token', () => {
+    const ctx = setup({ base: base(CONFIG('store-a')), pr: {} });
+    const r = runStep(stepOf(PREPARE, 'Read the store config'), ctx, { CONFIG_SHA: ctx.baseSha, HELPER_SHA: ctx.baseSha, GITHUB_TOKEN: 'fake-job-token' });
+    assert.strictEqual(r.status, 0, r.log);
+    const value = Buffer.from('x-access-token:fake-job-token').toString('base64');
+    assert.ok(r.log.split('\n').includes(`::add-mask::${value}`));
+    assert.strictEqual(r.log.split(value).length, 2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// PR close, /redeploy, share, build
+// ---------------------------------------------------------------------------
+
+describe('PR close', () => {
+  const wf = load('preview/pr-close.yml');
+  const resolve = (config, headRef) => {
+    const dir = tempDir();
+    write(dir, { 'climaybe.config.json': config });
+    const r = runStep(stepOf(wf.jobs['resolve-store'], 'Resolve preview store targets'), { dir, workspace: dir, runnerTemp: dir }, { HEAD_REF: headRef, BASE_REF: 'main' });
+    const list = /^PT_JSON$|^\[.*\]$/m.test(readFileSync(join(dir, 'step-output'), 'utf8')) ? JSON.parse(readFileSync(join(dir, 'step-output'), 'utf8').split('\n')[1]) : null;
+    return { ...r, aliases: list?.map((t) => t.alias) };
+  };
+
+  it('cleans the same stores that prepare publishes to', () => {
+    for (const config of [CONFIG('store-a'), CONFIG('store-a', 'store-b')]) {
+      for (const headRef of ['feature', 'staging-store-a', 'live-store-a', 'staging-header-fix', 'live-chat', "staging-'+x+'", 'staging-constructor']) {
+        const p = prepare(setup({ base: base(config), pr: {}, headRef }));
+        assert.deepStrictEqual(resolve(config, headRef).aliases, p.targets.map((t) => t.alias), headRef);
+      }
+    }
+  });
+
+  it('refuses an alias with other characters', () => {
+    const r = resolve(json({ stores: { ok: 'ok.myshopify.com', "a'b": 'x.myshopify.com' } }), 'feature');
+    assert.notStrictEqual(r.status, 0);
+    assert.deepStrictEqual(r.outputs, {});
+  });
+
+  it('the comment script has no expressions; it reads the alias and the count from env', async () => {
+    const step = stepOf(wf.jobs['comment-on-pr'], 'Comment on PR about cleanup');
+    assert.ok(!step.with.script.includes('${{'));
+    assert.deepStrictEqual(step.env, {
+      STORE_ALIAS: '${{ needs.resolve-store.outputs.store_alias }}',
+      DELETED_COUNT: '${{ needs.cleanup-totals.outputs.deleted_count }}',
+    });
+    const run = async (env) => {
+      const bodies = [];
+      Object.assign(process.env, env);
+      try {
+        await new AsyncFunction('github', 'context', step.with.script)(
+          { rest: { issues: { createComment: async (a) => bodies.push(a.body) } } },
+          { repo: { owner: 'o', repo: 'r' }, payload: { pull_request: { number: 7, state: 'closed', head: { ref: 'feature' } } } }
+        );
+      } finally {
+        for (const k of Object.keys(env)) delete process.env[k];
+      }
+      return bodies[0];
+    };
+    const body = await run({ STORE_ALIAS: 'store-a', DELETED_COUNT: '2' });
+    assert.match(body, /\*\*Primary store \(config\):\*\* store-a/);
+    assert.match(body, /\*\*Deleted themes \(all preview stores\):\*\* 2/);
+    const empty = await run({ STORE_ALIAS: '', DELETED_COUNT: '' });
+    assert.doesNotMatch(empty, /Primary store/);
+    assert.match(empty, /preview stores\):\*\* 0/);
+  });
+
+  it('passes the named secrets of the store to the cleanup, like publish', () => {
+    assert.deepStrictEqual(wf.jobs['cleanup-theme'].secrets, load('preview/pr-update.yml').jobs.publish.secrets);
+    const call = load('preview/reusable-cleanup-themes.yml');
+    const declared = (call.on || call[true]).workflow_call.secrets;
+    assert.deepStrictEqual(Object.keys(declared).sort(), Object.keys(wf.jobs['cleanup-theme'].secrets).sort());
+    const used = readFileSync(join(SRC, 'preview', 'reusable-cleanup-themes.yml'), 'utf8').match(/secrets\.\w+/g).map((x) => x.slice(8));
+    for (const name of used) assert.ok(name in declared, name);
+  });
+});
+
+describe('/redeploy: who may use it', () => {
+  const script = stepOf(load('preview/pr-preview-redeploy.yml').jobs.gate, 'Gate /redeploy').with.script;
+  const gate = async ({ association = 'COLLABORATOR', permission }) => {
+    const outputs = {};
+    const comments = [];
+    const asked = [];
+    const github = { rest: {
+      repos: { getCollaboratorPermissionLevel: async (a) => {
+        asked.push(a);
+        if (permission instanceof Error) throw permission;
+        return { data: { permission } };
+      } },
+      issues: { createComment: async (a) => comments.push(a.body) },
+      pulls: { get: async () => ({ data: { number: 7, head: { sha: 'h', ref: 'feature', repo: { full_name: 'o/r' } }, base: { sha: 'b', ref: 'main' } } }) },
+      reactions: { createForIssueComment: async () => {} },
+    } };
+    const context = { repo: { owner: 'o', repo: 'r' }, issue: { number: 7 }, payload: { comment: { id: 1, body: '/redeploy', author_association: association, user: { login: 'someone' } } } };
+    await new AsyncFunction('github', 'context', 'core', script)(github, context, { setOutput: (k, v) => { outputs[k] = v; }, info() {}, warning() {} });
+    return { outputs, comments, asked };
+  };
+
+  it('needs write permission on the repository', async () => {
+    for (const permission of ['write', 'admin']) {
+      const r = await gate({ permission });
+      assert.strictEqual(r.outputs.allowed, 'true', permission);
+      assert.deepStrictEqual(r.asked, [{ owner: 'o', repo: 'r', username: 'someone' }]);
+    }
+    for (const association of ['OWNER', 'MEMBER', 'COLLABORATOR']) {
+      for (const permission of ['read', 'none', undefined, new Error('404')]) {
+        const r = await gate({ association, permission });
+        assert.deepStrictEqual(r.outputs, { allowed: 'false' }, `${association} ${permission}`);
+        assert.match(r.comments[0], /limited to users with write access/);
+      }
+    }
+  });
+
+  it('still needs the author association', async () => {
+    assert.deepStrictEqual((await gate({ association: 'NONE', permission: 'write' })).outputs, { allowed: 'false' });
+  });
+});
+
+describe('artifact name of the theme copies', () => {
+  const share = load('preview/reusable-share-theme.yml').jobs;
+  const nameFor = (unique) => {
+    const dir = tempDir();
+    const r = runStep(stepOf(PREPARE, 'Name the artifact'), { dir, workspace: dir, runnerTemp: dir }, { UNIQUE: unique });
+    assert.strictEqual(r.status, 0, r.log);
+    return r.outputs.name;
+  };
+
+  it('share asks for a name of its own; every call gets another one', () => {
+    assert.strictEqual(share.prepare.with.unique_artifact, 'true');
+    const names = [nameFor('true'), nameFor('true')];
+    for (const n of names) assert.match(n, /^preview-themes-[0-9a-f-]{36}$/);
+    assert.notStrictEqual(names[0], names[1]);
+  });
+
+  it('upload and download use that name', () => {
+    assert.strictEqual(stepOf(PREPARE, 'Upload the copies').with.name, '${{ steps.artifact.outputs.name }}');
+    assert.strictEqual(PREPARE.outputs.artifact_name, '${{ steps.artifact.outputs.name }}');
+    assert.strictEqual(stepOf(share.share, 'Download the prepared').with.name, '${{ needs.prepare.outputs.artifact_name }}');
+  });
+
+  it('the preview jobs keep the fixed name', () => {
+    assert.strictEqual(nameFor('false'), 'preview-themes');
+    assert.strictEqual(stepOf(PUBLISH, 'Download the prepared').with.name, 'preview-themes');
+  });
+});
+
+describe('branch names reach the scripts through env', () => {
+  const FILES = ['build/reusable-build.yml', 'single/release-pr-check.yml', 'preview/pr-close.yml'];
+  it('no branch name expression in a script', () => {
+    for (const f of FILES) {
+      for (const job of Object.values(load(f).jobs)) {
+        for (const s of job.steps || []) assert.doesNotMatch(`${s.run || ''}${s.with?.script || ''}`, /\$\{\{[^}]*(head_ref|ref_name|head\.ref|base_ref|store_alias)/, `${f}: ${s.name || s.id}`);
+      }
+    }
+  });
+
+  it('release check: only the branch "staging" counts', () => {
+    const step = load('single/release-pr-check.yml').jobs['check-source'].steps[0];
+    const [name] = Object.entries(step.env || {}).find(([, v]) => v === '${{ github.head_ref }}') || [];
+    assert.ok(name);
+    const dir = tempDir();
+    const isStaging = (ref) => runStep(step, { dir, workspace: dir, runnerTemp: dir }, { [name]: ref }).outputs.is_staging;
+    assert.strictEqual(isStaging('staging'), 'true');
+    for (const ref of ['staging-x', 'feature', '', '"$(touch${IFS}ran)"']) assert.strictEqual(isStaging(ref), 'false', ref);
+    assert.ok(!existsSync(join(dir, 'ran')));
+  });
+
+  it('build: the assets go to the branch of the PR', () => {
+    const step = stepOf(load('build/reusable-build.yml').jobs.build, 'Commit and push changes');
+    assert.deepStrictEqual(step.env, { BRANCH_NAME: '${{ github.head_ref || github.ref_name }}' });
+    for (const branch of ['feature/a', 'fix-$(touch${IFS}ran)']) {
+      const dir = tempDir();
+      const workspace = join(dir, 'work');
+      const r = spawnSync('bash', ['-ec', `git init -q --bare origin.git
+git init -q work && cd work && git remote add origin ../origin.git
+git -c user.email=t@example.com -c user.name=t commit -q --allow-empty -m x
+git push -q origin "HEAD:refs/heads/$BRANCH" && mkdir assets && echo 1 > assets/a.js`], { cwd: dir, encoding: 'utf8', env: { ...process.env, BRANCH: branch } });
+      assert.strictEqual(r.status, 0, r.stderr);
+      const run = runStep(step, { dir, workspace, runnerTemp: dir }, { BRANCH_NAME: branch });
+      assert.strictEqual(run.status, 0, run.log);
+      const files = spawnSync('git', ['--git-dir', join(dir, 'origin.git'), 'ls-tree', '-r', '--name-only', `refs/heads/${branch}`], { encoding: 'utf8' });
+      assert.strictEqual(files.stdout.trim(), 'assets/a.js');
+      assert.ok(!existsSync(join(workspace, 'ran')));
+    }
   });
 });

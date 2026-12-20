@@ -27,6 +27,19 @@ on:
         type: string
         default: ''
         description: "When non-empty, uploads a tiny artifact named {prefix}-{store_alias_secret} with deleted_count for matrix fan-in."
+    secrets:
+      # Callers pass the values of one store under these names. With `secrets: inherit` the
+      # per-store names (SHOPIFY_STORE_URL_<store_alias_secret>, ...) are looked up here.
+      SHOPIFY_STORE_URL:
+        required: false
+      SHOPIFY_THEME_ACCESS_TOKEN:
+        required: false
+      SHOP_CLIENT_ID:
+        required: false
+      SHOP_CLIENT_SECRET:
+        required: false
+      SHOP_ACCESS_TOKEN:
+        required: false
     outputs:
       deleted_count:
         description: "Number of deleted themes"
@@ -243,6 +256,7 @@ jobs:
             TOKEN_RC=2
           else
             CLI_TOKEN="$(resolve_shopify_cli_token)" || TOKEN_RC=$?
+            [ -z "$CLI_TOKEN" ] || echo "::add-mask::$CLI_TOKEN"
           fi
 
           if [ "$TOKEN_RC" -ne 0 ]; then

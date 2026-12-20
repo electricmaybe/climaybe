@@ -1,7 +1,7 @@
 # Prepare the theme copies for a PR preview. This workflow has no store secret.
 # - The PR checkout is data: files are read and copied, nothing in it is run.
 # - The store config (climaybe.config.json) and the look-here helper come from the base branch.
-# - The result is one artifact, preview-themes: theme.tar.gz (all stores) and, per store,
+# - The result is one artifact, preview-themes (see unique_artifact): theme.tar.gz (all stores) and, per store,
 #   <alias>/overlay.tar.gz (stores/<alias>/ JSON, highlight) and <alias>/look-here.json.
 #   reusable-publish-pr-preview-store.yml pushes it.
 # The caller sets the job permissions: contents: read, pull-requests: read.
@@ -24,7 +24,7 @@ on:
         required: false
         type: string
         default: ''
-        description: "PR head branch (staging-<alias> / live-<alias> select one store)."
+        description: "PR head branch (staging-<alias> / live-<alias> select one store when <alias> is in the config)."
       base_ref:
         required: false
         type: string
@@ -53,6 +53,11 @@ on:
         type: string
         default: ''
         description: "Store alias for store_mode: given."
+      unique_artifact:
+        required: false
+        type: string
+        default: 'false'
+        description: "'true': an artifact name of its own for this call (see the output artifact_name). Else preview-themes."
     outputs:
       theme:
         description: "'true' when theme copies are ready"
@@ -69,6 +74,9 @@ on:
       store_alias_secret:
         description: "Secret suffix of the first store"
         value: ${{ jobs.prepare.outputs.store_alias_secret }}
+      artifact_name:
+        description: "Name of the artifact with the theme copies"
+        value: ${{ jobs.prepare.outputs.artifact_name }}
 
 jobs:
   prepare:
@@ -79,12 +87,23 @@ jobs:
       preview_targets_json: ${{ steps.resolve.outputs.preview_targets_json }}
       store_alias: ${{ steps.resolve.outputs.store_alias }}
       store_alias_secret: ${{ steps.resolve.outputs.store_alias_secret }}
+      artifact_name: ${{ steps.artifact.outputs.name }}
     steps:
       # A long-lived runner keeps the work folder between jobs.
       - name: Start with an empty work folder
         run: |
           cd "$RUNNER_TEMP"
           find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
+      # Artifact names are shared by all jobs of a run.
+      - name: Name the artifact
+        id: artifact
+        env:
+          UNIQUE: ${{ inputs.unique_artifact }}
+        run: |
+          NAME=preview-themes
+          if [ "$UNIQUE" = "true" ]; then NAME="$NAME-$(node -p 'require("crypto").randomUUID()')"; fi
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
 
       - name: Check out the PR (data only)
         uses: actions/checkout@v4
@@ -187,7 +206,9 @@ jobs:
           if [ -n "${GITHUB_TOKEN:-}" ]; then
             export GIT_CONFIG_COUNT=1
             export GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader"
-            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+            BASIC="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+            echo "::add-mask::$BASIC"
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $BASIC"
             export GIT_CONFIG_VALUE_0
           fi
           REPO="$GITHUB_WORKSPACE/pr-head"
@@ -231,7 +252,10 @@ jobs:
           const stores = cfg?.stores || {};
           const keys = Object.keys(stores);
           const branchRef = process.env.HEAD_REF || process.env.BASE_REF || '';
-          const storeBranch = /^(?:staging|live)-/.test(branchRef);
+          // staging-<alias> / live-<alias>, only when <alias> is a store of the config. Any other name
+          // after the dash (staging-header-fix) is a normal branch.
+          const suffix = /^(?:staging|live)-/.test(branchRef) ? branchRef.replace(/^(?:staging|live)-/, '') : '';
+          const branchAlias = keys.includes(suffix) ? suffix : '';
 
           const aliasToSecret = (a) => a.toUpperCase().replace(/-/g, '_');
           const normalizeDomain = (v) =>
@@ -243,8 +267,8 @@ jobs:
           let aliases = [];
           if (process.env.STORE_MODE === 'given') {
             if (process.env.STORE_ALIAS) aliases = [process.env.STORE_ALIAS];
-          } else if (storeBranch && keys.length > 0) {
-            aliases = [branchRef.replace(/^(?:staging|live)-/, '')];
+          } else if (branchAlias) {
+            aliases = [branchAlias];
           } else if (keys.length > 1) {
             aliases = keys;
           } else {
@@ -410,7 +434,7 @@ jobs:
         if: steps.resolve.outputs.theme == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: preview-themes
+          name: ${{ steps.artifact.outputs.name }}
           path: ${{ runner.temp }}/preview-out/pack
           compression-level: 0
           retention-days: 1

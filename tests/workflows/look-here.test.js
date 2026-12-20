@@ -129,8 +129,26 @@ describe('look-here: path rules (text from the PR)', () => {
     '/cart/update',
     '/cart/anything',
     '/admin%3fx',
+    '/en-europe/cart/clear',
+    '/EN-Europe/cart/add?id=1',
+    '/zh-hant-tw/cart/change',
+    '/pt_br/cart/update',
+    '/fil/cart/clear',
+    '/en-europe/checkout',
+    '/en-europe/admin',
+    '/en-europe/account/logout',
+    '/customer_authentication/login',
+    '/customer_authentication/redirect?locale=en',
+    '/en-europe/customer_authentication/logout',
+    '/customer%5fauthentication/logout',
+    '/discount/CODE?redirect=/cart/clear',
+    '/discount/CODE?a=1&redirect=/products/x',
+    '/discount/CODE?%72edirect=%2Fcart%2Fclear',
+    '/discount/CODE?Redirect=/x',
+    '/discount/CODE?return_to=/x',
+    '/en-europe/discount/CODE?redirect=/x',
   ];
-  const stillAccepted = ['/cart', '/cart/', '/en/cart', '/zh-hant/pages/x', '/products/v1.5-cable', '/pages/cart-help', '/search?q=1.5', '/collections/all?page=2'];
+  const stillAccepted = ['/cart', '/cart/', '/en/cart', '/zh-hant/pages/x', '/products/v1.5-cable', '/pages/cart-help', '/search?q=1.5', '/collections/all?page=2', '/en-europe/cart', '/en-europe/products/x', '/discount/CODE', '/pages/discount?redirect=x', '/collections/checkout', '/blogs/cart/post', '/pages/admin-help'];
 
   it('checks the address the browser opens: helper and comment agree on every path', () => {
     const render = loadRenderer();
@@ -144,6 +162,19 @@ describe('look-here: path rules (text from the PR)', () => {
       assert.strictEqual(validatePath(p).ok, true, `helper: ${p}`);
       assert.strictEqual(inComment(p), true, `comment: ${p}`);
     }
+  });
+
+  it('helper and comment have the same rule set, word for word', () => {
+    const rules = (file) => {
+      const text = readFileSync(file, 'utf8');
+      const m = text.match(/^( *)\/\/ path-rules:start\n([\s\S]*?)^ *\/\/ path-rules:end$/m);
+      assert.ok(m, `path-rules markers in ${file}`);
+      assert.strictEqual(text.split('path-rules:start').length, 2);
+      return m[2].split('\n').map((l) => (l.startsWith(m[1]) ? l.slice(m[1].length) : l)).join('\n');
+    };
+    const helper = rules(HELPER);
+    assert.match(helper, /customer_authentication/);
+    assert.strictEqual(rules(join(PREVIEW_DIR, 'reusable-comment-on-pr.yml')), helper);
   });
 
   it('long text is cut before any pattern runs on it', () => {

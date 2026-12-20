@@ -934,10 +934,12 @@ jobs:
               status = 'skipped-no-failures';
             } else {
               try {
+                const basic = Buffer.from(`${env.CURSOR_API_KEY}:`).toString('base64');
+                core.setSecret(basic);
                 const res = await fetch('https://api.cursor.com/v1/agents', {
                   method: 'POST',
                   headers: {
-                    Authorization: `Basic ${Buffer.from(`${env.CURSOR_API_KEY}:`).toString('base64')}`,
+                    Authorization: `Basic ${basic}`,
                     'Content-Type': 'application/json',
                   },
                   body: JSON.stringify({

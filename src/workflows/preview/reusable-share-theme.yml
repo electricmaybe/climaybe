@@ -38,6 +38,8 @@ jobs:
       helper_sha: ${{ github.event.pull_request.base.sha || github.sha }}
       store_mode: given
       store_alias: ${{ inputs.store_alias }}
+      # Two calls in one run each have their own theme copy.
+      unique_artifact: 'true'
 
   share:
     needs: [prepare]
@@ -92,7 +94,7 @@ jobs:
       - name: Download the prepared theme copy
         uses: actions/download-artifact@v4
         with:
-          name: preview-themes
+          name: ${{ needs.prepare.outputs.artifact_name }}
           path: ${{ runner.temp }}/preview-in
 
       # Regular files only, also when the copy arrives: the archives are listed before they are
