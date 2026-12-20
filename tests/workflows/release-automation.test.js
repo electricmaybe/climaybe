@@ -32,6 +32,15 @@ function git(cwd, ...args) {
   return r.stdout.trim();
 }
 
+/** One job of a workflow, as text. */
+function job(yml, name) {
+  const lines = yml.split('\n');
+  const start = lines.indexOf(`  ${name}:`);
+  assert.ok(start > 0, `job ${name} not found`);
+  const end = lines.findIndex((l, i) => i > start && /^ {2}\w[\w-]*:$/.test(l));
+  return lines.slice(start, end < 0 ? undefined : end).join('\n');
+}
+
 /** Steps of a workflow that have a `run: |` body, in file order. */
 function runSteps(yml) {
   const lines = yml.split('\n');
@@ -88,11 +97,29 @@ describe('release automation steps', () => {
     // No real waiting between push attempts.
     writeFileSync(join(bin, 'sleep'), '#!/bin/sh\nexit 0\n');
     chmodSync(join(bin, 'sleep'), 0o755);
+    // Same arguments as the real one, but a tar file: `zip` is not installed everywhere.
+    writeFileSync(join(bin, 'zip'), '#!/bin/sh\nshift\nout=$1\nshift\nexec tar -cf "$out" "$@"\n');
+    chmodSync(join(bin, 'zip'), 0o755);
+    // The few gh calls of create-release.yml, answered from the bare origin and a list of released tags.
+    writeFileSync(join(bin, 'gh'), `#!/bin/sh
+[ "$2" = --paginate ] && { shift; set -- api "$2"; }
+case "$1 $2" in
+  "api "*/commits/*) git --git-dir="$FAKE_ORIGIN" log -1 --format=%s "\${2##*/}" ;;
+  "api "*/compare/*...main) RANGE=\${2##*/}; git --git-dir="$FAKE_ORIGIN" log --reverse --format=%s "\${RANGE%...main}..main" ;;
+  "api "*/git/matching-refs/tags/v) git --git-dir="$FAKE_ORIGIN" for-each-ref --format='%(refname)' 'refs/tags/v*' ;;
+  "api "*/releases/tags/*) grep -Fxq "\${2##*/}" "$FAKE_RELEASES" ;;
+  "release view") grep -Fxq "$3" "$FAKE_RELEASES" ;;
+  "release list") cat "$FAKE_RELEASES" ;;
+  "release edit") echo "$3 $4" >> "$FAKE_RELEASES.edits" ;;
+  *) echo "unexpected gh call: $*" >&2; exit 2 ;;
+esac
+`);
+    chmodSync(join(bin, 'gh'), 0o755);
   });
   after(() => rmSync(tmp, { recursive: true, force: true }));
 
   /** Run steps like the runner does: no `shell:` means `bash -e {0}`. Stops at the first failure. */
-  function runJob(cwd, steps, { context = {}, env = {} } = {}) {
+  function runJob(cwd, steps, { context = {}, env = {}, path = '' } = {}) {
     const ctx = { ...context };
     const fill = (text) =>
       text.replace(/\$\{\{\s*([\w.]+)\s*\}\}/g, (_, key) => ctx[key] ?? '');
@@ -112,7 +139,7 @@ describe('release automation steps', () => {
       const r = spawnSync('bash', ['-e', script], {
         cwd,
         encoding: 'utf-8',
-        env: { ...ENV, ...env, ...stepEnv, GITHUB_OUTPUT: out, PATH: `${bin}${delimiter}${process.env.PATH}` },
+        env: { ...ENV, ...env, ...stepEnv, GITHUB_OUTPUT: out, PATH: [path, bin, process.env.PATH].filter(Boolean).join(delimiter) },
       });
       log += `--- ${step.name}\n${r.stdout}${r.stderr}`;
       for (const [k, v] of Object.entries(outputs(out))) ctx[`steps.${step.id}.outputs.${k}`] = v;
@@ -131,11 +158,16 @@ describe('release automation steps', () => {
     mkdirSync(join(seed, 'config'), { recursive: true });
     mkdirSync(join(seed, '.github', 'workflows'), { recursive: true });
     git(root, 'init', '-q', '--bare', '-b', 'main', origin);
+    writeFileSync(join(root, 'releases'), '');
     git(seed, 'init', '-q', '-b', 'main');
     git(seed, 'remote', 'add', 'origin', origin);
     writeFileSync(join(seed, 'config', 'settings_schema.json'), schema('3.1.4'));
     writeFileSync(join(seed, 'package.json'), '{\n  "name": "theme",\n  "version": "3.1.4"\n}\n');
     writeFileSync(join(seed, '.github', 'workflows', 'ci.yml'), 'name: CI\n');
+    for (const dir of ['assets', 'layout', 'locales', 'sections', 'snippets', 'templates']) {
+      mkdirSync(join(seed, dir));
+      writeFileSync(join(seed, dir, 'first.txt'), 'first\n');
+    }
     const r = { root, seed, origin };
     commit(r, 'feat: first version');
     if (tag === 'annotated') git(seed, 'tag', '-a', 'v3.1.4', '-m', 'Release v3.1.4');
@@ -157,6 +189,10 @@ describe('release automation steps', () => {
   function mergeStaging(r, files = { 'section.liquid': `${n}` }, subject = 'feat: new section') {
     git(r.seed, 'checkout', '-q', '-B', 'staging');
     commit(r, subject, files);
+    return mergeStagingAsIs(r);
+  }
+
+  function mergeStagingAsIs(r) {
     git(r.seed, 'checkout', '-q', 'main');
     git(r.seed, 'merge', '-q', '--no-ff', 'staging', '-m', 'Merge pull request #12 from example/staging');
     git(r.seed, 'push', '-q', 'origin', 'main');
@@ -185,25 +221,53 @@ describe('release automation steps', () => {
   }
 
   /** Run every step of the version-bump job for a run whose GITHUB_SHA is `sha`. */
-  function versionBump(r, sha, { type = 'minor', changelog = '- a change', version = '' } = {}) {
+  function versionBump(r, sha, { type = 'minor', changelog = '- a change', version = '', path = '' } = {}) {
     return runJob(checkout(r, 'refs/heads/main', sha), runSteps(BUMP_YML), {
+      path,
       context: { 'inputs.bump_type': type, 'inputs.version': version, 'inputs.changelog': changelog },
     });
   }
 
-  /** Run resolve + notes of Create Release and return tag, notes and status. */
-  function createRelease(r, event, tag) {
-    const sha = git(r.origin, 'rev-parse', event === 'push' ? `${tag}^{commit}` : 'main');
-    const work = checkout(r, event === 'push' ? `refs/tags/${tag}` : 'refs/heads/main', sha);
-    const steps = runSteps(RELEASE_YML).filter((s) =>
-      ['Resolve release tag', 'Generate release notes from commits'].includes(s.name));
-    assert.strictEqual(steps.length, 2);
-    const res = runJob(work, steps, {
-      context: { 'github.event_name': event },
-      env: { GITHUB_REF: event === 'push' ? `refs/tags/${tag}` : 'refs/heads/main' },
-    });
-    const file = res.ctx['steps.notes.outputs.notes_file'];
-    return { ...res, tag: res.ctx['steps.tag.outputs.tag_name'], notes: file ? readFileSync(join(work, file), 'utf-8') : '' };
+  /**
+   * Run Create Release: the gate, then the build job.
+   * `runSha` and `workflow` describe the run that triggered it (workflow_run only).
+   */
+  function createRelease(r, event, tag, { runSha = mainSha(r), workflow = 'Post-Merge Tag' } = {}) {
+    const ref = event === 'push' ? `refs/tags/${tag}` : 'refs/heads/main';
+    const sha = git(r.origin, 'rev-parse', `${ref}^{commit}`);
+    const releases = join(r.root, 'releases');
+    const options = {
+      context: {
+        'github.event_name': event,
+        'github.repository': 'example/theme',
+        'github.event.workflow_run.name': workflow,
+        'github.event.workflow_run.head_sha': runSha,
+      },
+      env: { GITHUB_EVENT_NAME: event, GITHUB_REF: ref, FAKE_ORIGIN: r.origin, FAKE_RELEASES: releases },
+    };
+    const gate = runJob(checkout(r, ref, sha), runSteps(job(RELEASE_YML, 'gate')), options);
+    if (gate.status !== 0 || gate.ctx['steps.gate.outputs.proceed'] !== 'true') return { ...gate, tag: '', notes: '' };
+
+    const build = job(RELEASE_YML, 'build');
+    const work = checkout(r, ref, sha);
+    // Creating the release is an action, not a script; take it as done before the steps after it.
+    const at = build.indexOf('      - name: Create Release\n');
+    const res = runJob(work, runSteps(build.slice(0, at)), options);
+    const exists = res.ctx['steps.release_check.outputs.release_exists'] === 'true';
+    if (res.status !== 0 || exists) return { ...res, log: gate.log + res.log, tag: '', notes: '' };
+    const released = res.ctx['steps.tag.outputs.tag_name'];
+    writeFileSync(releases, `${readFileSync(releases, 'utf-8')}${released}\n`);
+    const end = runJob(work, runSteps(build.slice(at)), { ...options, context: res.ctx });
+    return {
+      ...end,
+      log: gate.log + res.log + end.log,
+      tag: released,
+      notes: readFileSync(join(work, res.ctx['steps.notes.outputs.notes_file']), 'utf-8'),
+      archived: (file) => {
+        const out = spawnSync('tar', ['-xOf', join(work, 'release.zip'), `./${file}`], { encoding: 'utf-8' });
+        return out.status === 0 ? out.stdout : null;
+      },
+    };
   }
 
   /** Make origin refuse tag updates; `times` limits it to the first attempts. */
@@ -219,6 +283,40 @@ exit 1
 `);
     chmodSync(hook, 0o755);
     return { allow: () => rmSync(hook), count: () => readFileSync(count, 'utf-8').split('x').length - 1 };
+  }
+
+  /**
+   * Move origin's main right before the first push of a job, so after its fetch.
+   * Returns the PATH entry for runJob. `sha` must already exist on origin.
+   */
+  function moveMainBeforePush(r, sha) {
+    const dir = join(r.root, 'git-wrapper');
+    mkdirSync(dir);
+    const real = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf-8' }).stdout.trim();
+    writeFileSync(join(dir, 'git'), `#!/bin/sh
+if [ "$1" = push ] && [ ! -e "${dir}/moved" ]; then
+  touch "${dir}/moved"
+  "${real}" --git-dir="${r.origin}" update-ref refs/heads/main ${sha}
+fi
+exec "${real}" "$@"
+`);
+    chmodSync(join(dir, 'git'), 0o755);
+    return dir;
+  }
+
+  /** Put origin's main back to `sha`; the commits after it stay available as branch `later`. */
+  function rewindMain(r, sha) {
+    git(r.origin, 'update-ref', 'refs/heads/later', 'main');
+    git(r.origin, 'update-ref', 'refs/heads/main', sha);
+  }
+
+  /** Tag something that shares no history with main. */
+  function unrelatedTag(r, name) {
+    git(r.seed, 'checkout', '-q', '--orphan', 'other');
+    git(r.seed, 'commit', '-q', '--allow-empty', '-m', 'unrelated');
+    git(r.seed, 'tag', name);
+    git(r.seed, 'push', '-q', 'origin', name);
+    git(r.seed, 'checkout', '-q', 'main');
   }
 
   const mainSha = (r) => git(r.origin, 'rev-parse', 'main');
@@ -251,8 +349,8 @@ exit 1
     it('does the same when the merge adds and changes workflow files', () => {
       const r = repo();
       const merge = mergeStaging(r, { '.github/workflows/new.yml': 'name: New\n', '.github/workflows/ci.yml': 'name: CI 2\n' });
-      // GitHub's documented rule for the built-in token: a ref may not bring
-      // workflow files that no branch tip has. Enforce it on origin.
+      // A refusal described in a public report, not a documented rule: a ref may
+      // not bring workflow files that no branch tip has. Enforce it on origin.
       const hook = join(r.origin, 'hooks', 'update');
       writeFileSync(hook, `#!/bin/sh
 for b in $(git for-each-ref --format='%(refname)' refs/heads); do
@@ -326,7 +424,7 @@ exit 1
       assert.strictEqual(mainSha(r), later);
     });
 
-    it('half-done release with later workflow changes on main: tags the tip, which GitHub accepts', () => {
+    it('half-done release with later workflow changes on main: tags the tip', () => {
       const r = repo();
       const { merge } = halfDone(r);
       const tip = commit(r, 'ci: update workflows', { '.github/workflows/ci.yml': 'name: CI 3\n' });
@@ -334,6 +432,10 @@ exit 1
       assert.strictEqual(res.status, 0, res.log);
       assert.strictEqual(git(r.origin, 'rev-parse', 'v3.2.0^{commit}'), tip);
       assert.strictEqual(versionAt(r, 'v3.2.0'), '3.2.0');
+      // That tag is not on the version commit, but a re-run must still take it as complete.
+      const again = versionBump(r, merge);
+      assert.strictEqual(again.status, 0, again.log);
+      assert.strictEqual(mainSha(r), tip);
     });
 
     it('re-run of a finished release changes nothing', () => {
@@ -369,11 +471,7 @@ exit 1
 
     it('refuses before pushing when the version tag already exists somewhere else', () => {
       const r = repo();
-      git(r.seed, 'checkout', '-q', '--orphan', 'other');
-      git(r.seed, 'commit', '-q', '-m', 'unrelated');
-      git(r.seed, 'tag', 'v3.2.0');
-      git(r.seed, 'push', '-q', 'origin', 'v3.2.0');
-      git(r.seed, 'checkout', '-q', 'main');
+      unrelatedTag(r, 'v3.2.0');
       const merge = mergeStaging(r);
       assert.notStrictEqual(versionBump(r, merge).status, 0);
       assert.strictEqual(mainSha(r), merge);
@@ -407,7 +505,154 @@ exit 1
     });
   });
 
+  describe('version bump while main moves', () => {
+    it('a staging merge during the nightly run stays a minor release', () => {
+      const r = repo();
+      const start = commit(r, 'fix: hotfix');
+      const merge = mergeStaging(r);
+      const nightly = versionBump(r, start, { type: 'patch' });
+      assert.strictEqual(nightly.status, 0, nightly.log);
+      assert.strictEqual(mainSha(r), merge, 'the nightly run must leave the merge alone');
+      assert.deepStrictEqual(tags(r), ['v3.1.4']);
+      const res = versionBump(r, merge);
+      assert.strictEqual(res.status, 0, res.log);
+      assert.deepStrictEqual(tags(r), ['v3.1.4', 'v3.2.0']);
+    });
+
+    it('the same when staging is merged between the fetch and the push of the nightly run', () => {
+      const r = repo();
+      const start = commit(r, 'fix: hotfix');
+      const merge = mergeStaging(r);
+      rewindMain(r, start);
+      const nightly = versionBump(r, start, { type: 'patch', path: moveMainBeforePush(r, merge) });
+      assert.strictEqual(nightly.status, 0, nightly.log);
+      assert.strictEqual(mainSha(r), merge);
+      assert.deepStrictEqual(tags(r), ['v3.1.4']);
+      assert.strictEqual(versionBump(r, merge).status, 0);
+      assert.deepStrictEqual(tags(r), ['v3.1.4', 'v3.2.0']);
+    });
+
+    it('a nightly run that starts on the staging merge does not replace its minor release', () => {
+      const r = repo();
+      const merge = mergeStaging(r);
+      assert.strictEqual(versionBump(r, merge, { type: 'patch' }).status, 0);
+      const res = versionBump(r, merge);
+      assert.strictEqual(res.status, 0, res.log);
+      assert.deepStrictEqual(tags(r), ['v3.1.4', 'v3.1.5', 'v3.2.0']);
+      assert.strictEqual(versionAt(r, 'main'), '3.2.0');
+      assert.strictEqual(createRelease(r, 'workflow_run', '', { runSha: merge }).tag, 'v3.2.0');
+    });
+
+    it('fetches again for the next attempt when main moves after the fetch', () => {
+      const r = repo();
+      const merge = mergeStaging(r);
+      const later = commit(r, 'fix: later hotfix');
+      rewindMain(r, merge);
+      const res = versionBump(r, merge, { path: moveMainBeforePush(r, later) });
+      assert.strictEqual(res.status, 0, res.log);
+      assert.deepStrictEqual(tags(r), ['v3.1.4', 'v3.2.0']);
+      assert.strictEqual(git(r.origin, 'rev-parse', 'main^'), later);
+      assert.strictEqual(git(r.origin, 'rev-parse', 'v3.2.0^{commit}'), mainSha(r));
+      assert.strictEqual(bumps(r).length, 1);
+    });
+  });
+
+  describe('version bump and existing history', () => {
+    it('ignores a version commit from before the current release tag', () => {
+      const r = repo({ tag: 'none' });
+      commit(r, 'chore(release): bump version to v8.0.0');
+      commit(r, 'feat: start of this theme');
+      git(r.seed, 'tag', '-a', 'v3.1.5', '-m', 'Release v3.1.5');
+      git(r.seed, 'push', '-q', 'origin', 'v3.1.5');
+      const res = versionBump(r, mergeStaging(r));
+      assert.strictEqual(res.status, 0, res.log);
+      assert.deepStrictEqual(tags(r), ['v3.1.5', 'v3.2.0']);
+    });
+
+    it('ignores a version commit that came in through the merged branch', () => {
+      const r = repo();
+      git(r.seed, 'checkout', '-q', '-B', 'staging');
+      commit(r, 'chore(release): bump version to v8.0.0');
+      git(r.seed, 'checkout', '-q', 'main');
+      const res = versionBump(r, mergeStagingAsIs(r));
+      assert.strictEqual(res.status, 0, res.log);
+      assert.deepStrictEqual(tags(r), ['v3.1.4', 'v3.2.0']);
+    });
+
+    it('fails when the tag of the version commit points to an unrelated commit', () => {
+      const r = repo();
+      const { merge, bump } = halfDone(r);
+      unrelatedTag(r, 'v3.2.0');
+      const res = versionBump(r, merge);
+      assert.notStrictEqual(res.status, 0, res.log);
+      assert.match(res.log, /::error::Tag v3\.2\.0 points to [0-9a-f]{40}, but its version commit is/);
+      assert.ok(res.log.includes(bump));
+      assert.strictEqual(mainSha(r), bump);
+    });
+
+    it('fails when the tag of the version commit is on another commit of main', () => {
+      const r = repo();
+      const { merge } = halfDone(r);
+      commit(r, 'fix: later hotfix');
+      git(r.seed, 'tag', 'v3.2.0');
+      git(r.seed, 'push', '-q', 'origin', 'v3.2.0');
+      assert.notStrictEqual(versionBump(r, merge).status, 0);
+    });
+
+    it('a re-run with an explicit version finds its own version commit', () => {
+      const r = repo();
+      const merge = mergeStaging(r);
+      assert.strictEqual(versionBump(r, merge, { version: '4.0' }).status, 0);
+      const done = mainSha(r);
+      const res = versionBump(r, merge, { version: '4.0' });
+      assert.strictEqual(res.status, 0, res.log);
+      assert.strictEqual(mainSha(r), done);
+    });
+
+    it('calls the workflow-file refusal a possible cause from a public report', () => {
+      assert.doesNotMatch(BUMP_YML, /built-in token may not/);
+      assert.match(BUMP_YML, /not a documented rule: one public report[\s\S]{0,250}possible cause/);
+    });
+  });
+
   describe('create release', () => {
+    it('releases the tag that a re-run completed, not a newer one', () => {
+      const r = repo();
+      const { merge } = halfDone(r);
+      const next = mergeStaging(r, { 'sections/next.txt': 'next\n' }, 'feat: next section');
+      assert.strictEqual(versionBump(r, next).status, 0);
+      assert.strictEqual(createRelease(r, 'workflow_run', '', { runSha: next }).tag, 'v3.3.0');
+      assert.strictEqual(versionBump(r, merge).status, 0);
+      assert.deepStrictEqual(tags(r), ['v3.1.4', 'v3.2.0', 'v3.3.0']);
+      const rel = createRelease(r, 'workflow_run', '', { runSha: merge });
+      assert.strictEqual(rel.status, 0, rel.log);
+      assert.strictEqual(rel.tag, 'v3.2.0');
+      assert.strictEqual(rel.archived('sections/next.txt'), null);
+      assert.strictEqual(readFileSync(join(r.root, 'releases.edits'), 'utf-8'), 'v3.3.0 --latest\n');
+    });
+
+    it('builds the archive from the tag, not from the tip of main', () => {
+      const r = repo();
+      const merge = mergeStaging(r, { 'sections/new.txt': 'released\n' });
+      assert.strictEqual(versionBump(r, merge).status, 0);
+      git(r.seed, 'pull', '-q', '--ff-only', 'origin', 'main');
+      commit(r, 'fix: after the release', { 'sections/new.txt': 'later\n' });
+      const rel = createRelease(r, 'workflow_run', '', { runSha: merge });
+      assert.strictEqual(rel.status, 0, rel.log);
+      assert.strictEqual(rel.tag, 'v3.2.0');
+      assert.strictEqual(rel.archived('sections/new.txt'), 'released\n');
+    });
+
+    it('does nothing when the tag already has a release', () => {
+      const r = repo();
+      const merge = mergeStaging(r);
+      assert.strictEqual(versionBump(r, merge).status, 0);
+      assert.strictEqual(createRelease(r, 'workflow_run', '', { runSha: merge }).tag, 'v3.2.0');
+      const again = createRelease(r, 'workflow_run', '', { runSha: merge });
+      assert.strictEqual(again.status, 0, again.log);
+      assert.strictEqual(again.tag, '');
+    });
+
     /** Tag the tip of main as v3.2.0 with the given commits since v3.1.4. */
     function release(kind, subjects) {
       const r = repo();

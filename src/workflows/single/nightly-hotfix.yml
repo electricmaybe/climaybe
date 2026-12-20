@@ -6,6 +6,8 @@
 # Collects commits since latest tag (excluding release bumps and store-sync noise),
 # generates AI changelog, and creates a patch version tag.
 # Hotfix / non-staging merges are tagged here only (not at commit time).
+# Releases only the commit the run started on. If main moves meanwhile, version-bump.yml makes no
+# patch, so a staging merge that lands during the run stays a minor release (Post-Merge Tag).
 
 name: Nightly Hotfix Tag
 

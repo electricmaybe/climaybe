@@ -13,8 +13,9 @@ permissions:
   contents: write
 
 jobs:
-  # Early-exit gate: API calls only (no checkout). Skips the build when the
-  # target tag already has a GitHub release (e.g. a weekly hotfix run that tagged nothing).
+  # Early-exit gate: API calls only (no checkout). Skips the build when every tag this
+  # run could be for already has a GitHub release (e.g. a weekly hotfix run that tagged
+  # nothing). The build job then picks the exact tag from the history.
   gate:
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
@@ -26,22 +27,38 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           if [ "$GITHUB_EVENT_NAME" = "push" ]; then
-            TAG_NAME="${GITHUB_REF#refs/tags/}"
+            CANDIDATES="${GITHUB_REF#refs/tags/}"
           else
-            TAG_NAME=$(gh api "repos/$REPO/git/matching-refs/tags/v" --jq '.[].ref' 2>/dev/null \
+            # Versions committed on or after the commit the tagging run started on. Not only the
+            # highest tag: a re-run can complete an older release.
+            SUBJECTS=$(gh api "repos/$REPO/commits/$RUN_SHA" --jq '.commit.message | split("\n")[0]' 2>/dev/null \
+              && gh api --paginate "repos/$REPO/compare/${RUN_SHA}...main" --jq '.commits[].commit.message | split("\n")[0]' 2>/dev/null) || {
+              echo "Could not read the commits of the tagging run; leaving the check to the build job."
+              echo "proceed=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            }
+            CANDIDATES=$(printf '%s\n' "$SUBJECTS" \
+              | sed -nE 's/^chore\(release\): bump version to (v[0-9]+\.[0-9]+\.[0-9]+)$/\1/p' | sort -Vu)
+          fi
+          if [ -z "$CANDIDATES" ]; then
+            # That run released nothing; the highest tag may still need its release.
+            CANDIDATES=$(gh api "repos/$REPO/git/matching-refs/tags/v" --jq '.[].ref' 2>/dev/null \
               | sed 's#^refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+(\.[0-9]+)?$' | sort -V | tail -1 || true)
           fi
-          if [ -z "$TAG_NAME" ]; then
-            echo "No version tag found; skipping."
-            echo "proceed=false" >> "$GITHUB_OUTPUT"
-          elif gh api "repos/$REPO/releases/tags/$TAG_NAME" --silent 2>/dev/null; then
-            echo "Release for $TAG_NAME already exists; skipping."
-            echo "proceed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "proceed=true" >> "$GITHUB_OUTPUT"
-          fi
+          PROCEED=false
+          for TAG_NAME in $CANDIDATES; do
+            if gh api "repos/$REPO/releases/tags/$TAG_NAME" --silent 2>/dev/null; then
+              echo "Release for $TAG_NAME already exists."
+            else
+              echo "No release for $TAG_NAME yet."
+              PROCEED=true
+            fi
+          done
+          [ -n "$CANDIDATES" ] || echo "No version tag found; skipping."
+          echo "proceed=$PROCEED" >> "$GITHUB_OUTPUT"
 
   build:
     needs: gate
@@ -54,15 +71,35 @@ jobs:
 
       - name: Resolve release tag
         id: tag
+        env:
+          RUN_WORKFLOW: ${{ github.event.workflow_run.name }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           if [ "${{ github.event_name }}" = "push" ]; then
             TAG_NAME="${GITHUB_REF#refs/tags/}"
           else
             # --force: a local tag may differ from origin (see "Generate release notes").
             git fetch --tags --force origin
-            TAG_NAME=$(git tag --merged HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
-            if [ -z "$TAG_NAME" ]; then
-              TAG_NAME=$(git tag --merged HEAD | grep -E '^v[0-9]+\.[0-9]+$' | sort -V | tail -1)
+
+            # The tag of the run that triggered this one. Same rule as version-bump.yml: the first
+            # version commit on or after the commit that run started on (after a staging merge: vX.Y.0).
+            PATTERN='v[0-9]+\.[0-9]+\.[0-9]+'
+            if [ "$RUN_WORKFLOW" = "Post-Merge Tag" ]; then
+              PATTERN='v[0-9]+\.[0-9]+\.0'
+            fi
+            TAG_NAME=$( { git log -1 --format=%s "$RUN_SHA"; git log --first-parent --reverse --format=%s "$RUN_SHA..HEAD"; } \
+              | sed -nE "s/^chore\(release\): bump version to (${PATTERN})\$/\1/p" | sed -n 1p)
+            if [ -n "$TAG_NAME" ]; then
+              if ! git rev-parse -q --verify "refs/tags/$TAG_NAME" >/dev/null; then
+                echo "$TAG_NAME has a version commit but no tag."
+                TAG_NAME=""
+              fi
+            else
+              # That run released nothing; the highest tag may still need its release.
+              TAG_NAME=$(git tag --merged HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+              if [ -z "$TAG_NAME" ]; then
+                TAG_NAME=$(git tag --merged HEAD | grep -E '^v[0-9]+\.[0-9]+$' | sort -V | tail -1)
+              fi
             fi
           fi
 
@@ -92,6 +129,12 @@ jobs:
           else
             echo "release_exists=false" >> $GITHUB_OUTPUT
           fi
+
+      # After a tagging workflow the checkout is the tip of main, which may have later commits.
+      - name: Check out the release tag
+        if: steps.release_check.outputs.release_exists != 'true'
+        run: |
+          git checkout -q --force --detach "refs/tags/${{ steps.tag.outputs.tag_name }}"
 
       - name: Create release archive
         if: steps.release_check.outputs.release_exists != 'true'
@@ -259,3 +302,17 @@ jobs:
           body_path: ${{ steps.notes.outputs.notes_file }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # GitHub marks every new release as "Latest", also one that completes an older version.
+      - name: Keep the highest version marked as latest
+        if: steps.release_check.outputs.release_exists != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ steps.tag.outputs.tag_name }}
+        run: |
+          HIGHEST=$(gh release list --limit 100 --exclude-drafts --exclude-pre-releases --json tagName --jq '.[].tagName' \
+            | grep -E '^v[0-9]+\.[0-9]+(\.[0-9]+)?$' | sort -V | tail -1)
+          if [ -n "$HIGHEST" ] && [ "$HIGHEST" != "$TAG_NAME" ]; then
+            gh release edit "$HIGHEST" --latest || echo "::warning::Could not mark $HIGHEST as the latest release."
+          fi

@@ -7,10 +7,14 @@
 ## Release tagging and Create Release are safe to re-run (EM-4370)
 
 - `version-bump.yml` pushes the version commit and its tag with one `git push --atomic` (up to 3 attempts). If the tag is refused, main does not get the version commit either. Before, these were two pushes, so a refused tag left a version commit without a tag.
-- A re-run starts from the current tip of the branch. If this run's version commit is already on main without its tag, only the tag is added (no second bump). If the release is already complete, nothing changes. A new release never goes below an older version commit whose tag is missing.
+- A re-run starts from the current tip of the branch. If this run's version commit is already on main without its tag, only the tag is added (no second bump). If the release is already complete, nothing changes. A new release never goes below a version commit made after the current release tag whose own tag is missing. Older or merged-in version commits (e.g. inherited from another theme) are ignored.
+- Each of the 3 attempts fetches and decides again, so a commit that reaches main meanwhile no longer makes every attempt fail.
+- The nightly hotfix run releases only the commit it started on. If main has moved, it makes no patch and shows a warning: a staging merge is released as a minor by Post-Merge Tag, other commits by the next hotfix run (or one started by hand).
+- If the version commit exists but its tag points to another commit, the job fails and names both commits. Before, it ended green.
 - The bump always makes a version commit, even when the files already contain the version, because a re-run uses that commit to see what was released. If the version tag already exists somewhere else, the job fails before it pushes.
 - `create-release.yml` and `version-bump.yml` fetch tags with `--force`. On a tag event, `actions/checkout@v4` replaces an annotated tag locally with the commit, and a plain `git fetch --tags` then stops with `would clobber existing tag`.
 - `create-release.yml` no longer stops without a message when no commit subject is conventional, or when every commit is filtered out as noise. "Changes since" now uses the previous tag contained in the release, never a newer one.
+- After a tagging workflow, `create-release.yml` releases the tag of exactly that run, found from the commit the run started on, not the highest tag. So a v3.2.0 completed after v3.3.0 gets its release, and v3.3.0 stays marked as latest. The archive is built from the tag, not from the tip of main.
 - No new secret or permission. A repository gets this with `climaybe update`. GitHub re-runs a workflow with the files of its original commit, so runs from before the update keep the old behaviour.
 - Covered by `tests/workflows/release-automation.test.js` (runs the real steps against throwaway git repositories).
 
