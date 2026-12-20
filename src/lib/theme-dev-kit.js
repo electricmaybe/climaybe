@@ -1,7 +1,42 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { readPkg, writePkg, writeClimaybeConfig } from './config.js';
+import pc from 'picocolors';
+import { readConfig, readPkg, writePkg, writeClimaybeConfig } from './config.js';
 import { getLatestTagVersion } from './git.js';
+
+const DEFAULT_PORT = 9295;
+const LIGHTHOUSERC_FILE = '.lighthouserc.js';
+
+// .lighthouserc.js as releases up to 3.20.4 wrote it. Kept only so an unchanged
+// copy can be told apart from one that was edited by hand.
+const LEGACY_LIGHTHOUSERC = `module.exports = {
+  ci: {
+    collect: {
+      url: ['http://localhost:9292'],
+      startServerCommand: 'shopify theme serve',
+      startServerReadyPattern: 'Preview your theme',
+      startServerReadyTimeout: 60000,
+      settings: {
+        chromeFlags: '--no-sandbox --disable-dev-shm-usage',
+      },
+    },
+    assert: {
+      assertions: {
+        'categories:performance': ['warn', { minScore: 0.9 }],
+        'categories:accessibility': ['warn', { minScore: 0.9 }],
+        'categories:best-practices': ['warn', { minScore: 0.9 }],
+        'categories:seo': ['warn', { minScore: 0.9 }],
+      },
+    },
+    upload: {
+      target: 'temporary-public-storage',
+    },
+  },
+};
+`;
+
+// The first dev kit release had no `settings` block.
+const LEGACY_LIGHTHOUSERC_V1 = LEGACY_LIGHTHOUSERC.replace(/      settings: \{\n.*\n      \},\n/, '');
 
 const DEV_KIT_FILES = {
   '.theme-check.yml': `root: .
@@ -43,11 +78,15 @@ yarn.lock
   "plugins": ["@shopify/prettier-plugin-liquid"]
 }
 `,
-  '.lighthouserc.js': `module.exports = {
+  [LIGHTHOUSERC_FILE]: `// Local Lighthouse run: \`lhci autorun\` starts the theme dev server and audits it.
+// Not used in CI: lighthouse.yml removes it so the Lighthouse CI action's own config is loaded.
+const { port = 9295, default_store: store } = require('./climaybe.config.json');
+
+module.exports = {
   ci: {
     collect: {
-      url: ['http://localhost:9292'],
-      startServerCommand: 'shopify theme serve',
+      url: [\`http://localhost:\${port}\`],
+      startServerCommand: \`shopify theme dev --port=\${port}\${store ? \` --store=\${store}\` : ''}\`,
       startServerReadyPattern: 'Preview your theme',
       startServerReadyTimeout: 60000,
       settings: {
@@ -166,10 +205,25 @@ function mergePackageJson({ packageName = 'shopify-theme', cwd = process.cwd() }
   writePkg(pkg, cwd);
 }
 
+/**
+ * True when .lighthouserc.js exists and is not a version climaybe generated.
+ * Such a file is never overwritten. Line endings and trailing blank lines are ignored.
+ */
+function hasCustomLighthouserc(cwd) {
+  const path = join(cwd, LIGHTHOUSERC_FILE);
+  if (!existsSync(path)) return false;
+  const normalize = (text) => text.replace(/\r\n/g, '\n').trimEnd();
+  const current = normalize(readFileSync(path, 'utf-8'));
+  const generated = [DEV_KIT_FILES[LIGHTHOUSERC_FILE], LEGACY_LIGHTHOUSERC, LEGACY_LIGHTHOUSERC_V1];
+  return !generated.some((text) => normalize(text) === current);
+}
+
+/** Existing dev kit files that scaffoldThemeDevKit() will replace. */
 export function getDevKitExistingFiles({ includeVSCodeTasks = true, cwd = process.cwd() } = {}) {
   const paths = Object.keys(DEV_KIT_FILES);
   if (includeVSCodeTasks) paths.push(VSCODE_TASKS_FILE);
-  return paths.filter((p) => existsSync(join(cwd, p)));
+  const keepLighthouserc = hasCustomLighthouserc(cwd);
+  return paths.filter((p) => existsSync(join(cwd, p)) && !(p === LIGHTHOUSERC_FILE && keepLighthouserc));
 }
 
 export function scaffoldThemeDevKit({
@@ -178,7 +232,13 @@ export function scaffoldThemeDevKit({
   packageName = 'shopify-theme',
   cwd = process.cwd(),
 } = {}) {
+  const keepLighthouserc = hasCustomLighthouserc(cwd);
+  if (keepLighthouserc) {
+    console.log(pc.yellow(`  Kept ${LIGHTHOUSERC_FILE}: it was changed by hand, so it was not updated.`));
+    console.log(pc.dim('  The Lighthouse CI workflow ignores it. For the current default, delete it and run "climaybe update".'));
+  }
   for (const [rel, content] of Object.entries(DEV_KIT_FILES)) {
+    if (rel === LIGHTHOUSERC_FILE && keepLighthouserc) continue;
     const dest = join(cwd, rel);
     ensureParent(dest);
     writeFileSync(dest, content, 'utf-8');
@@ -195,7 +255,7 @@ export function scaffoldThemeDevKit({
   // We intentionally keep package.json changes minimal (no script injection).
   writeClimaybeConfig(
     {
-      port: 9295,
+      port: readConfig(cwd)?.port ?? DEFAULT_PORT,
       default_store: defaultStoreDomain || undefined,
       dev_kit: true,
       vscode_tasks: includeVSCodeTasks,

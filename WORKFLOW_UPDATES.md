@@ -4,6 +4,14 @@
 
 ---
 
+## Lighthouse gate: use the action's own config (EM-4369)
+
+- `shopify/lighthouse-ci-action@v1` writes `lighthouserc.yml` with the store preview URLs and runs a bare `lhci autorun`. lhci loads the first config name it finds, and the dev kit's `.lighthouserc.js` comes before `lighthouserc.yml`, so the gate audited a local server and never measured a score.
+- `lighthouse.yml` now removes every `.lighthouserc.*` and `lighthouserc.*` from the runner workspace right before the action. Nothing in the repository is deleted. Thresholds are unchanged (performance 0.9, accessibility 0.9).
+- The dev kit's `.lighthouserc.js` is for local runs only. It now starts `shopify theme dev` and reads `port` and `default_store` from `climaybe.config.json`.
+- Existing repositories get both with `climaybe update`. An unchanged generated `.lighthouserc.js` is replaced; one changed by hand is kept and reported, and the gate works either way. `update` also no longer resets a custom `port` to 9295.
+- Covered by `tests/lib/lighthouse-config.test.js`, which runs the generated step and lhci's own config lookup in a temporary folder.
+
 ## Linear status sync writes as the OpenBot app (EM-4534)
 
 - `linear-status-sync.yml` accepts two new optional secrets: `LINEAR_OPENBOT_CLIENT_ID` and `LINEAR_OPENBOT_CLIENT_SECRET`. With both set, a client repo's Linear moves show the OpenBot app instead of a person. The `sync` job mints one OAuth `client_credentials` token per run (scope exactly `read,write`), masks it, reads `viewer { id app }` and continues only when `app` is `true` (a person's account is refused), and sends it as `Bearer`.

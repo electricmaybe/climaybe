@@ -69,6 +69,13 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      # The action writes its own lighthouserc.yml (store preview URLs) and runs a bare
+      # `lhci autorun`. lhci loads the first config name it finds, and most names, such as
+      # the dev kit's .lighthouserc.js, come before lighthouserc.yml. Remove them all here
+      # (runner workspace only) so the action's own config is the one that is used.
+      - name: Remove repository Lighthouse configs
+        run: rm -fv -- .lighthouserc.* lighthouserc.*
+
       - name: Lighthouse
         uses: shopify/lighthouse-ci-action@v1
         with:
