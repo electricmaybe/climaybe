@@ -453,12 +453,12 @@ describe('preview jobs: the Shopify CLI step', () => {
   const step = stepOf(PUBLISH, 'Shopify CLI for this job');
 
   it('is the same in every preview workflow that talks to a store, and uses no shared folder or cache', () => {
-    const files = ['reusable-publish-pr-preview-store.yml', 'reusable-share-theme.yml', 'reusable-cleanup-themes.yml', 'reusable-rename-theme.yml'];
+    const files = ['preview/reusable-publish-pr-preview-store.yml', 'preview/reusable-share-theme.yml', 'preview/reusable-cleanup-themes.yml', 'preview/reusable-rename-theme.yml', 'sync/staging-theme-sync-check.yml'];
     for (const f of files) {
-      const jobs = Object.values(load(`preview/${f}`).jobs);
+      const jobs = Object.values(load(f).jobs);
       const steps = jobs.flatMap((j) => j.steps || []).filter((s) => String(s.name).startsWith('Shopify CLI'));
       assert.deepStrictEqual(steps.map((s) => s.run), [step.run], f);
-      assert.ok(!readFileSync(join(SRC, 'preview', f), 'utf8').includes('actions/cache'), f);
+      assert.ok(!readFileSync(join(SRC, f), 'utf8').includes('actions/cache'), f);
     }
   });
 
@@ -493,7 +493,7 @@ function generated(mode) {
   console.log = () => {};
   try {
     write(dir, { '.github/workflows/build-pipeline.yml': 'name: x\njobs:\n  unit-tests:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm test\n' });
-    scaffoldWorkflows(mode, { includePreview: true, includeBuild: true, includeStoreQa: true, includeProfile: true, includeLinear: true }, dir);
+    scaffoldWorkflows(mode, { includePreview: true, includeBuild: true, includeStoreQa: true, includeProfile: true, includeLinear: true, includeStagingThemeSyncCheck: true }, dir);
   } finally {
     console.log = log;
   }
@@ -510,7 +510,7 @@ const secretsIn = (v) => /\$\{\{[^}]*\bsecrets\b/.test(json(v));
 describe('preview jobs: generated workflows', () => {
   for (const mode of ['single', 'multi']) {
     const all = generated(mode);
-    const jobs = [...PREVIEW_AND_QA, 'build-pipeline.yml', 'reusable-build.yml'].flatMap((f) => Object.entries(all[f].jobs).map(([id, job]) => ({ at: `${f} / ${id}`, file: f, id, job })));
+    const jobs = [...PREVIEW_AND_QA, 'build-pipeline.yml', 'reusable-build.yml', 'staging-theme-sync-check.yml'].flatMap((f) => Object.entries(all[f].jobs).map(([id, job]) => ({ at: `${f} / ${id}`, file: f, id, job })));
 
     it(`${mode}: every workflow is valid YAML with jobs; the custom job is kept`, () => {
       for (const [f, wf] of Object.entries(all)) assert.ok(wf && wf.jobs, f);
@@ -703,7 +703,7 @@ describe('preview jobs: tokens made at run time are masked', () => {
         });
       }
     }
-    assert.deepStrictEqual(seen.sort(), ['reusable-cleanup-themes.yml', 'reusable-liquid-profile.yml', 'reusable-liquid-profile.yml', 'reusable-publish-pr-preview-store.yml']);
+    assert.deepStrictEqual(seen.sort(), ['reusable-cleanup-themes.yml', 'reusable-liquid-profile.yml', 'reusable-liquid-profile.yml', 'reusable-publish-pr-preview-store.yml', 'staging-theme-sync-check.yml']);
   });
 
   it('prepare masks the header value it makes from the job token', () => {
@@ -853,7 +853,7 @@ describe('artifact name of the theme copies', () => {
 });
 
 describe('branch names reach the scripts through env', () => {
-  const FILES = ['build/reusable-build.yml', 'single/release-pr-check.yml', 'preview/pr-close.yml'];
+  const FILES = ['build/reusable-build.yml', 'single/release-pr-check.yml', 'preview/pr-close.yml', 'sync/staging-theme-sync-check.yml'];
   it('no branch name expression in a script', () => {
     for (const f of FILES) {
       for (const job of Object.values(load(f).jobs)) {

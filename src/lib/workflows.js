@@ -192,10 +192,13 @@ export function scaffoldWorkflows(mode = 'single', options = {}, cwd = process.c
     }
   }
 
-  // Post-merge check of the GitHub-connected staging theme is opt-in
-  // (config: staging_theme_sync_check: true).
+  // Check of the theme that follows staging is opt-in (config: staging_theme_sync_check: true).
+  // It starts when the Build Pipeline has completed.
   if (includeStagingThemeSyncCheck) {
     copyWorkflow(join(TEMPLATES_DIR, 'sync'), 'staging-theme-sync-check.yml', dest);
+    if (!includeBuild) {
+      console.log(pc.yellow('  Staging theme sync check: without the build workflows it starts only by hand.'));
+    }
   }
 
   // Re-attach repo-specific jobs (e.g. a custom unit-tests job) to regenerated workflows.

@@ -6,14 +6,40 @@
 
 ## Staging theme sync check (opt-in)
 
-- New optional workflow `staging-theme-sync-check.yml` (`"staging_theme_sync_check": true` in `climaybe.config.json`). For repos whose store theme is connected to `staging` only through Shopify's GitHub integration: no CI step deploys or checks that theme, and the integration can skip a push without any error (Eisco, 9 Dec 2026: the push of PR #101 never reached the theme; it caught up only with the next push).
-- **Trigger:** `push` to `staging` (same `paths-ignore` as Build Pipeline). The job first waits until that commit's **Build Pipeline** run has finished (polls `actions/runs?head_sha=…`, so the bot `chore(assets)` commit is already on the branch; a failed or cancelled build skips the check), then 120 s more for Shopify's sync, then checks the current `staging` tip. If newer non-bot commits landed, it skips; their own run checks the theme. `concurrency` cancels a check that a newer push supersedes. Not `workflow_run`: GitHub only fires that for workflow files on the default branch, and theme repos default to `main`, so it would never run for `staging` pushes.
-- **What it compares:** the theme files changed by the push (`<head>^1..tip`, theme folders only, `config/settings_data.json` excluded) plus `assets/style.css` and `assets/critical.css`, fetched with `shopify theme pull --theme <id> --only …`. JSON is compared by value (Shopify adds a `/* … */` header and reformats it); text files ignore CRLF and trailing whitespace at the end. Statuses: `differs`, `missing` (in the branch, not on the theme), `deleted` (removed in the branch, still on the theme).
-- **On a mismatch:** the job fails with the file list in the log and the job summary.
-- **Repair (opt-in):** `workflow_dispatch` input `repair: true`, or repository variable `STAGING_THEME_SYNC_REPAIR=true` for automatic runs. Runs `shopify theme push --theme <id> --only <differing files> --nodelete` (plus `--allow-live` when the connected theme is the published one), then pulls again and fails if anything still differs. Files deleted in the branch are never deleted from the theme.
-- **By hand:** `workflow_dispatch` with `repair`, `scope` (`changed` / `all`, where `all` compares every theme file and lists theme-only files as `extra` without failing), `since` (compare files changed since this commit), `theme_id`, `wait_seconds`.
-- **Safety:** the theme id comes only from the repository variable `STAGING_THEME_ID` (a `theme_id` input must equal it when the variable is set). The job checks out `staging` only, confirms the id exists on the store with `shopify theme list`, and never reads or writes any other theme, `main` or `live-*`. Without `STAGING_THEME_ID` the job skips with a warning. Uses the same `SHOPIFY_STORE_URL` + `SHOP_CLIENT_ID`/`SHOP_CLIENT_SECRET` (or legacy `SHOPIFY_THEME_ACCESS_TOKEN` / `SHOP_ACCESS_TOKEN`) secrets and the same token helpers as the preview workflows; token values are never printed (client-credentials tokens are masked with `::add-mask::`).
-- Covered by `tests/lib/staging-theme-sync-check.test.js`, which runs the generated step against throwaway git repos and a fake `shopify` CLI (in sync, missed push, repair, waiting for / skipping on Build Pipeline, bot asset commit, newer push, JSON header, deletion, `scope=all`, wrong theme id, no credentials), and by the token-helper and `runs-on` checks in `tests/lib/workflows.test.js`.
+New optional workflow `staging-theme-sync-check.yml` for repositories whose store theme follows `staging` through Shopify's GitHub integration. It compares that theme with the branch and fails with a list of files when they differ.
+
+**Switch it on**
+
+1. Set `"staging_theme_sync_check": true` in `climaybe.config.json` and the repository variable `STAGING_THEME_ID` to the id of the connected theme. Secrets: `SHOPIFY_STORE_URL` and the same Shopify keys as the preview workflows.
+2. Run `npx climaybe@latest update-workflows` and merge the result to `staging` and to the default branch. GitHub starts the automatic check only when the file is on the default branch.
+3. Optional: the repository variable `STAGING_THEME_SYNC_REPAIR=true` lets the automatic runs repair.
+
+**When it runs**
+
+- After the **Build Pipeline** run of a push to `staging` has completed (`workflow_run`). No job waits for another workflow, so one runner is enough. GitHub runs the version of the default branch.
+- A newer push cancels an older check. For this the workflow also has a `push` trigger; that run has no job and is shown as skipped.
+- By hand (`workflow_dispatch`, input `repair`): the current `staging`. Without the build workflows this is the only way.
+- It compares the commit the build ran on, plus the asset commit the build pushed. When the theme differs, it is pulled again every 30 seconds for up to 2 minutes, because Shopify needs some time after a push.
+
+**Jobs.** `prepare` reads the files of that commit and has no store secret. `compare` has the store token and no checkout; it gets the files as data.
+
+**What is compared.** All theme files, so an earlier push that did not arrive is found too. `differs`, `missing` (not on the theme) and `extra` (only on the theme) all fail the run. The summary has the number of files compared and each count. JSON is compared by value.
+
+**Files that merchants edit** are not compared and never pushed: JSON templates, section groups (`sections/*.json`), `config/settings_data.json`, `config/markets.json`. The summary says how many there are. A missed sync that touches only these files is not found. Store texts (`locales/*.json` without `.schema.json`) are compared, but a repair does not overwrite them.
+
+**Results**
+
+| Case | Result |
+| --- | --- |
+| Compared and the same | green |
+| Different files | red, with the list |
+| Nothing compared: no theme id, missing secret, theme not readable, pull failed, no files, build failed, newer theme changes on `staging` | red, with the reason |
+| `staging_theme_sync_check` is not `true` on the default branch | `compare` is skipped, with the reason in the summary |
+| Build cancelled (a newer push replaced it) | the whole run is skipped |
+
+**Repair (opt-in).** Pushes only the differing and missing files to `STAGING_THEME_ID`, with `--nodelete`. Right before the push it checks that `staging` has no newer commit and reads the role of the theme: only an unpublished theme is repaired. Then it compares again. Extra files stay and keep the run red.
+
+Covered by `tests/lib/staging-theme-sync-check.test.js`.
 
 ## PR previews: a prepare job, then one publish job per store (EM-4677)
 

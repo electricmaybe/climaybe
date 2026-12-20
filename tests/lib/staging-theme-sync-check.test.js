@@ -1,398 +1,489 @@
-// Runs the generated "Compare the connected theme with staging" step of
-// staging-theme-sync-check.yml against throwaway git repos and a fake `shopify`
-// CLI that serves a theme from a local folder, so check / repair are exercised end to end.
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, existsSync, chmodSync, cpSync } from 'node:fs';
+import '../clear-git-env.js';
+// Runs the two jobs of staging-theme-sync-check.yml step by step against throwaway git
+// repositories, with a stand-in `shopify` and `curl`. All stores, ids and keys are made up.
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, existsSync, chmodSync, cpSync, readdirSync, symlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
-import { describe, it, before, after } from 'node:test';
+import { describe, it, after } from 'node:test';
 import assert from 'node:assert';
+import yaml from 'js-yaml';
 import { scaffoldWorkflows } from '../../src/lib/workflows.js';
 
-const GIT_ENV = {
-  ...process.env,
-  GIT_AUTHOR_NAME: 'test',
-  GIT_AUTHOR_EMAIL: 'test@example.com',
-  GIT_COMMITTER_NAME: 'test',
-  GIT_COMMITTER_EMAIL: 'test@example.com',
-  GIT_CONFIG_GLOBAL: '/dev/null',
-  GIT_CONFIG_NOSYSTEM: '1',
+const SRC = join(process.cwd(), 'src', 'workflows');
+const SOURCE = readFileSync(join(SRC, 'sync', 'staging-theme-sync-check.yml'), 'utf8');
+const WF = yaml.load(SOURCE);
+const { prepare: PREPARE, compare: COMPARE } = WF.jobs;
+const THEME_ID = '1000000001';
+const TOKEN = 'made-up-store-token';
+const ASSETS = 'chore(assets): update compiled javascript and css';
+
+const root = mkdtempSync(join(tmpdir(), 'climaybe-sync-'));
+after(() => rmSync(root, { recursive: true, force: true }));
+
+const stepOf = (job, name) => {
+  const s = job?.steps.find((x) => String(x.name).startsWith(name));
+  assert.ok(s, `step "${name}"`);
+  return s;
 };
 
-const THEME_ID = '194293235896';
-const TOKEN = 'shptka_never-print-this-0000';
-const BOT_SUBJECT = 'chore(assets): update compiled javascript and css';
-
-function git(cwd, ...args) {
-  const r = spawnSync('git', args, { cwd, env: GIT_ENV, encoding: 'utf-8' });
-  if (r.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${r.stderr}`);
-  return r.stdout.trim();
-}
-
-function write(root, files) {
-  for (const [path, content] of Object.entries(files)) {
-    const full = join(root, path);
-    if (content === null) {
-      rmSync(full, { force: true });
-      continue;
-    }
-    mkdirSync(dirname(full), { recursive: true });
-    writeFileSync(full, content);
+function write(dir, files) {
+  for (const [rel, content] of Object.entries(files)) {
+    const p = join(dir, rel);
+    rmSync(p, { force: true });
+    if (content === null) continue;
+    mkdirSync(dirname(p), { recursive: true });
+    if (typeof content === 'function') content(p);
+    else writeFileSync(p, content);
   }
 }
 
-function commit(repo, files, message) {
-  write(repo, files);
-  git(repo, 'add', '-A');
-  git(repo, 'commit', '-q', '-m', message);
-  return git(repo, 'rev-parse', 'HEAD');
-}
-
-/** Extract the bash body of the compare step (its `run: |` block, dedented). */
-function extractStep(workflow) {
-  const lines = workflow.split('\n');
-  const start = lines.findIndex((l) => l.includes('- name: Compare the connected theme with staging'));
-  assert.ok(start >= 0, 'compare step not found');
-  const runIdx = lines.findIndex((l, i) => i > start && /^\s+run: \|\s*$/.test(l));
-  const body = [];
-  for (let i = runIdx + 1; i < lines.length; i++) {
-    const l = lines[i];
-    if (l.trim() !== '' && !l.startsWith('          ')) break;
-    body.push(l.slice(10));
-  }
-  return body.join('\n');
-}
-
-// Fake Shopify CLI. Theme files live in $FAKE_THEME; every call is appended to $FAKE_LOG.
-const FAKE_SHOPIFY = `#!/usr/bin/env bash
+const bin = join(root, 'bin');
+write(bin, {
+  // The theme is the folder $CASE/theme. roles: one role per `theme list` call, the last one repeats.
+  shopify: `#!/usr/bin/env bash
 set -euo pipefail
-echo "$*" >> "$FAKE_LOG"
-sub="$1 $2"; shift 2
+echo "$*" >> "$CASE/calls"
+sub="$2"; shift 2
 path=""; theme=""; only=()
 while [ $# -gt 0 ]; do
-  case "$1" in
-    --path) path="$2"; shift;;
-    --theme) theme="$2"; shift;;
-    --only) only+=("$2"); shift;;
-    --store|--password) shift;;
-  esac
+  case "$1" in --path) path="$2"; shift ;; --theme) theme="$2"; shift ;; --only) only+=("$2"); shift ;; esac
   shift
 done
+if [ -e "$CASE/fail-$sub" ]; then echo "made-up error"; exit 1; fi
 case "$sub" in
-  "theme list")
-    echo '[{"id":${THEME_ID},"name":"eisco/staging","role":"live"},{"id":111,"name":"Other","role":"unpublished"}]';;
-  "theme pull")
-    [ "$theme" = "${THEME_ID}" ] || { echo "unknown theme $theme" >&2; exit 1; }
-    if [ \${#only[@]} -eq 0 ]; then cp -R "$FAKE_THEME/." "$path/"; else
-      for f in "\${only[@]}"; do
-        if [ -f "$FAKE_THEME/$f" ]; then mkdir -p "$path/$(dirname "$f")"; cp "$FAKE_THEME/$f" "$path/$f"; fi
-      done
-    fi;;
-  "theme push")
-    [ "$theme" = "${THEME_ID}" ] || { echo "unknown theme $theme" >&2; exit 1; }
-    for f in "\${only[@]}"; do mkdir -p "$FAKE_THEME/$(dirname "$f")"; cp "$path/$f" "$FAKE_THEME/$f"; done;;
-  *) echo "unexpected: $sub" >&2; exit 1;;
+  list)
+    role="$(head -n 1 "$CASE/roles")"
+    if [ "$(grep -c . "$CASE/roles")" -gt 1 ]; then sed -i 1d "$CASE/roles"; fi
+    echo '[{"id":${THEME_ID},"name":"staging","role":"'"$role"'"},{"id":2,"name":"other","role":"live"}]' ;;
+  pull)
+    [ "$theme" = ${THEME_ID} ]
+    # The sync of Shopify arrives before pull number N.
+    if [ -e "$CASE/arrives" ] && [ "$(grep -c '^theme pull' "$CASE/calls")" -ge "$(cat "$CASE/arrives")" ]; then cp -R "$CASE/arrived/." "$CASE/theme/"; fi
+    cp -R "$CASE/theme/." "$path/" ;;
+  push)
+    [ "$theme" = ${THEME_ID} ]
+    (cd "$path" && find . -type f | sed 's|^\\./||' | sort) > "$CASE/pushed"
+    if [ ! -e "$CASE/push-lost" ]; then cp -R "$path/." "$CASE/theme/"; fi ;;
 esac
-`;
+`,
+  // Token request of the store, and the head commit of staging from the GitHub API.
+  curl: `#!/usr/bin/env bash
+out=""; url=""
+while [ $# -gt 0 ]; do
+  case "$1" in -o) out="$2"; shift ;; -D) : > "$2"; shift ;; http*) url="$1" ;; esac
+  shift
+done
+case "$url" in
+  *access_token) printf '{"access_token":"${TOKEN}"}' > "$out"; printf 200 ;;
+  */git/ref/heads/staging) cat > "$CASE/api-header"; printf '{"object":{"sha":"%s"}}' "$(cat "$CASE/api-tip")" ;;
+esac
+`,
+});
+for (const f of ['shopify', 'curl']) chmodSync(join(bin, f), 0o755);
 
-// Fake gh: answers the Build Pipeline state for each call from $FAKE_GH_STATES
-// (one state per line; the last one repeats). Every call is appended to $FAKE_GH_LOG.
-const FAKE_GH = `#!/usr/bin/env bash
-echo "$*" >> "$FAKE_GH_LOG"
-n=$(grep -c . "$FAKE_GH_LOG")
-total=$(grep -c . "$FAKE_GH_STATES")
-[ "$n" -le "$total" ] || n=$total
-sed -n "\${n}p" "$FAKE_GH_STATES"
-`;
-
-const BASE_FILES = {
+const BASE = {
+  'climaybe.config.json': JSON.stringify({ staging_theme_sync_check: true }),
   'layout/theme.liquid': '<html>{{ content_for_layout }}</html>\n',
-  'sections/hero.liquid': '<div>hero v1</div>\n',
-  'assets/style.css': '.a{color:red}\n',
-  'assets/critical.css': '.c{}\n',
-  'templates/index.json': '{\n  "sections": { "hero": { "type": "hero" } },\n  "order": ["hero"]\n}\n',
-  'config/settings_data.json': '{"current":"Default"}\n',
-  'README.md': '# theme\n',
+  'sections/hero.liquid': 'hero 1\n',
+  'sections/header-group.json': '{"type":"header"}',
+  'assets/style.css': 'a{}\n',
+  'templates/index.json': '{"sections":{}}',
+  'config/settings_schema.json': '[{"name":"theme_info"}]',
+  'config/settings_data.json': '{"current":"Default"}',
+  'locales/en.default.json': '{"a":"A"}',
+  'snippets/.gitkeep': '',
+  'README.md': 'x',
 };
+const CHANGE = { 'sections/hero.liquid': 'hero 2\n', 'assets/style.css': 'b{}\n' };
 
-describe('staging-theme-sync-check workflow', () => {
-  let tmp;
-  let step;
-  let workflow;
-
-  before(() => {
-    tmp = mkdtempSync(join(tmpdir(), 'climaybe-sync-'));
-    const scaffold = join(tmp, 'scaffold');
-    mkdirSync(scaffold);
-    scaffoldWorkflows('single', { includeStagingThemeSyncCheck: true }, scaffold);
-    workflow = readFileSync(join(scaffold, '.github', 'workflows', 'staging-theme-sync-check.yml'), 'utf-8');
-    step = extractStep(workflow);
-    const bin = join(tmp, 'bin');
-    mkdirSync(bin);
-    writeFileSync(join(bin, 'shopify'), FAKE_SHOPIFY);
-    chmodSync(join(bin, 'shopify'), 0o755);
-    writeFileSync(join(bin, 'gh'), FAKE_GH);
-    chmodSync(join(bin, 'gh'), 0o755);
+/** Run a step the way Actions does: own output file, only the given env. */
+function runStep(step, dir, env = {}) {
+  for (const f of ['output', 'env', 'path']) writeFileSync(join(dir, f), '');
+  const r = spawnSync('bash', ['-e', '-c', step.run], {
+    cwd: join(dir, 'workspace'),
+    encoding: 'utf8',
+    env: {
+      PATH: `${bin}:${process.env.PATH}`, HOME: dir, CASE: dir, RUNNER_TEMP: join(dir, 'temp'), GITHUB_WORKSPACE: join(dir, 'workspace'),
+      GITHUB_OUTPUT: join(dir, 'output'), GITHUB_ENV: join(dir, 'env'), GITHUB_PATH: join(dir, 'path'), GITHUB_STEP_SUMMARY: join(dir, 'summary'),
+      GITHUB_API_URL: 'https://api.github.example', GITHUB_REPOSITORY: 'o/r', ...env,
+    },
   });
+  const outputs = Object.fromEntries(readFileSync(join(dir, 'output'), 'utf8').split('\n').filter(Boolean).map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
+  return { status: r.status, log: r.stdout + r.stderr, outputs };
+}
 
-  after(() => rmSync(tmp, { recursive: true, force: true }));
+let n = 0;
+/**
+ * main and staging with `files`; a push with `change`, then `later` commits [message, files].
+ * theme: 'old' (before the push), 'new' (tip of staging), or a function (folder) => void on 'new'.
+ */
+function run({
+  files = {}, change = CHANGE, later = [], theme = 'new', event = 'workflow_run', result = 'success', buildSha,
+  repair = false, roles = ['unpublished'], tries = '1', themeId = THEME_ID, keys, config, before, apiTip,
+} = {}) {
+  const dir = join(root, `case-${n++}`);
+  const repo = join(dir, 'origin');
+  for (const d of ['origin', 'workspace', 'temp', 'theme']) mkdirSync(join(dir, d), { recursive: true });
+  writeFileSync(join(dir, 'summary'), '');
+  writeFileSync(join(dir, 'calls'), '');
+  writeFileSync(join(dir, 'roles'), `${roles.join('\n')}\n`);
+  const git = (...args) => {
+    const r = spawnSync('git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd: repo, encoding: 'utf8' });
+    assert.strictEqual(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  const commit = (message, f) => {
+    write(repo, f);
+    git('add', '-A', '-f');
+    git('commit', '-q', '--allow-empty', '-m', message);
+    return git('rev-parse', 'HEAD');
+  };
+  const snapshot = (ref, to) => {
+    const r = spawnSync('bash', ['-c', `git archive "$REF" $(git ls-tree --name-only "$REF" | grep -xE 'assets|config|layout|locales|sections|snippets|templates') | tar -x -C "$TO"`], { cwd: repo, env: { ...process.env, REF: ref, TO: to }, encoding: 'utf8' });
+    assert.strictEqual(r.status, 0, r.stderr);
+    rmSync(join(to, 'snippets', '.gitkeep'), { force: true });
+  };
+  git('init', '-q', '-b', 'main');
+  const base = commit('base', { ...BASE, ...files });
+  if (config !== undefined) commit('config', { 'climaybe.config.json': config });
+  git('checkout', '-q', '-b', 'staging', base);
+  const head = commit('change', change);
+  for (const [message, f] of later) commit(message, f);
+  const tip = git('rev-parse', 'HEAD');
+  writeFileSync(join(dir, 'api-tip'), apiTip || tip);
+  snapshot(theme === 'old' ? base : 'staging', join(dir, 'theme'));
+  mkdirSync(join(dir, 'arrived'));
+  snapshot('staging', join(dir, 'arrived'));
+  if (typeof theme === 'function') theme(join(dir, 'theme'));
+  before?.(dir);
+  // What actions/checkout leaves behind.
+  git('clone', '-q', '--no-local', '-b', 'staging', repo, join(dir, 'workspace', 'branch'));
 
-  let n = 0;
-  /**
-   * origin with `staging`: base commit, then a "PR merge" commit (`change`),
-   * then optional extra commits. The fake theme starts as a copy of `themeFrom`
-   * ('base' | 'tip') plus `themeEdits`.
-   */
-  function scenario({ change = {}, extra = [], themeFrom = 'tip', themeEdits = {}, env = {}, buildStates = ['completed success'] }) {
-    const root = join(tmp, `case-${n++}`);
-    const seed = join(root, 'seed');
-    const origin = join(root, 'origin.git');
-    const clone = join(root, 'clone');
-    const theme = join(root, 'theme');
-    mkdirSync(seed, { recursive: true });
-    git(root, 'init', '-q', '--bare', origin);
-    git(seed, 'init', '-q', '-b', 'staging');
-    commit(seed, BASE_FILES, 'base');
-    const base = git(seed, 'rev-parse', 'HEAD');
-    const merge = commit(seed, change, 'Merge pull request #101');
-    for (const e of extra) commit(seed, e.files, e.message);
-    git(seed, 'remote', 'add', 'origin', origin);
-    git(seed, 'push', '-q', 'origin', 'staging');
-    git(root, 'clone', '-q', '-b', 'staging', origin, clone);
+  let log = '';
+  const done = (status, job) => ({
+    status, job, log, head, tip, dir,
+    summary: readFileSync(join(dir, 'summary'), 'utf8'),
+    calls: readFileSync(join(dir, 'calls'), 'utf8').split('\n').filter(Boolean),
+    pushed: existsSync(join(dir, 'pushed')) ? readFileSync(join(dir, 'pushed'), 'utf8').split('\n').filter(Boolean) : null,
+    onTheme: (f) => (existsSync(join(dir, 'theme', f)) ? readFileSync(join(dir, 'theme', f), 'utf8') : null),
+  });
+  const decide = runStep(stepOf(PREPARE, 'Decide what to compare'), dir, {
+    EVENT_NAME: event, BUILD_RESULT: event === 'workflow_run' ? result : '', BUILD_SHA: event === 'workflow_run' ? buildSha ?? head : '', DEFAULT_BRANCH: 'main', THEME_ID: themeId,
+  });
+  log += decide.log;
+  if (decide.status !== 0 || decide.outputs.compare !== 'true') return { ...done(decide.status, 'prepare'), outputs: decide.outputs };
+  const copy = runStep(stepOf(PREPARE, 'Copy the theme files'), dir, { COMMIT: decide.outputs.commit });
+  log += copy.log;
+  if (copy.status !== 0) return { ...done(copy.status, 'prepare'), outputs: decide.outputs };
+  // upload-artifact → download-artifact; the compare job never sees the checkout.
+  cpSync(join(dir, 'temp', 'sync-out', 'pack'), join(dir, 'temp', 'sync-in'), { recursive: true });
+  rmSync(join(dir, 'workspace', 'branch'), { recursive: true });
+  const unpack = runStep(stepOf(COMPARE, 'Unpack the theme files'), dir);
+  log += unpack.log;
+  assert.strictEqual(unpack.status, 0, unpack.log);
+  const compare = runStep(stepOf(COMPARE, 'Compare the connected theme'), dir, {
+    COMMIT: decide.outputs.commit, BRANCH_TIP: decide.outputs.tip, REPAIR: String(repair), SYNC_TRIES: tries, SYNC_WAIT_SECONDS: '0', THEME_ID: themeId, GH_TOKEN: 'made-up-job-token',
+    ...(keys || { SHOPIFY_STORE_URL: 'https://store-a.myshopify.com', SHOP_CLIENT_ID: 'made-up-id', SHOP_CLIENT_SECRET: 'made-up-secret' }),
+  });
+  log += compare.log;
+  return { ...done(compare.status, 'compare'), outputs: decide.outputs };
+}
+const count = (r, sub) => r.calls.filter((c) => c.startsWith(`theme ${sub}`)).length;
 
-    // Theme = snapshot of base or tip (theme folders only), then edits.
-    git(seed, 'checkout', '-q', themeFrom === 'base' ? base : 'staging');
-    mkdirSync(theme);
-    for (const d of ['assets', 'config', 'layout', 'sections', 'templates', 'snippets']) {
-      if (existsSync(join(seed, d))) cpSync(join(seed, d), join(theme, d), { recursive: true });
-    }
-    write(theme, themeEdits);
-
-    const summary = join(root, 'summary.md');
-    writeFileSync(summary, '');
-    const log = join(root, 'shopify.log');
-    writeFileSync(log, '');
-    const ghStates = join(root, 'gh-states');
-    writeFileSync(ghStates, `${buildStates.join('\n')}\n`);
-    const ghLog = join(root, 'gh.log');
-    writeFileSync(ghLog, '');
-    const runnerTemp = join(root, 'runner-temp');
-    mkdirSync(runnerTemp);
-    const res = spawnSync('bash', ['-c', step], {
-      cwd: clone,
-      encoding: 'utf-8',
-      env: {
-        ...GIT_ENV,
-        PATH: `${join(tmp, 'bin')}:${process.env.PATH}`,
-        GITHUB_STEP_SUMMARY: summary,
-        RUNNER_TEMP: runnerTemp,
-        FAKE_THEME: theme,
-        FAKE_LOG: log,
-        SYNC_BRANCH: 'staging',
-        FAKE_GH_STATES: ghStates,
-        FAKE_GH_LOG: ghLog,
-        REPO: 'electricmaybe/eisco',
-        GH_TOKEN: 'gh-token',
-        POLL_SECONDS: '0',
-        BUILD_APPEAR_SECONDS: '0',
-        BUILD_TIMEOUT_SECONDS: '60',
-        EVENT_NAME: 'push',
-        RUN_HEAD_SHA: merge,
-        WAIT_SECONDS: '0',
-        SCOPE: 'changed',
-        SINCE: '',
-        REPAIR: 'false',
-        THEME_ID_VAR: THEME_ID,
-        THEME_ID_INPUT: '',
-        SHOPIFY_STORE_URL: 'https://eisco.myshopify.com',
-        SHOPIFY_THEME_ACCESS_TOKEN: TOKEN,
-        SHOP_CLIENT_ID: '',
-        SHOP_CLIENT_SECRET: '',
-        SHOP_ACCESS_TOKEN: '',
-        ...env,
-      },
-    });
-    const output = res.stdout + res.stderr;
-    return {
-      status: res.status,
-      output,
-      // ::add-mask:: is consumed by the runner and never shown in the log.
-      visible: output
-        .split('\n')
-        .filter((l) => !l.startsWith('::add-mask::'))
-        .join('\n'),
-      summary: readFileSync(summary, 'utf-8'),
-      calls: readFileSync(log, 'utf-8').split('\n').filter(Boolean),
-      ghCalls: readFileSync(ghLog, 'utf-8').split('\n').filter(Boolean),
-      theme,
+describe('staging theme sync check: opt-in', () => {
+  it('is scaffolded only with staging_theme_sync_check: true, and needs the Build Pipeline', () => {
+    const dir = join(root, 'scaffold');
+    const file = join(dir, '.github', 'workflows', 'staging-theme-sync-check.yml');
+    const lines = [];
+    const log = console.log;
+    console.log = (l) => lines.push(String(l));
+    const scaffold = (config, options) => {
+      write(dir, { 'climaybe.config.json': JSON.stringify(config) });
+      lines.length = 0;
+      scaffoldWorkflows('single', options, dir);
+      return [existsSync(file), lines.some((l) => /starts only by hand/.test(l))];
     };
-  }
-
-  const PR_101 = { 'sections/hero.liquid': '<div>hero v2</div>\n', 'assets/style.css': '.a{color:blue}\n' };
-
-  it('is opt-in and keeps the token helpers, runner variable and staging-only scope', () => {
-    const dir = join(tmp, 'optin');
-    mkdirSync(dir);
-    scaffoldWorkflows('single', {}, dir);
-    assert.ok(!existsSync(join(dir, '.github', 'workflows', 'staging-theme-sync-check.yml')));
-    writeFileSync(join(dir, 'climaybe.config.json'), JSON.stringify({ staging_theme_sync_check: true }));
-    scaffoldWorkflows('single', {}, dir);
-    assert.ok(existsSync(join(dir, '.github', 'workflows', 'staging-theme-sync-check.yml')));
-    writeFileSync(join(dir, 'climaybe.config.json'), JSON.stringify({}));
-    scaffoldWorkflows('single', {}, dir);
-    assert.ok(!existsSync(join(dir, '.github', 'workflows', 'staging-theme-sync-check.yml')), 'removed on opt-out');
-
-    assert.match(workflow, /on:\n  push:\n    branches: \[staging\]\n    paths-ignore:/);
-    assert.ok(!/workflow_run:/.test(workflow), 'workflow_run only fires from the default branch');
-    assert.match(workflow, /workflow_dispatch:/);
-    assert.match(workflow, /ref: staging\n/);
-    assert.match(workflow, /THEME_ID_VAR: \$\{\{ vars\.STAGING_THEME_ID \}\}/);
-    const code = workflow
-      .split('\n')
-      .filter((l) => !l.trim().startsWith('#'))
-      .join('\n');
-    assert.ok(!/live-|refs\/heads\/main|ref: main|branches: \[main/.test(code), 'never targets main / live-*');
-    assert.ok(!/^\s*set -x/m.test(workflow), 'no set -x');
-  });
-
-  it('passes when the theme matches staging and only asks for the changed files', () => {
-    const r = scenario({ change: PR_101 });
-    assert.strictEqual(r.status, 0, r.output);
-    assert.match(r.summary, /matches `staging`/);
-    const pull = r.calls.find((c) => c.startsWith('theme pull'));
-    assert.ok(pull.includes(`--theme ${THEME_ID}`));
-    for (const f of ['sections/hero.liquid', 'assets/style.css', 'assets/critical.css']) {
-      assert.ok(pull.includes(`--only ${f}`), `pulls ${f}`);
+    try {
+      assert.deepStrictEqual(scaffold({}, {}), [false, false]);
+      assert.deepStrictEqual(scaffold({ staging_theme_sync_check: true }, { includeBuild: true }), [true, false]);
+      assert.deepStrictEqual(scaffold({ staging_theme_sync_check: true }, {}), [true, true]);
+      assert.deepStrictEqual(scaffold({}, {}), [false, false], 'removed again');
+    } finally {
+      console.log = log;
     }
-    assert.ok(!pull.includes('settings_data.json') && !pull.includes('README.md') && !pull.includes('layout/theme.liquid'));
-    assert.ok(!r.calls.some((c) => c.startsWith('theme push')), 'check never pushes');
-    assert.ok(!r.visible.includes(TOKEN), 'token is never printed');
-    assert.ok(!r.summary.includes(TOKEN));
+  });
+});
+
+describe('staging theme sync check: (1) starts after the build, waits for no workflow', () => {
+  const build = yaml.load(readFileSync(join(SRC, 'build', 'build-pipeline.yml'), 'utf8'));
+
+  it('workflow_run of the Build Pipeline on staging; no job polls another run', () => {
+    assert.deepStrictEqual(WF.on.workflow_run, { workflows: [build.name], types: ['completed'], branches: ['staging'] });
+    assert.doesNotMatch(SOURCE, /actions\/runs|gh run|actions: read/);
+    for (const part of ["workflow_run.event == 'push'", "workflow_run.head_branch == 'staging'", 'workflow_run.head_repository.full_name == github.repository', "workflow_run.conclusion != 'cancelled'"]) assert.ok(PREPARE.if.includes(part), part);
   });
 
-  it('fails with the file list when Shopify missed the push (theme still on the old commit)', () => {
-    const r = scenario({ change: PR_101, themeFrom: 'base' });
-    assert.strictEqual(r.status, 1, r.output);
-    assert.match(r.output, /differs\s+assets\/style\.css/);
-    assert.match(r.output, /differs\s+sections\/hero\.liquid/);
-    assert.ok(!/^\s+\w+\s+assets\/critical\.css$/m.test(r.output), 'unchanged file not listed');
-    assert.match(r.summary, /\| differs \| `assets\/style\.css` \|/);
-    assert.match(r.summary, /out of sync with staging/);
-    assert.ok(!r.calls.some((c) => c.startsWith('theme push')), 'no repair unless asked');
-    assert.ok(!r.visible.includes(TOKEN));
+  it('a newer push cancels an older check, and runs no job itself', () => {
+    assert.deepStrictEqual(WF.concurrency, { group: 'staging-theme-sync-check', 'cancel-in-progress': true });
+    assert.deepStrictEqual(WF.on.push.branches, ['staging']);
+    assert.deepStrictEqual(WF.on.push['paths-ignore'], build.on.push['paths-ignore'], 'every push that cancels a check also has a build');
+    assert.doesNotMatch(PREPARE.if, /event_name == 'push'/);
+    assert.strictEqual(COMPARE.if, "needs.prepare.outputs.compare == 'true'");
   });
 
-  it('repairs only the differing files on the one theme with --nodelete, then re-checks', () => {
-    const r = scenario({ change: PR_101, themeFrom: 'base', env: { REPAIR: 'true' } });
-    assert.strictEqual(r.status, 0, r.output);
-    const pushes = r.calls.filter((c) => c.startsWith('theme push'));
-    assert.strictEqual(pushes.length, 1);
-    const push = pushes[0];
-    assert.ok(push.includes(`--theme ${THEME_ID}`));
-    assert.ok(push.includes('--nodelete'));
-    assert.ok(push.includes('--allow-live'), 'the connected theme is live here');
-    assert.ok(push.includes('--only assets/style.css') && push.includes('--only sections/hero.liquid'));
-    assert.ok(!push.includes('critical.css'), 'files already in sync are not pushed');
-    assert.strictEqual(readFileSync(join(r.theme, 'assets/style.css'), 'utf-8'), '.a{color:blue}\n');
-    assert.strictEqual(r.calls.filter((c) => c.startsWith('theme pull')).length, 2, 'pulls again to verify');
-    assert.match(r.output, /::warning::Theme \d+ was out of sync with staging; repaired 2 file\(s\)/);
-    assert.match(r.summary, /Repaired/);
-    assert.ok(!r.visible.includes(TOKEN));
+  it('compares the commit the build ran on, with the asset commit of the build', () => {
+    const plain = run();
+    assert.strictEqual(plain.status, 0, plain.log);
+    assert.strictEqual(plain.outputs.commit, plain.head);
+    const later = [[ASSETS, { 'assets/style.css': 'compiled{}\n' }]];
+    const r = run({ later, theme: (t) => write(t, { 'assets/style.css': 'b{}\n' }) });
+    assert.strictEqual(r.outputs.commit, r.tip);
+    assert.strictEqual(r.status, 1, r.log);
+    assert.match(r.log, /differs\s+assets\/style\.css/);
   });
 
-  it('waits for the Build Pipeline run of the pushed commit before comparing', () => {
-    const r = scenario({ change: PR_101, buildStates: ['none', 'queued ', 'in_progress ', 'completed success'] });
-    assert.strictEqual(r.status, 0, r.output);
-    assert.strictEqual(r.ghCalls.length, 4);
-    assert.ok(r.ghCalls[0].includes('actions/runs?head_sha='));
-    assert.match(r.output, /Build Pipeline finished/);
+  it('newer theme changes on staging: not compared, red; newer docs or editor files do not matter', () => {
+    for (const later of [
+      [['newer', { 'sections/hero.liquid': 'hero 3\n' }]],
+      [[ASSETS, { 'assets/style.css': 'c{}\n', 'sections/hero.liquid': 'not only assets\n' }]],
+    ]) {
+      const r = run({ later });
+      assert.deepStrictEqual([r.status, r.job], [1, 'prepare'], r.log);
+      assert.match(r.summary, /Not compared:\*\* staging has newer theme changes/);
+    }
+    const docs = run({ later: [['docs', { 'README.md': 'y', 'templates/index.json': '{"sections":{"x":{}}}' }]] });
+    assert.deepStrictEqual([docs.status, docs.outputs.commit], [0, docs.head], docs.log);
   });
 
-  it('skips when the Build Pipeline run failed or was cancelled', () => {
-    const r = scenario({ change: PR_101, themeFrom: 'base', buildStates: ['in_progress ', 'completed cancelled'] });
-    assert.strictEqual(r.status, 0, r.output);
-    assert.match(r.summary, /ended with "cancelled"/);
-    assert.deepStrictEqual(r.calls, []);
+  it('a theme that matches ends at once; one that is late is pulled again, a limited number of times', () => {
+    assert.strictEqual(count(run({ tries: '5' }), 'pull'), 1);
+    const late = run({ theme: 'old', tries: '5', before: (d) => writeFileSync(join(d, 'arrives'), '3') });
+    assert.deepStrictEqual([late.status, count(late, 'pull')], [0, 3], late.log);
+    const never = run({ theme: 'old', tries: '5' });
+    assert.deepStrictEqual([never.status, count(never, 'pull')], [1, 5], never.log);
+    const env = stepOf(COMPARE, 'Compare the connected theme').env;
+    assert.deepStrictEqual([env.SYNC_TRIES, env.SYNC_WAIT_SECONDS], ["${{ github.event_name == 'workflow_run' && '5' || '1' }}", '30']);
   });
 
-  it('does not wait for Build Pipeline on a manual run', () => {
-    const r = scenario({ change: PR_101, env: { EVENT_NAME: 'workflow_dispatch', RUN_HEAD_SHA: '' } });
-    assert.strictEqual(r.status, 0, r.output);
-    assert.deepStrictEqual(r.ghCalls, []);
+  it('by hand: the current staging', () => {
+    const r = run({ event: 'workflow_dispatch', later: [['newer', { 'sections/hero.liquid': 'hero 3\n' }]] });
+    assert.deepStrictEqual([r.status, r.outputs.commit], [0, r.tip], r.log);
+  });
+});
+
+describe('staging theme sync check: (2) nothing compared is never green', () => {
+  const red = (name, options, text) => it(name, () => {
+    const r = run(options);
+    assert.strictEqual(r.status, 1, r.log);
+    assert.match(r.summary, text);
+    assert.match(r.log, /::error::/);
+    assert.doesNotMatch(r.summary, /✅/);
+    assert.strictEqual(count(r, 'push'), 0);
+  });
+  red('no theme id', { themeId: '' }, /Not compared:\*\* the repository variable STAGING_THEME_ID is not set/);
+  red('a theme id that is not a number', { themeId: '1 --live' }, /must be a number/);
+  red('no store secret', { keys: {} }, /missing SHOPIFY_STORE_URL secret/);
+  red('no key', { keys: { SHOPIFY_STORE_URL: 'store-a.myshopify.com' } }, /Not compared: no access to the store/);
+  red('theme list fails', { before: (d) => writeFileSync(join(d, 'fail-list'), '') }, /cannot be read/);
+  red('theme is not on the store', { themeId: '77' }, /was not found/);
+  red('pull fails', { before: (d) => writeFileSync(join(d, 'fail-pull'), '') }, /Not compared: shopify theme pull failed/);
+  red('pull returns nothing', { theme: (t) => readdirSync(t).forEach((f) => rmSync(join(t, f), { recursive: true })) }, /returned no files/);
+  red('only files that are not compared', {
+    files: Object.fromEntries(Object.keys(BASE).filter((f) => !/climaybe|index\.json/.test(f)).map((f) => [f, null])), change: {},
+  }, /the list of files is empty/);
+  red('no theme files at all', { files: Object.fromEntries(Object.keys(BASE).filter((f) => f.includes('/')).map((f) => [f, null])), change: {} }, /the commit has no theme files/);
+  red('a link in a theme folder', { change: { 'assets/a.css': (p) => symlinkSync('style.css', p) } }, /not a regular file/);
+  for (const result of ['failure', 'timed_out', '']) red(`build ended with "${result}"`, { result }, /the Build Pipeline run ended with/);
+  red('the commit of the build is gone', { buildSha: 'a'.repeat(40) }, /no longer contains/);
+  red('config is not valid JSON', { config: '{' }, /climaybe\.config\.json on the default branch is missing or is not valid/);
+
+  it('a build that was skipped is compared', () => {
+    const r = run({ result: 'skipped', theme: 'old' });
+    assert.deepStrictEqual([r.status, r.job], [1, 'compare'], r.log);
   });
 
-  it('includes the bot asset commit pushed by Build Pipeline', () => {
-    const r = scenario({
-      change: { 'sections/hero.liquid': '<div>hero v2</div>\n' },
-      extra: [{ files: { 'assets/style.css': '.a{color:green}\n' }, message: BOT_SUBJECT }],
-      themeEdits: { 'assets/style.css': '.a{color:red}\n' },
-    });
-    assert.strictEqual(r.status, 1, r.output);
-    assert.match(r.output, /differs\s+assets\/style\.css/);
+  it('switched off in the config of the default branch: the compare job is skipped, with the reason', () => {
+    for (const config of ['{}', '{"staging_theme_sync_check":false}', '{"staging_theme_sync_check":"true"}']) {
+      const r = run({ config, theme: 'old' });
+      assert.deepStrictEqual([r.status, r.outputs.compare, r.calls], [0, undefined, []], r.log);
+      assert.match(r.summary, /Skipped, nothing was compared:\*\* `staging_theme_sync_check` is not `true`/);
+    }
+  });
+});
+
+describe('staging theme sync check: (3) numbers and file list', () => {
+  it('prints how many files were compared, differ, are missing and are extra', () => {
+    const r = run({ theme: (t) => write(t, { 'sections/hero.liquid': 'old\n', 'layout/theme.liquid': null, 'snippets/a.liquid': 'x', 'snippets/b.liquid': 'x' }) });
+    assert.strictEqual(r.status, 1, r.log);
+    for (const text of [r.log, r.summary]) {
+      assert.match(text, /Compared 5 file\(s\) of the branch: 1 differ, 1 missing on the theme, 2 extra on the theme\./);
+      assert.match(text, /Not compared: 3 theme editor file\(s\) .* and 1 file\(s\) Shopify does not take/);
+    }
+    for (const [s, f] of [['differs', 'sections/hero.liquid'], ['missing', 'layout/theme.liquid'], ['extra', 'snippets/a.liquid'], ['extra', 'snippets/b.liquid']]) {
+      assert.ok(r.summary.includes(`| ${s} | \`${f}\` |`), f);
+      assert.match(r.log, new RegExp(`${s}\\s+${f}`));
+    }
   });
 
-  it('skips when a newer human push landed (its own run checks it)', () => {
-    const r = scenario({
-      change: PR_101,
-      extra: [{ files: { 'sections/hero.liquid': '<div>hero v3</div>\n' }, message: 'Merge pull request #103' }],
-      themeFrom: 'base',
-    });
-    assert.strictEqual(r.status, 0, r.output);
-    assert.match(r.summary, /newer commits landed/);
-    assert.deepStrictEqual(r.calls, []);
+  it('also when everything matches', () => {
+    const r = run();
+    assert.strictEqual(r.status, 0, r.log);
+    assert.match(r.summary, /Compared 5 file\(s\) of the branch: 0 differ, 0 missing on the theme, 0 extra/);
+    assert.match(r.summary, /✅ The theme matches staging/);
   });
 
-  it('compares JSON templates by value (Shopify header comment and formatting)', () => {
-    const r = scenario({
-      change: { 'templates/index.json': '{\n  "sections": { "hero": { "type": "hero", "settings": {} } },\n  "order": ["hero"]\n}\n' },
-      themeEdits: {
-        'templates/index.json':
-          '/*\n * ------------------------------------------------------------\n * IMPORTANT: The contents of this file are auto-generated.\n * ------------------------------------------------------------\n */\n{"order":["hero"],"sections":{"hero":{"settings":{},"type":"hero"}}}',
-      },
-    });
-    assert.strictEqual(r.status, 0, r.output);
+  it('finds a file that an earlier push changed', () => {
+    const r = run({ change: { 'assets/style.css': 'b{}\n' }, theme: (t) => write(t, { 'layout/theme.liquid': 'old\n' }) });
+    assert.match(r.log, /differs\s+layout\/theme\.liquid/);
   });
 
-  it('reports a file deleted in staging but still on the theme, and never deletes it', () => {
-    const r = scenario({ change: { 'sections/hero.liquid': null }, themeFrom: 'base', env: { REPAIR: 'true' } });
-    assert.strictEqual(r.status, 1, r.output);
-    assert.match(r.output, /deleted\s+sections\/hero\.liquid/);
-    assert.ok(existsSync(join(r.theme, 'sections/hero.liquid')), 'theme file kept');
-    assert.match(r.output, /never deleted by this job/);
+  it('formatting by Shopify is no difference', () => {
+    const r = run({ theme: (t) => write(t, {
+      'config/settings_schema.json': '/*\n * auto-generated\n */\n[ { "name": "theme_info" } ]',
+      'sections/hero.liquid': 'hero 2\r\n\n',
+    }) });
+    assert.strictEqual(r.status, 0, r.log);
+  });
+});
+
+describe('staging theme sync check: (4) repair', () => {
+  it('without repair nothing is pushed', () => {
+    const r = run({ theme: 'old' });
+    assert.deepStrictEqual([r.status, count(r, 'push')], [1, 0], r.log);
   });
 
-  it('scope=all compares every theme file and only reports theme-only files', () => {
-    const r = scenario({
-      change: PR_101,
-      themeEdits: { 'snippets/old.liquid': 'x\n', 'layout/theme.liquid': '<html>stale</html>\n' },
-      env: { SCOPE: 'all', EVENT_NAME: 'workflow_dispatch', RUN_HEAD_SHA: '' },
-    });
-    assert.strictEqual(r.status, 1, r.output);
-    assert.match(r.output, /differs\s+layout\/theme\.liquid/);
-    assert.match(r.output, /extra\s+snippets\/old\.liquid/);
-    const pull = r.calls.find((c) => c.startsWith('theme pull'));
-    assert.ok(!pull.includes('--only'), 'full pull');
+  it('pushes only the changed files to the configured theme, deletes nothing, compares again', () => {
+    const r = run({ theme: 'old', repair: true });
+    assert.strictEqual(r.status, 0, r.log);
+    assert.deepStrictEqual(r.pushed, ['assets/style.css', 'sections/hero.liquid']);
+    const subs = r.calls.map((c) => c.split(' ')[1]);
+    assert.deepStrictEqual(subs, ['list', 'pull', 'list', 'push', 'pull'], 'role right before the push, pull after it');
+    const push = r.calls[3];
+    assert.ok(push.includes(`--theme ${THEME_ID} `) && push.includes('--nodelete'));
+    assert.match(push, /--only assets\/style\.css --only sections\/hero\.liquid$/);
+    assert.doesNotMatch(push, /allow-live|--live|--force/);
+    assert.strictEqual(r.onTheme('sections/hero.liquid'), 'hero 2\n');
+    assert.match(r.summary, /🔧 Repaired/);
+    assert.strictEqual(r.summary.match(/Compared 5 file/g).length, 2);
   });
 
-  it('refuses a theme_id that is not STAGING_THEME_ID and skips when no theme is configured', () => {
-    const wrong = scenario({ change: PR_101, env: { THEME_ID_INPUT: '111', REPAIR: 'true' } });
-    assert.strictEqual(wrong.status, 1, wrong.output);
-    assert.match(wrong.output, /Refusing to touch another theme/);
-    assert.deepStrictEqual(wrong.calls, []);
-
-    const unset = scenario({ change: PR_101, env: { THEME_ID_VAR: '' } });
-    assert.strictEqual(unset.status, 0, unset.output);
-    assert.match(unset.summary, /STAGING_THEME_ID/);
-    assert.deepStrictEqual(unset.calls, []);
-
-    const viaInput = scenario({ change: PR_101, env: { THEME_ID_VAR: '', THEME_ID_INPUT: THEME_ID } });
-    assert.strictEqual(viaInput.status, 0, viaInput.output);
+  it('refuses a main or live theme, also one that became live during the run', () => {
+    for (const roles of [['live'], ['main'], ['unpublished', 'live'], ['unpublished', 'MAIN'], ['unpublished', 'unknown-role']]) {
+      const r = run({ theme: 'old', repair: true, roles });
+      assert.deepStrictEqual([r.status, count(r, 'push')], [1, 0], r.log);
+      assert.match(r.summary, /Repair refused, nothing was pushed/);
+    }
+    const unreadable = run({ theme: 'old', repair: true, roles: ['unpublished', ' '] });
+    assert.deepStrictEqual([unreadable.status, count(unreadable, 'push')], [1, 0]);
+    assert.doesNotMatch(SOURCE, /--allow-live/);
   });
 
-  it('fails clearly without credentials', () => {
-    const r = scenario({ change: PR_101, env: { SHOPIFY_THEME_ACCESS_TOKEN: '' } });
-    assert.strictEqual(r.status, 1, r.output);
-    assert.match(r.output, /Missing Shopify auth/);
-    assert.deepStrictEqual(r.calls, []);
+  it('is red when the second comparison still differs', () => {
+    const r = run({ theme: 'old', repair: true, before: (d) => writeFileSync(join(d, 'push-lost'), '') });
+    assert.deepStrictEqual([r.status, count(r, 'push')], [1, 1], r.log);
+    assert.match(r.summary, /still differs after the repair/);
+  });
+
+  it('extra files stay on the theme and keep the run red', () => {
+    const r = run({ change: { ...CHANGE, 'layout/theme.liquid': null }, theme: 'old', repair: true });
+    assert.strictEqual(r.status, 1, r.log);
+    assert.strictEqual(r.onTheme('layout/theme.liquid'), BASE['layout/theme.liquid']);
+    assert.deepStrictEqual(r.pushed, ['assets/style.css', 'sections/hero.liquid']);
+  });
+
+  it('stops when staging has a newer commit, and when a name would be a pattern', () => {
+    const newer = run({ theme: 'old', repair: true, apiTip: 'b'.repeat(40) });
+    assert.deepStrictEqual([newer.status, count(newer, 'push')], [1, 0], newer.log);
+    assert.match(newer.summary, /staging has a newer commit/);
+    assert.strictEqual(readFileSync(join(newer.dir, 'api-header'), 'utf8'), 'Authorization: Bearer made-up-job-token\n');
+    const pattern = run({ change: { 'assets/a*.css': 'x' }, theme: 'old', repair: true });
+    assert.deepStrictEqual([pattern.status, count(pattern, 'push')], [1, 0], pattern.log);
+  });
+
+  it('is opt-in: the input by hand, the repository variable for automatic runs; no other theme can be given', () => {
+    const step = stepOf(COMPARE, 'Compare the connected theme');
+    assert.strictEqual(step.env.REPAIR, "${{ (github.event_name == 'workflow_dispatch' && inputs.repair) || (github.event_name == 'workflow_run' && vars.STAGING_THEME_SYNC_REPAIR == 'true') }}");
+    assert.strictEqual(step.env.THEME_ID, '${{ vars.STAGING_THEME_ID }}');
+    assert.deepStrictEqual(WF.on.workflow_dispatch.inputs.repair.default, false);
+    assert.deepStrictEqual(Object.keys(WF.on.workflow_dispatch.inputs), ['repair']);
+  });
+});
+
+describe('staging theme sync check: files that merchants edit', () => {
+  const edits = {
+    'templates/index.json': '{"sections":{"mine":{}}}', 'templates/page.mine.json': '{}', 'sections/header-group.json': '{"type":"header","mine":1}',
+    'config/settings_data.json': '{"current":"Mine"}', 'config/markets.json': '{}',
+  };
+  const same = (r) => { for (const [f, v] of Object.entries(edits)) assert.strictEqual(r.onTheme(f), v, f); };
+
+  it('are not reported', () => {
+    const r = run({ theme: (t) => write(t, edits) });
+    assert.strictEqual(r.status, 0, r.log);
+  });
+
+  it('are not overwritten by a repair, also when the push changed them', () => {
+    const change = { ...CHANGE, 'templates/index.json': '{"sections":{"dev":{}}}', 'config/settings_data.json': '{"current":"Dev"}' };
+    const r = run({ change, repair: true, theme: (t) => write(t, { ...edits, 'sections/hero.liquid': 'hero 1\n' }) });
+    assert.strictEqual(r.status, 0, r.log);
+    assert.deepStrictEqual(r.pushed, ['sections/hero.liquid']);
+    same(r);
+  });
+
+  it('changed store texts are reported, but not overwritten', () => {
+    const texts = '{"a":"Mine"}';
+    const r = run({ repair: true, theme: (t) => write(t, { 'locales/en.default.json': texts, 'sections/hero.liquid': 'hero 1\n' }) });
+    assert.strictEqual(r.status, 1, r.log);
+    assert.match(r.log, /differs\s+locales\/en\.default\.json/);
+    assert.deepStrictEqual(r.pushed, ['sections/hero.liquid']);
+    assert.strictEqual(r.onTheme('locales/en.default.json'), texts);
+  });
+});
+
+describe('staging theme sync check: (5) same rules as the preview workflows', () => {
+  const steps = [PREPARE, COMPARE].flatMap((j) => j?.steps || []);
+
+  it('the token is masked in the line after it is made, before its first use, and is nowhere else', () => {
+    const lines = SOURCE.split('\n').map((l) => l.trim());
+    const at = lines.findIndex((l) => l.includes('$(resolve_shopify_cli_token)'));
+    assert.strictEqual(lines[at + 1], '[ -z "$CLI_TOKEN" ] || echo "::add-mask::$CLI_TOKEN"');
+    const r = run({ theme: 'old', repair: true });
+    assert.ok(r.calls.every((c) => c.includes(`--password ${TOKEN}`)));
+    assert.ok(r.log.split('\n').includes(`::add-mask::${TOKEN}`));
+    assert.strictEqual(r.log.split(TOKEN).length, 2, 'only in the mask line');
+    for (const secret of [TOKEN, 'made-up-secret', 'made-up-job-token']) assert.ok(!r.summary.includes(secret));
+    assert.doesNotMatch(r.log, /made-up-(secret|id|job-token)/);
+  });
+
+  it('secrets by name, in one step of one job', () => {
+    assert.doesNotMatch(SOURCE, /secrets: inherit|toJSON\(\s*secrets/);
+    assert.doesNotMatch(JSON.stringify(PREPARE), /\bsecrets\./);
+    const keyed = COMPARE.steps.filter((s) => /\bsecrets\./.test(JSON.stringify(s)));
+    assert.deepStrictEqual(keyed.map((s) => s.name), ['Compare the connected theme with staging']);
+    for (const [k, v] of Object.entries(keyed[0].env)) if (/secrets/.test(v)) assert.strictEqual(v, `\${{ secrets.${k} }}`);
+    assert.deepStrictEqual([WF.permissions, PREPARE.permissions, COMPARE.permissions], [{}, { contents: 'read' }, { contents: 'read' }]);
+  });
+
+  it('no expression in a script: every value comes through env', () => {
+    for (const s of steps) assert.doesNotMatch(s.run || '', /\$\{\{/, s.name);
+  });
+
+  it('the job with the token has no checkout and runs nothing of the branch', () => {
+    assert.ok(COMPARE.steps.every((s) => !/checkout|cache/.test(s.uses || '')));
+    const code = COMPARE.steps.map((s) => s.run || '').join('\n');
+    assert.doesNotMatch(code, /\bnpx\b|npm (ci|test|run)|GITHUB_WORKSPACE/);
+    const checkout = PREPARE.steps.filter((s) => /checkout/.test(s.uses || ''));
+    assert.deepStrictEqual(checkout.map((s) => s.with['persist-credentials']), [false]);
+    const publish = yaml.load(readFileSync(join(SRC, 'preview', 'reusable-publish-pr-preview-store.yml'), 'utf8')).jobs.publish;
+    assert.strictEqual(stepOf(COMPARE, 'Shopify CLI for this job').run, stepOf(publish, 'Shopify CLI for this job').run);
+  });
+
+  it('a file name is only a name', () => {
+    const name = 'assets/$(touch ran)`touch ran`;|x.css';
+    const r = run({ change: { [name]: 'x' }, theme: 'old', repair: true });
+    assert.deepStrictEqual([r.status, count(r, 'push')], [1, 0], r.log);
+    assert.ok(r.log.includes(`missing  ${name}`));
+    const found = spawnSync('find', [r.dir, '-name', 'ran'], { encoding: 'utf8' });
+    assert.strictEqual(found.stdout, '');
   });
 });
