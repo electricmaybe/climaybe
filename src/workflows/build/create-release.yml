@@ -58,7 +58,8 @@ jobs:
           if [ "${{ github.event_name }}" = "push" ]; then
             TAG_NAME="${GITHUB_REF#refs/tags/}"
           else
-            git fetch --tags origin
+            # --force: a local tag may differ from origin (see "Generate release notes").
+            git fetch --tags --force origin
             TAG_NAME=$(git tag --merged HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
             if [ -z "$TAG_NAME" ]; then
               TAG_NAME=$(git tag --merged HEAD | grep -E '^v[0-9]+\.[0-9]+$' | sort -V | tail -1)
@@ -132,11 +133,14 @@ jobs:
           NOTES_FILE=".sys/release-notes/release-note-${TAG_NAME}.md"
           mkdir -p .sys/release-notes
 
-          git fetch --tags origin
+          # On a tag event, checkout@v4 points the local tag at the commit instead of
+          # the annotated tag object. Without --force: "would clobber existing tag".
+          git fetch --tags --force origin
 
-          PREV_TAG=$(git tag --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -Fxv "$TAG_NAME" | head -1 || true)
+          # Only tags contained in this one, so an older release is not compared with a newer tag.
+          PREV_TAG=$(git tag --merged "$TAG_NAME" --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -Fxv "$TAG_NAME" | head -1 || true)
           if [ -z "$PREV_TAG" ]; then
-            PREV_TAG=$(git tag --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+$' | grep -Fxv "$TAG_NAME" | head -1 || true)
+            PREV_TAG=$(git tag --merged "$TAG_NAME" --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+$' | grep -Fxv "$TAG_NAME" | head -1 || true)
           fi
 
           if [ -n "$PREV_TAG" ]; then
@@ -151,8 +155,9 @@ jobs:
           fi
 
           # Filter out noisy system-generated sync/merge commits so release notes stay readable.
+          # grep exits 1 when nothing is left (or counted, below); that must not end the step.
           FILTERED_COMMITS=$(printf '%s\n' "$COMMITS" | sed '/^[[:space:]]*$/d' | grep -Eiv \
-            '^Sync main → staging-|^Sync main -> staging-|^Merge pull request #|^Merge branch |^Merge live-.* into main \[hotfix-backport\]$|^chore: sync root to stores/.+ \[root-to-stores\]$|^chore: keep store root JSONs from stores/.+ \[stores-to-root\]$|^Update from Shopify for theme ')
+            '^Sync main → staging-|^Sync main -> staging-|^Merge pull request #|^Merge branch |^Merge live-.* into main \[hotfix-backport\]$|^chore: sync root to stores/.+ \[root-to-stores\]$|^chore: keep store root JSONs from stores/.+ \[stores-to-root\]$|^Update from Shopify for theme ' || true)
           if [ -z "$FILTERED_COMMITS" ]; then
             NOISY_ONLY_COMMITS=true
           else
@@ -161,7 +166,7 @@ jobs:
 
           # Score how many commit subjects follow conventional-commit style.
           TOTAL_COUNT=$(printf '%s\n' "$FILTERED_COMMITS" | sed '/^[[:space:]]*$/d' | wc -l | tr -d ' ')
-          CONVENTIONAL_COUNT=$(printf '%s\n' "$FILTERED_COMMITS" | sed '/^[[:space:]]*$/d' | grep -Eic '^(feat|fix|refactor|perf|docs|style|test|build|ci|chore|revert)(\([^)]+\))?!?: ')
+          CONVENTIONAL_COUNT=$(printf '%s\n' "$FILTERED_COMMITS" | sed '/^[[:space:]]*$/d' | grep -Eic '^(feat|fix|refactor|perf|docs|style|test|build|ci|chore|revert)(\([^)]+\))?!?: ' || true)
           if [ -z "$TOTAL_COUNT" ] || [ "$TOTAL_COUNT" -eq 0 ]; then
             TOTAL_COUNT=1
           fi

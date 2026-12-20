@@ -4,6 +4,16 @@
 
 ---
 
+## Release tagging and Create Release are safe to re-run (EM-4370)
+
+- `version-bump.yml` pushes the version commit and its tag with one `git push --atomic` (up to 3 attempts). If the tag is refused, main does not get the version commit either. Before, these were two pushes, so a refused tag left a version commit without a tag.
+- A re-run starts from the current tip of the branch. If this run's version commit is already on main without its tag, only the tag is added (no second bump). If the release is already complete, nothing changes. A new release never goes below an older version commit whose tag is missing.
+- The bump always makes a version commit, even when the files already contain the version, because a re-run uses that commit to see what was released. If the version tag already exists somewhere else, the job fails before it pushes.
+- `create-release.yml` and `version-bump.yml` fetch tags with `--force`. On a tag event, `actions/checkout@v4` replaces an annotated tag locally with the commit, and a plain `git fetch --tags` then stops with `would clobber existing tag`.
+- `create-release.yml` no longer stops without a message when no commit subject is conventional, or when every commit is filtered out as noise. "Changes since" now uses the previous tag contained in the release, never a newer one.
+- No new secret or permission. A repository gets this with `climaybe update`. GitHub re-runs a workflow with the files of its original commit, so runs from before the update keep the old behaviour.
+- Covered by `tests/workflows/release-automation.test.js` (runs the real steps against throwaway git repositories).
+
 ## Linear status sync writes as the OpenBot app (EM-4534)
 
 - `linear-status-sync.yml` accepts two new optional secrets: `LINEAR_OPENBOT_CLIENT_ID` and `LINEAR_OPENBOT_CLIENT_SECRET`. With both set, a client repo's Linear moves show the OpenBot app instead of a person. The `sync` job mints one OAuth `client_credentials` token per run (scope exactly `read,write`), masks it, reads `viewer { id app }` and continues only when `app` is `true` (a person's account is refused), and sends it as `Bearer`.
