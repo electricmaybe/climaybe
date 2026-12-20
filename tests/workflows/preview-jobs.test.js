@@ -151,7 +151,7 @@ function publish(ctx, alias, { themes = [], keys: given, curl } = {}) {
   mkdirSync(job.workspace);
   mkdirSync(job.runnerTemp);
   cpSync(join(ctx.dir, 'artifact'), join(job.runnerTemp, 'preview-in'), { recursive: true });
-  const unpack = runStep(stepOf(PUBLISH, 'Unpack the theme copy'), job, { STORE_ALIAS: alias });
+  const unpack = runStep(stepOf(PUBLISH, 'Unpack the theme copy'), job, { STORE_ALIAS: alias, THEME_BUILD: 'false' });
   if (unpack.status !== 0) return { ok: false, log: unpack.log };
   const bin = join(dir, 'bin');
   mkdirSync(bin);

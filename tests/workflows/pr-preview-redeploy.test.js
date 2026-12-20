@@ -374,6 +374,7 @@ describe('/redeploy: a failure is written and keeps the run red', () => {
   const failed = { result: 'failure', outputs: {} };
   const skipped = { result: 'skipped', outputs: {} };
   const CASES = {
+    'theme build failed': { prepare: { result: 'failure', outputs: { theme: 'true', build_result: 'failure' } }, 'check-store': skipped, publish: skipped },
     'could not be prepared': { prepare: failed, 'check-store': skipped, publish: skipped },
     'no climaybe.config.json': { prepare: { result: 'success', outputs: { theme: 'false' } }, 'check-store': skipped, publish: skipped },
     'secrets of a store are not set': { 'check-store': failed, publish: skipped },
@@ -395,6 +396,25 @@ describe('/redeploy: a failure is written and keeps the run red', () => {
       assert.deepStrictEqual([r.reactions, r.failed.length], [['confused'], 1], text);
     }
     for (const id of ['comment-on-pr', 'acknowledge']) for (const n of ['prepare', 'check-store', 'publish']) assert.ok(REDEPLOY.jobs[id].needs.includes(n), `${id} needs ${n}`);
+  });
+
+  it('a PR update writes a status when the theme could not be prepared or built, and only then', () => {
+    const job = UPDATE.jobs['comment-on-pr'];
+    const at = (needs) => [evaluate(job.if, { needs }), evaluate(job.with.failure_reason, { needs })];
+    const published = { result: 'success', outputs: { theme_id: '42' } };
+    const built = { result: 'failure', outputs: { theme: 'true', build_result: 'failure' } };
+    const broken = at({ prepare: built, publish: skipped });
+    assert.strictEqual(broken[0], true);
+    assert.match(broken[1], /^The theme build failed \(npm ci or climaybe build\)\. Nothing was published\.$/);
+    const other = at({ prepare: failed, publish: skipped });
+    assert.strictEqual(other[0], true);
+    assert.match(other[1], /could not be prepared or built/);
+    for (const [prepare, publish, runs] of [
+      [{ result: 'success', outputs: { theme: 'true', build_result: 'success' } }, published, true],
+      [{ result: 'success', outputs: { theme: 'true', build_result: 'skipped' } }, { ...published, result: 'failure' }, true],
+      [{ result: 'success', outputs: { theme: 'false' } }, skipped, false],
+      [skipped, skipped, false],
+    ]) assert.deepStrictEqual(at({ prepare, publish }), [runs, '']);
   });
 
   it('a good run has no status text and gets the rocket; a refused command writes nothing', async () => {

@@ -97,10 +97,18 @@ jobs:
           name: ${{ needs.prepare.outputs.artifact_name }}
           path: ${{ runner.temp }}/preview-in
 
+      - name: Download the compiled files
+        if: needs.prepare.outputs.theme_build == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.prepare.outputs.artifact_name }}-build
+          path: ${{ runner.temp }}/preview-in-build
+
       # Regular files only, also when the copy arrives: the archives are listed before they are
       # unpacked. No checkout in this job, so nothing of the PR can be run here.
       - name: Unpack the theme copy
         env:
+          THEME_BUILD: ${{ needs.prepare.outputs.theme_build }}
           STORE_ALIAS: ${{ inputs.store_alias }}
         run: |
           set -euo pipefail
@@ -110,21 +118,47 @@ jobs:
           rm -rf "$DIR"; mkdir -p "$DIR"
           unpack() {
             local list
+            names=""
             list="$(tar -tvzf "$1")"
             if [ -n "$(printf '%s\n' "$list" | grep -v '^[-d]' || true)" ]; then
               echo "::error::The theme copy has an entry that is not a regular file."
               exit 1
             fi
+            # Second argument: the paths that may be in this archive.
+            names="$(tar -tzf "$1")"
+            if grep -qvE "$2" <<<"$names" || grep -qE '(^|/)(\.\.|node_modules)(/|$)' <<<"$names"; then
+              echo "::error::The theme copy has an entry outside the theme folders."
+              exit 1
+            fi
             tar -xzf "$1" -C "$DIR" --no-same-owner --no-same-permissions
           }
-          unpack "$IN/theme.tar.gz"
+          THEME_PATHS='^\./((assets|blocks|config|layout|locales|sections|snippets|templates)/.*|\.shopifyignore|AGENTS\.md|DESIGN\.md)?$'
+          unpack "$IN/theme.tar.gz" "$THEME_PATHS"
+          # The compiled files come from the job that ran code of the PR: plain files in assets/ with the
+          # names the build writes. Without them nothing is published.
+          case "$THEME_BUILD" in
+            true)
+              BUILT="$RUNNER_TEMP/preview-in-build/build.tar.gz"
+              if [ ! -f "$BUILT" ]; then
+                echo "::error::The compiled files of the theme build are missing; see the build job."
+                exit 1
+              fi
+              unpack "$BUILT" '^\./(assets/([^/]+\.js|style\.css|critical\.css)?)?$'
+              if ! grep -qE '^\./assets/[^/]+$' <<<"$names"; then
+                echo "::error::The theme build gave no compiled file; see the build job."
+                exit 1
+              fi
+              ;;
+            false) ;;
+            *) echo "::error::It is not known whether this theme needs a build; see the prepare job."; exit 1 ;;
+          esac
           if [ -n "$STORE_ALIAS" ]; then
             (LC_ALL=C; [[ "$STORE_ALIAS" =~ ^[a-z0-9-]+$ ]]) || { echo "::error::Store alias may only have a-z, 0-9 and -."; exit 1; }
             if [ ! -f "$IN/$STORE_ALIAS/overlay.tar.gz" ]; then
               echo "::error::No prepared theme copy for store ${STORE_ALIAS}; see the prepare job."
               exit 1
             fi
-            unpack "$IN/$STORE_ALIAS/overlay.tar.gz"
+            unpack "$IN/$STORE_ALIAS/overlay.tar.gz" "$THEME_PATHS"
           fi
           if [ -n "$(find "$DIR" ! -type f ! -type d -print -quit)" ]; then
             echo "::error::The theme copy has an entry that is not a regular file."

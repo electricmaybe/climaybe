@@ -4,6 +4,24 @@
 
 ---
 
+## Compiled files: no commits on PR branches, built for every preview (EM-4430)
+
+**Cause.** `reusable-build.yml` committed `assets/style.css`, `assets/critical.css` and `assets/*.js` on every branch. After one merge, the other open PRs conflicted in these files. That commit was also a newer head commit without a preview run, so the preview stayed on the commit before the build.
+
+**Branch build.** It commits on `main`, `staging`, `develop`, `staging-*` and `live-*` only. On any other branch it is a check. After a merge the target branch has its compiled files 1 to 2 minutes later, from the build on that branch. `main-to-staging-stores.yml` also runs after the build on `main`, so `staging-<alias>` gets them too.
+
+**Preview build.** `reusable-prepare-pr-preview.yml` has a second job `build`, for PR updates and `/redeploy`. It builds the exact head commit with a read-only token, without a secret, a cache or outputs. The publish job takes only the compiled files from it, checks them, and publishes nothing when they are missing. A failed build gives a red run and a status in the preview comment.
+
+**No change** for repositories without the build package, without `package-lock.json` or without theme source files.
+
+**Existing repositories, once per repository**
+
+- Run `npx climaybe@latest update-workflows` and merge the result.
+- An open PR that already has compiled files from CI: take the version of the target branch once (`git checkout origin/<target> -- assets/style.css assets/critical.css` and the bundles in `assets/`) and push.
+- Own workflows that call `reusable-publish-pr-preview-store.yml` pass its new required inputs (see `pr-update.yml`).
+
+Covered by `tests/workflows/preview-build.test.js`.
+
 ## PR previews: a prepare job, then one publish job per store (EM-4677)
 
 **Jobs.** `pr-update.yml` and `/redeploy` (`pr-preview-redeploy.yml`) now run the same three parts:

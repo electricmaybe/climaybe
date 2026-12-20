@@ -222,6 +222,7 @@ jobs:
     with:
       pr_number: ${{ needs.gate.outputs.pr_number }}
       store_alias: ${{ matrix.alias }}
+      theme_build: ${{ needs.prepare.outputs.theme_build }}
     # One job per store. The lookup by name happens here, so that job receives the values of its
     # own store and no other secret. SHOPIFY_*_<ALIAS> first, then the unscoped name.
     secrets:
@@ -247,7 +248,8 @@ jobs:
       head_ref: ${{ needs.gate.outputs.head_ref }}
       head_sha: ${{ needs.gate.outputs.head_sha }}
       failure_reason: >-
-        ${{ needs.prepare.result != 'success' && 'The theme copy could not be prepared.'
+        ${{ needs.prepare.outputs.build_result == 'failure' && 'The theme build failed (npm ci or climaybe build). Nothing was published.'
+        || needs.prepare.result != 'success' && 'The theme copy could not be prepared or built. Nothing was published.'
         || needs.prepare.outputs.theme != 'true' && 'The base branch has no climaybe.config.json.'
         || needs.check-store.result != 'success' && 'The check before the push failed: the secrets of a store are not set, or the PR could not be read.'
         || needs.publish.result != 'success' && 'The theme could not be published.'

@@ -1,5 +1,9 @@
 # Prepare the theme copies for a PR preview. This workflow has no store secret.
-# - The PR checkout is data: files are read and copied, nothing in it is run.
+# - Job prepare: the PR checkout is data; files are read and copied, nothing in it is run. Every value
+#   that a later job relies on is decided here.
+# - Job build: the only place where code of the PR runs (npm ci, climaybe build-scripts, climaybe build).
+#   Read-only token, no secret, no cache, no outputs. Its result is one more artifact with the compiled
+#   files, named <artifact_name>-build. The publish job checks it before it is used.
 # - The store config (climaybe.config.json) and the look-here helper come from the base branch.
 # - The result is one artifact, preview-themes (see unique_artifact): theme.tar.gz (all stores) and, per store,
 #   <alias>/overlay.tar.gz (stores/<alias>/ JSON, highlight) and <alias>/look-here.json.
@@ -80,6 +84,12 @@ on:
       artifact_name:
         description: "Name of the artifact with the theme copies"
         value: ${{ jobs.prepare.outputs.artifact_name }}
+      theme_build:
+        description: "'true': the compiled files are in the artifact <artifact_name>-build and must be added to the copy"
+        value: ${{ jobs.prepare.outputs.theme_build }}
+      build_result:
+        description: "Result of the build job: success, failure, cancelled or skipped"
+        value: ${{ jobs.build.result }}
 
 jobs:
   prepare:
@@ -92,6 +102,9 @@ jobs:
       store_alias: ${{ steps.resolve.outputs.store_alias }}
       store_alias_secret: ${{ steps.resolve.outputs.store_alias_secret }}
       artifact_name: ${{ steps.artifact.outputs.name }}
+      theme_build: ${{ steps.source.outputs.theme_build || 'false' }}
+      build_scripts: ${{ steps.source.outputs.scripts }}
+      build_styles: ${{ steps.source.outputs.styles }}
     steps:
       # A long-lived runner keeps the work folder between jobs.
       - name: Start with an empty work folder
@@ -175,6 +188,8 @@ jobs:
               - 'templates/**'
               - '_scripts/**'
               - '_styles/**'
+              - 'tailwind.config.*'
+              - 'postcss.config.*'
               - 'shopify.theme.toml'
               - 'stores/**'
 
@@ -296,6 +311,26 @@ jobs:
           console.log(`store_alias=${targets[0]?.alias || ''}`);
           console.log(`store_alias_secret=${targets[0]?.alias_secret || ''}`);
           NODE
+
+      # Compiled files are not committed on PR branches (see reusable-build.yml), so the job build makes
+      # them. Same conditions as there, and only with the build package. Looks at file names only.
+      - name: Look for theme source files
+        id: source
+        if: steps.resolve.outputs.theme == 'true'
+        run: |
+          cd "$GITHUB_WORKSPACE/pr-head"
+          SCRIPTS=false
+          STYLES=false
+          if ls _scripts/*.js >/dev/null 2>&1; then SCRIPTS=true; fi
+          if [ -f _styles/main.css ] || [ -f _styles/critical.css ]; then STYLES=true; fi
+          BUILD=false
+          if [ "$SCRIPTS" = "true" ] || [ "$STYLES" = "true" ]; then
+            if [ -f package-lock.json ] && [ -f .github/workflows/reusable-build.yml ]; then BUILD=true; fi
+          fi
+          echo "theme_build=$BUILD" >> "$GITHUB_OUTPUT"
+          echo "scripts=$SCRIPTS" >> "$GITHUB_OUTPUT"
+          echo "styles=$STYLES" >> "$GITHUB_OUTPUT"
+          echo "Theme build: $BUILD (scripts: $SCRIPTS, styles: $STYLES)"
 
       # "Look here" lines for the preview comment: the pages this PR changed, per store. The helper
       # reads the PR (GitHub API) and the checkout and writes one JSON file per store. PR text never
@@ -441,6 +476,117 @@ jobs:
         with:
           name: ${{ steps.artifact.outputs.name }}
           path: ${{ runner.temp }}/preview-out/pack
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+
+  # Runs code of the PR. /redeploy runs in the context of the default branch, so this job neither
+  # restores nor saves a cache, and npm has a cache folder of its own in runner.temp. It has no outputs,
+  # so nothing the code of the PR writes for the runner reaches another job.
+  build:
+    needs: [prepare]
+    if: needs.prepare.outputs.theme_build == 'true'
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Start with an empty work folder
+        run: |
+          cd "$RUNNER_TEMP"
+          find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
+      - name: Check out the PR
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.head_sha }}
+          path: pr-head
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      # The old copies are removed first, and fresh ones must be there afterwards: `climaybe build` can
+      # end with exit code 0 when Tailwind failed.
+      - name: Build the theme files
+        env:
+          HAS_SCRIPTS: ${{ needs.prepare.outputs.build_scripts }}
+          HAS_STYLES: ${{ needs.prepare.outputs.build_styles }}
+        run: |
+          set -euo pipefail
+          SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          fail() {
+            echo "::error title=Theme build failed::$1 Nothing is published."
+            printf '### Theme build failed\n\n%s Nothing is published.\n' "$1" >> "$SUMMARY" || true
+            exit 1
+          }
+          BUILD_HOME="$(mktemp -d "$RUNNER_TEMP/theme-build.XXXXXX")"
+          mkdir "$BUILD_HOME/home"
+          pr() {
+            env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE -u GITHUB_STEP_SUMMARY \
+              HOME="$BUILD_HOME/home" npm_config_cache="$BUILD_HOME/npm-cache" "$@"
+          }
+          cd "$GITHUB_WORKSPACE/pr-head"
+
+          SCRIPT_FILES=()
+          STYLE_FILES=()
+          if [ "$HAS_SCRIPTS" = "true" ]; then
+            for SOURCE in _scripts/*.js; do
+              NAME="${SOURCE##*/}"
+              if [ "$NAME" = "main.js" ]; then NAME=index.js; fi
+              SCRIPT_FILES+=("assets/$NAME")
+            done
+          fi
+          if [ -f _styles/main.css ]; then STYLE_FILES+=(assets/style.css); fi
+          if [ -f _styles/critical.css ]; then STYLE_FILES+=(assets/critical.css); fi
+          for FILE in "${SCRIPT_FILES[@]}" "${STYLE_FILES[@]}"; do rm -rf -- "$FILE"; done
+
+          pr npm ci || fail "npm ci failed."
+          if [ "$HAS_SCRIPTS" = "true" ]; then
+            pr npx --no-install climaybe build-scripts || fail "climaybe build-scripts failed."
+          fi
+          if [ "$HAS_STYLES" = "true" ]; then
+            pr env NODE_ENV=production npx --no-install climaybe build || fail "climaybe build failed."
+          fi
+
+          for FILE in "${STYLE_FILES[@]}"; do
+            [ -s "$FILE" ] || fail "The build wrote no $FILE."
+          done
+          # A script that another one imports has no file of its own.
+          if [ "$HAS_SCRIPTS" = "true" ]; then
+            FOUND=false
+            for FILE in "${SCRIPT_FILES[@]}"; do if [ -f "$FILE" ]; then FOUND=true; fi; done
+            [ "$FOUND" = "true" ] || fail "The build wrote no script into assets/."
+          fi
+
+      # The files that reusable-build.yml commits on other branches, and nothing else of this folder.
+      # The publish job has the last word on what is in here.
+      - name: Pack the compiled files
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/preview-build"
+          rm -rf "$OUT"; mkdir -p "$OUT/files/assets"
+          cd "$GITHUB_WORKSPACE/pr-head"
+          if [ -L assets ] || [ ! -d assets ]; then echo "::error::assets is not a folder after the build."; exit 1; fi
+          for FILE in assets/*.js assets/style.css assets/critical.css; do
+            if [ ! -e "$FILE" ] && [ ! -L "$FILE" ]; then continue; fi
+            if [ -L "$FILE" ] || [ ! -f "$FILE" ]; then
+              echo "::error::The build left something that is not a regular file in assets/."
+              exit 1
+            fi
+            cp -- "$FILE" "$OUT/files/assets/"
+          done
+          tar -czf "$OUT/build.tar.gz" -C "$OUT/files" .
+
+      - name: Upload the compiled files
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.prepare.outputs.artifact_name }}-build
+          path: ${{ runner.temp }}/preview-build/build.tar.gz
+          if-no-files-found: error
           compression-level: 0
           retention-days: 1
           overwrite: true
