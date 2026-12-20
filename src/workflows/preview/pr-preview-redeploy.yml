@@ -1,6 +1,7 @@
 # climaybe — Redeploy PR preview theme via `/redeploy` comment.
 # Pushes the PR head to its unpublished climaybe-pr-<n>[-<alias>] theme again (same theme,
-# updated in place) without a new commit.
+# updated in place) without a new commit. One fixed commit of an open PR of this repository; the
+# result, also a failure, goes into the one preview comment.
 
 name: PR Preview Redeploy
 
@@ -9,6 +10,21 @@ on:
     types: [created]
 
 permissions: {}
+
+# One /redeploy per PR at a time; a later one waits. Nothing is cancelled while it runs: who may use
+# the command is known only inside the run. Every other comment gets a group of its own.
+concurrency:
+  group: >-
+    ${{ github.event.issue.pull_request
+    && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+    && (github.event.comment.body == '/redeploy'
+    || startsWith(github.event.comment.body, '/redeploy ')
+    || startsWith(github.event.comment.body, fromJSON('"/redeploy\t"'))
+    || startsWith(github.event.comment.body, fromJSON('"/redeploy\r"'))
+    || startsWith(github.event.comment.body, fromJSON('"/redeploy\n"')))
+    && format('pr-preview-redeploy-{0}', github.event.issue.number)
+    || format('pr-preview-redeploy-other-{0}', github.run_id) }}
+  cancel-in-progress: false
 
 jobs:
   gate:
@@ -20,7 +36,7 @@ jobs:
       # Reads the PR, reacts to the comment.
       pull-requests: write
     outputs:
-      allowed: ${{ steps.gate.outputs.allowed }}
+      allowed: ${{ steps.target.outputs.allowed || 'false' }}
       pr_number: ${{ steps.gate.outputs.pr_number }}
       head_sha: ${{ steps.gate.outputs.head_sha }}
       head_ref: ${{ steps.gate.outputs.head_ref }}
@@ -92,10 +108,38 @@ jobs:
 
             core.setOutput('allowed', 'true');
             core.setOutput('pr_number', String(pr.number));
+            core.setOutput('pr_state', pr.state);
             core.setOutput('head_sha', pr.head.sha);
             core.setOutput('head_ref', pr.head.ref);
             core.setOutput('base_ref', pr.base.ref);
             core.setOutput('base_sha', pr.base.sha);
+
+      # The run works with this one commit; a later push to the PR does not change it.
+      - name: Check the pull request
+        id: target
+        if: steps.gate.outputs.allowed == 'true'
+        uses: actions/github-script@v7
+        env:
+          PR_STATE: ${{ steps.gate.outputs.pr_state }}
+          HEAD_SHA: ${{ steps.gate.outputs.head_sha }}
+        with:
+          script: |
+            if (process.env.PR_STATE !== 'open') {
+              core.setOutput('allowed', 'false');
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body: '⚠️ `/redeploy` only supports open pull requests.',
+              });
+              return;
+            }
+            if (!/^[0-9a-f]{40}$/.test(process.env.HEAD_SHA || '')) {
+              core.setOutput('allowed', 'false');
+              core.setFailed('The head of the PR is not a full commit id.');
+              return;
+            }
+            core.setOutput('allowed', 'true');
 
   prepare:
     needs: [gate]
@@ -113,9 +157,62 @@ jobs:
       # issue_comment runs on the default branch: its last commit has the helper.
       helper_sha: ${{ github.sha }}
 
-  publish:
+  # Right before the push, per store: is the commit still the head, and does a store of a
+  # multi-store repository have secrets of its own? Sees only if a secret is set, never its value.
+  check-store:
     needs: [gate, prepare]
     if: needs.prepare.outputs.theme == 'true'
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.prepare.outputs.preview_targets_json) }}
+    permissions:
+      pull-requests: read
+    outputs:
+      superseded: ${{ steps.check.outputs.superseded }}
+    steps:
+      - name: Check the head commit and the store secrets
+        id: check
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ needs.gate.outputs.pr_number }}
+          HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
+          ALIAS_SECRET: ${{ matrix.alias_secret }}
+          MULTI_STORE: ${{ needs.prepare.outputs.multi_store }}
+          HAS_STORE_URL: ${{ secrets[format('SHOPIFY_STORE_URL_{0}', matrix.alias_secret)] != '' }}
+          HAS_STORE_TOKEN: ${{ secrets[format('SHOPIFY_THEME_ACCESS_TOKEN_{0}', matrix.alias_secret)] != '' }}
+          HAS_APP: ${{ secrets.SHOP_CLIENT_ID != '' && secrets.SHOP_CLIENT_SECRET != '' }}
+        with:
+          script: |
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: Number(process.env.PR_NUMBER),
+            });
+            if (pr.state !== 'open' || pr.head.sha !== process.env.HEAD_SHA) {
+              core.notice('The PR was closed or has a newer commit; this run publishes nothing.');
+              core.setOutput('superseded', 'true');
+              return;
+            }
+            // One store: the unscoped names are the names of that store.
+            if (process.env.MULTI_STORE !== 'true') return;
+            const suffix = process.env.ALIAS_SECRET;
+            const missing = [];
+            if (process.env.HAS_STORE_URL !== 'true') missing.push(`SHOPIFY_STORE_URL_${suffix}`);
+            // The app credentials have no per-store name; the token made from them is for the store asked.
+            if (process.env.HAS_APP !== 'true' && process.env.HAS_STORE_TOKEN !== 'true') {
+              missing.push(`SHOPIFY_THEME_ACCESS_TOKEN_${suffix} (or SHOP_CLIENT_ID and SHOP_CLIENT_SECRET)`);
+            }
+            if (missing.length) core.setFailed(`Not set for this store: ${missing.join(', ')}. The secrets of the default store are not used.`);
+
+  publish:
+    needs: [gate, prepare, check-store]
+    if: needs.prepare.outputs.theme == 'true' && needs.check-store.outputs.superseded != 'true'
+    # Same group in pr-update.yml: one push at a time to the theme of this PR and store.
+    concurrency:
+      group: pr-preview-theme-${{ needs.gate.outputs.pr_number }}-${{ matrix.alias }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
@@ -135,7 +232,9 @@ jobs:
       SHOP_ACCESS_TOKEN: ${{ secrets.SHOP_ACCESS_TOKEN }}
 
   comment-on-pr:
-    needs: [gate, prepare, publish]
+    needs: [gate, prepare, check-store, publish]
+    # Also after a failure: the comment then says so and has no link.
+    if: "!cancelled() && needs.gate.outputs.allowed == 'true' && needs.check-store.outputs.superseded != 'true'"
     permissions:
       pull-requests: write
     uses: ./.github/workflows/reusable-comment-on-pr.yml
@@ -147,22 +246,35 @@ jobs:
       # issue_comment payload has no pull_request.head; pass the published PR head.
       head_ref: ${{ needs.gate.outputs.head_ref }}
       head_sha: ${{ needs.gate.outputs.head_sha }}
+      failure_reason: >-
+        ${{ needs.prepare.result != 'success' && 'The theme copy could not be prepared.'
+        || needs.prepare.outputs.theme != 'true' && 'The base branch has no climaybe.config.json.'
+        || needs.check-store.result != 'success' && 'The check before the push failed: the secrets of a store are not set, or the PR could not be read.'
+        || needs.publish.result != 'success' && 'The theme could not be published.'
+        || '' }}
 
   acknowledge:
-    needs: [gate, comment-on-pr]
-    if: needs.gate.outputs.allowed == 'true' && always()
+    needs: [gate, prepare, check-store, publish, comment-on-pr]
+    if: "!cancelled() && needs.gate.outputs.allowed == 'true'"
     runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     permissions:
       pull-requests: write
     steps:
       - name: React to /redeploy comment
         uses: actions/github-script@v7
+        env:
+          SUPERSEDED: ${{ needs.check-store.outputs.superseded == 'true' || needs.comment-on-pr.outputs.superseded == 'true' }}
         with:
           script: |
-            const ok = '${{ needs.comment-on-pr.result }}' === 'success';
+            if (process.env.SUPERSEDED === 'true') {
+              core.info('A newer commit or run has taken over; no reaction.');
+              return;
+            }
+            const ok = '${{ needs.publish.result }}' === 'success' && '${{ needs.comment-on-pr.result }}' === 'success';
             await github.rest.reactions.createForIssueComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
               comment_id: context.payload.comment.id,
               content: ok ? 'rocket' : 'confused',
             });
+            if (!ok) core.setFailed('The preview was not published; see the preview comment and the failed job.');

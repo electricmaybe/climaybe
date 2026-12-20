@@ -68,6 +68,9 @@ on:
       preview_targets_json:
         description: "JSON array of { alias, alias_secret }"
         value: ${{ jobs.prepare.outputs.preview_targets_json }}
+      multi_store:
+        description: "'true' when the config has more than one store"
+        value: ${{ jobs.prepare.outputs.multi_store }}
       store_alias:
         description: "First store alias"
         value: ${{ jobs.prepare.outputs.store_alias }}
@@ -85,6 +88,7 @@ jobs:
       theme: ${{ steps.resolve.outputs.theme || 'false' }}
       skip_preview: ${{ steps.decide.outputs.skip_preview }}
       preview_targets_json: ${{ steps.resolve.outputs.preview_targets_json }}
+      multi_store: ${{ steps.resolve.outputs.multi_store }}
       store_alias: ${{ steps.resolve.outputs.store_alias }}
       store_alias_secret: ${{ steps.resolve.outputs.store_alias_secret }}
       artifact_name: ${{ steps.artifact.outputs.name }}
@@ -288,6 +292,7 @@ jobs:
           const targets = aliases.map((alias) => ({ alias, alias_secret: aliasToSecret(alias) }));
           console.log('theme=true');
           console.log(`preview_targets_json=${JSON.stringify(targets)}`);
+          console.log(`multi_store=${keys.length > 1}`);
           console.log(`store_alias=${targets[0]?.alias || ''}`);
           console.log(`store_alias_secret=${targets[0]?.alias_secret || ''}`);
           NODE

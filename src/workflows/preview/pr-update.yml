@@ -53,6 +53,10 @@ jobs:
   publish:
     needs: [prepare]
     if: needs.prepare.outputs.theme == 'true'
+    # Same group in pr-preview-redeploy.yml: one push at a time to the theme of this PR and store.
+    concurrency:
+      group: pr-preview-theme-${{ github.event.pull_request.number }}-${{ matrix.alias }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:

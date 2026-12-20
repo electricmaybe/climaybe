@@ -34,15 +34,26 @@ on:
         type: string
         default: ''
         description: "PR head commit that was published (see head_ref)."
+      failure_reason:
+        required: false
+        type: string
+        default: ''
+        description: "One short sentence. When set, the comment says that the preview failed and has no preview link."
+    outputs:
+      superseded:
+        description: "'true' when a newer commit or run has taken over; the comment was left as it is"
+        value: ${{ jobs.comment.outputs.superseded }}
 
 jobs:
   comment:
     runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     permissions:
       pull-requests: write
+    outputs:
+      superseded: ${{ steps.head.outputs.superseded == 'true' || steps.comment.outputs.superseded == 'true' }}
     steps:
       - name: Download preview fragments (multi-store / matrix publish)
-        if: inputs.use_preview_fragments == 'true'
+        if: inputs.use_preview_fragments == 'true' && inputs.failure_reason == ''
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
@@ -51,7 +62,28 @@ jobs:
           # runner.temp is emptied for every job; a work folder can keep files of older runs.
           path: ${{ runner.temp }}/preview-fragments
 
+      - name: Read the current head of the PR
+        id: head
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+          HEAD_SHA: ${{ inputs.head_sha || github.event.pull_request.head.sha }}
+        with:
+          script: |
+            if (!process.env.HEAD_SHA) return;
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: Number(process.env.PR_NUMBER),
+            });
+            if (pr.head.sha !== process.env.HEAD_SHA) {
+              core.notice('The PR has a newer commit; the preview comment is left as it is.');
+              core.setOutput('superseded', 'true');
+            }
+
       - name: Post preview comment
+        id: comment
+        if: steps.head.outputs.superseded != 'true'
         uses: actions/github-script@v7
         env:
           SHOPIFY_STORE_URL: ${{ inputs.store_alias_secret && secrets[format('SHOPIFY_STORE_URL_{0}', inputs.store_alias_secret)] || secrets.SHOPIFY_STORE_URL }}
@@ -62,6 +94,10 @@ jobs:
           PR_NUMBER: ${{ inputs.pr_number }}
           STORE_ALIAS: ${{ inputs.store_alias }}
           USE_PREVIEW_FRAGMENTS: ${{ inputs.use_preview_fragments }}
+          FAILURE_REASON: ${{ inputs.failure_reason }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         with:
           script: |
             const fs = require('fs');
@@ -217,7 +253,10 @@ jobs:
             // look-here-render:end
 
             const fullSha = process.env.HEAD_SHA_INPUT || context.payload.pull_request?.head?.sha || context.sha || '';
-            const parts = [
+            const hasLink = (f) => Boolean(lhHost(f.store_host)) && /^\d+$/.test(String(f.theme_id || ''));
+            const failure = process.env.FAILURE_REASON
+              || (useFragments && !fragments.some(hasLink) ? 'The links of the published theme could not be loaded.' : '');
+            let parts = [
               marker,
               fullSha ? `<!-- climaybe-preview-sha:${fullSha} -->` : '',
               '## 🎨 Theme Preview Generated',
@@ -236,7 +275,7 @@ jobs:
               const byAlias = [...uniqueByAlias.values()].sort((a, b) => String(a.alias).localeCompare(String(b.alias)));
               // Hidden copy of the first general link: every Store QA version takes the first
               // preview address of the comment when it has no store alias, so it must come first.
-              const general = byAlias.find((f) => lhHost(f.store_host) && /^\d+$/.test(String(f.theme_id || '')));
+              const general = byAlias.find(hasLink);
               if (general) {
                 parts.splice(1, 0, `<!-- climaybe-preview-url: https://${lhHost(general.store_host)}?preview_theme_id=${general.theme_id} -->`);
               }
@@ -257,11 +296,6 @@ jobs:
                   parts.push('', `- [${alias} preview](${previewUrl}) · [${alias} editor preview](${editorUrl})`);
                 }
               }
-            } else if (useFragments) {
-              parts.push(
-                '',
-                '*(Could not load per-store preview fragments from workflow artifacts; see the publish job logs.)*'
-              );
             } else {
               const storeDomain = (process.env.SHOPIFY_STORE_URL || '')
                 .replace(/^https?:\/\//, '')
@@ -296,6 +330,23 @@ jobs:
               'Comment `/redeploy` on this PR to push the preview again.',
               `*Updated: ${updatedAt}*`
             );
+            if (failure) {
+              // No preview link and no climaybe-preview-sha marker: Store QA finds nothing to test.
+              parts = [
+                marker,
+                '## ⚠️ Theme Preview Failed',
+                '',
+                `**Commit:** ${fullSha}`,
+                `**Status:** ${failure}${process.env.RUN_URL ? ` [Open the run](${process.env.RUN_URL})` : ''}`,
+                '',
+                '---',
+                'Comment `/redeploy` on this PR to try again.',
+                `*Updated: ${updatedAt}*`,
+              ];
+            }
+            // Which run wrote the comment: an older one never replaces it.
+            const runId = Number(process.env.RUN_ID) || 0;
+            if (runId) parts.push(`<!-- climaybe-preview-run:${runId} -->`);
             const body = parts.join('\n');
 
             const comments = await github.paginate(github.rest.issues.listComments, {
@@ -312,6 +363,14 @@ jobs:
                 return botLike && previewLike;
               })
               .sort((a, b) => a.id - b.id);
+
+            // Run ids only go up. A run that somebody starts again keeps its id, so it may write.
+            const writtenBy = Math.max(0, ...managed.map((c) => Number(/<!-- climaybe-preview-run:(\d+) -->/.exec(c.body)?.[1]) || 0));
+            if (runId && writtenBy > runId && process.env.RUN_ATTEMPT === '1') {
+              core.notice('A newer run wrote the preview comment; it is left as it is.');
+              core.setOutput('superseded', 'true');
+              return;
+            }
 
             if (managed.length > 0) {
               const keep = managed[managed.length - 1];
@@ -336,3 +395,4 @@ jobs:
                 body
               });
             }
+            if (failure) core.setFailed(failure);

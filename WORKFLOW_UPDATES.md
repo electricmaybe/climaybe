@@ -22,7 +22,11 @@
 
 **Secrets.** `pr-close.yml` passes the five named values of one store to the cleanup job, like the publish jobs. Tokens made at run time are masked in the line after they are made.
 
-**`/redeploy`.** The commenter needs write permission on the repository, in addition to the author association.
+**`/redeploy`.** The commenter needs write permission on the repository, in addition to the author association. It works for open PRs, one at a time per PR, and publishes one fixed commit. In a multi-store repository each store needs `SHOPIFY_STORE_URL_<ALIAS>`, plus `SHOPIFY_THEME_ACCESS_TOKEN_<ALIAS>` or the app credentials; the unscoped names are not used instead. A failure is written into the preview comment and the run fails.
+
+**Preview comment and theme.** An older run never replaces the comment of a newer one. The theme list is checked before a push, and id, name and role of the theme after it.
+
+**PR close.** The stores come from the config of the PR's base commit, so the cleanup covers the stores that were published.
 
 **Share.** `reusable-share-theme.yml` uses an artifact name of its own per call (`unique_artifact` and the output `artifact_name` of the prepare workflow), so it can be called more than once in a run.
 

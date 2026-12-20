@@ -45,7 +45,7 @@ jobs:
     runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     permissions: {}
     outputs:
-      theme_id: ${{ steps.push.outputs.theme_id }}
+      theme_id: ${{ steps.check.outputs.theme_id }}
       theme_name: ${{ steps.push.outputs.theme_name }}
       share_output: ${{ steps.push.outputs.share_output }}
     steps:
@@ -284,8 +284,17 @@ jobs:
             cat "$LIST_ERR" || true
             exit 1
           fi
+          # {"themes":[...]} (CLI 5) or the bare list of older versions; every theme with an id, a name
+          # and a role, no id twice. Any other answer: no theme is reused or created.
+          if [ "$(printf '%s' "$LIST_OUT" | jq -r -s 'length == 1 and (.[0] | (.themes? // .)
+            | type == "array" and all(.[]; type == "object" and (.id | tostring | test("^[0-9]+$"))
+              and (.name | type) == "string" and (.role | type) == "string" and .role != "")
+              and (map(.id | tostring) | length == (unique | length)))' 2>/dev/null || true)" != "true" ]; then
+            echo "::error::shopify theme list gave no valid list of themes; nothing was pushed."
+            exit 1
+          fi
           EXISTING_ID="$(printf '%s' "$LIST_OUT" | jq -r --arg n "$PREVIEW_THEME_NAME" \
-            '[ .. | objects | select(has("id") and has("name")) | select(.name == $n and ((.role // "") | ascii_downcase) == "unpublished") | .id ] | sort | first // empty' 2>/dev/null || true)"
+            '[ (.themes? // .)[] | select(.name == $n and ((.role // "") | ascii_downcase) == "unpublished") | .id ] | sort | first // empty')"
 
           OUTPUT_FILE="$(mktemp)"
           ERR_FILE="$(mktemp)"
@@ -336,16 +345,35 @@ jobs:
 
           echo "theme_id=$THEME_ID" >> "$GITHUB_OUTPUT"
           echo "theme_name=${THEME_NAME:-$PREVIEW_THEME_NAME}" >> "$GITHUB_OUTPUT"
+          echo "expected_id=$EXISTING_ID" >> "$GITHUB_OUTPUT"
+          echo "expected_name=$PREVIEW_THEME_NAME" >> "$GITHUB_OUTPUT"
           {
             echo "share_output<<SHARE_EOF"
             echo "$OUTPUT"
             echo "SHARE_EOF"
           } >> "$GITHUB_OUTPUT"
 
+      # No link goes out for a theme that is not the one this job meant to push.
+      - name: Check the pushed theme
+        id: check
+        env:
+          PUSH_OUTPUT: ${{ steps.push.outputs.share_output }}
+          EXPECTED_ID: ${{ steps.push.outputs.expected_id }}
+          EXPECTED_NAME: ${{ steps.push.outputs.expected_name }}
+        run: |
+          set -euo pipefail
+          THEME_ID="$(printf '%s' "$PUSH_OUTPUT" | jq -r --arg id "$EXPECTED_ID" --arg name "$EXPECTED_NAME" \
+            '.theme | select(.name == $name and .role == "unpublished" and ($id == "" or (.id | tostring) == $id)) | .id' 2>/dev/null || true)"
+          if ! [[ "$THEME_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::The pushed theme is not the unpublished theme ${EXPECTED_NAME}${EXPECTED_ID:+ (id ${EXPECTED_ID})}; no link is posted."
+            exit 1
+          fi
+          echo "theme_id=$THEME_ID" >> "$GITHUB_OUTPUT"
+
       - name: Write preview fragment for PR comment
         env:
           STORE_ALIAS: ${{ inputs.store_alias }}
-          THEME_ID: ${{ steps.push.outputs.theme_id }}
+          THEME_ID: ${{ steps.check.outputs.theme_id }}
           SHOPIFY_STORE_URL: ${{ secrets.SHOPIFY_STORE_URL }}
         run: |
           cd "$RUNNER_TEMP"
