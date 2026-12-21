@@ -126,7 +126,11 @@ function fixture(t, read = scaffold(t, { voldt_euro_preview: true, stores: { eur
       state.requests.push([url, opts.headers ?? {}]);
       state.calls.push('verify');
       state.onVerify?.();
-      const { status, location, cookies = [] } = state.respond?.(url) ?? { status: 200 };
+      const {
+        status,
+        location,
+        cookies = [],
+      } = state.respond?.(url, opts.headers?.cookie) ?? { status: 200 };
       const headers = new Headers();
       if (location) headers.set('location', location);
       for (const cookie of cookies) headers.append('set-cookie', cookie);
@@ -303,6 +307,48 @@ describe('Voldt Euro delivery', () => {
     assert.ok(f.comments[0].body.includes(start));
     assert.ok(!f.comments[0].body.includes('opaque'));
     assert.equal(f.pr.draft, true);
+  });
+  it('renders the intended Euro theme only with the anonymous essential cookie from the 302', async (t) => {
+    const f = fixture(t);
+    const euro = 'https://voldt.eu/?preview_theme_id=123';
+    const essential = '_shopify_essential=fixture%3D';
+    f.respond = (url, cookie) => {
+      if (url.includes(store)) return { status: 301, location: euro };
+      if (url === euro)
+        return { status: 302, location: '/', cookies: [essential + '; Secure; HttpOnly; Path=/'] };
+      f.page = cookie === essential ? f.html : f.html.replace(':123 -->', ':456 -->');
+      return { status: 200 };
+    };
+    await f.deliver();
+    await f.deliver();
+    assert.deepEqual(
+      f.requests.map(([, headers]) => Boolean(headers.cookie)),
+      [false, false, true, false, false, true],
+    );
+    assert.equal(f.comments.length, 1);
+    assert.ok(!JSON.stringify([f.records, f.comments]).includes('fixture%3D'));
+    assert.equal(f.pr.draft, true);
+  });
+  it('rejects essential cookies from the store or a foreign domain and never forwards them to the store', async (t) => {
+    const f = fixture(t);
+    const cookie = '_shopify_essential=fixture; Secure; Path=/';
+    const responses = [
+      { status: 301, location: '/next', cookies: [cookie, cookie + '; Domain=voldt.eu'] },
+      { status: 302, location: 'https://voldt.eu/start' },
+      {
+        status: 302,
+        location: '/check',
+        cookies: [cookie + '; Domain=eu', cookie + '; Domain=other.example'],
+      },
+      { status: 302, location: 'https://' + store + '/end', cookies: [cookie + '; Domain=.voldt.eu'] },
+      { status: 200 },
+    ];
+    f.respond = () => responses.shift();
+    f.page = '<!-- euro:' + sha + ':456 -->';
+    await assert.rejects(f.deliver(), /Signed-out preview failed/);
+    assert.equal(f.requests.length, 5);
+    assert.ok(f.requests.every(([, headers]) => !headers.cookie));
+    assert.equal(f.comments.length, 0);
   });
   it('respects cookie path boundaries and removal during the anonymous session', async (t) => {
     const f = fixture(t);

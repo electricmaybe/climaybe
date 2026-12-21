@@ -327,10 +327,12 @@ async function verifyEuroPreview(fetch, start, sha, id) {
 
   function remember(url, header) {
     const [pair, ...fields] = header.split(';');
-    // Accept only RFC 6265 cookie octets in these two preview values.
-    const match = /^(preview_theme|preview_theme_id)=([\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*)$/.exec(pair.trim());
+    // Accept only RFC 6265 cookie octets in the anonymous cookie allowlist.
+    const match = /^(preview_theme|preview_theme_id|_shopify_essential)=([\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*)$/.exec(pair.trim());
     if (!match) return;
     const [, name, value] = match;
+    // Only the canonical Euro storefront may establish this anonymous session.
+    if (name === '_shopify_essential' && url.origin !== 'https://voldt.eu') return;
     const attrs = new Map();
     for (const field of fields) {
       const [key, ...parts] = field.trim().split('=');
@@ -347,9 +349,9 @@ async function verifyEuroPreview(fetch, start, sha, id) {
     } else if (attrs.has('expires')) {
       expires = Date.parse(attrs.get('expires'));
     }
-    const key = [url.hostname, path, name].join('\n');
+    const key = [url.origin, path, name].join('\n');
     if (!value || !(expires > Date.now())) jar.delete(key);
-    else jar.set(key, { host: url.hostname, path, expires, pair: name + '=' + value });
+    else jar.set(key, { origin: url.origin, path, expires, pair: name + '=' + value });
   }
 
   try {
@@ -361,7 +363,7 @@ async function verifyEuroPreview(fetch, start, sha, id) {
           url.searchParams.getAll('preview_theme_id').some(value => value !== id)) break;
       visited.add(url.href);
       const cookie = [...jar.values()]
-        .filter(c => c.host === url.hostname && c.expires > Date.now() &&
+        .filter(c => c.origin === url.origin && c.expires > Date.now() &&
           (url.pathname === c.path || url.pathname.startsWith(c.path.endsWith('/') ? c.path : c.path + '/')))
         .sort((a, b) => b.path.length - a.path.length)
         .map(c => c.pair).join('; ');
