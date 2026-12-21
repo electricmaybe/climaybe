@@ -14,8 +14,9 @@
 #
 # Auth (EM-4534):
 #   LINEAR_OPENBOT_CLIENT_ID + LINEAR_OPENBOT_CLIENT_SECRET both set → write as
-#     the OpenBot app: one OAuth client_credentials token per run (scope
-#     exactly read,write), sent as Bearer, masked in the log, kept in memory.
+#     the OpenBot app: one OAuth client_credentials token per run, masked and sent as Bearer.
+#     Scope defaults to read,write. Coordinate LINEAR_OPENBOT_MENTIONS=1
+#     across all app token issuers before enabling app:mentionable.
 #     Its viewer must be an app (viewer.app === true); a person's account is
 #     refused. A failed mint or viewer check writes nothing and never falls
 #     back to LINEAR_API_KEY.
@@ -75,6 +76,7 @@ jobs:
       LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
       LINEAR_OPENBOT_CLIENT_ID: ${{ secrets.LINEAR_OPENBOT_CLIENT_ID }}
       LINEAR_OPENBOT_CLIENT_SECRET: ${{ secrets.LINEAR_OPENBOT_CLIENT_SECRET }}
+      LINEAR_OPENBOT_MENTIONS: ${{ vars.LINEAR_OPENBOT_MENTIONS }}
       BRANCH: ${{ github.ref_name }}
       BEFORE_SHA: ${{ github.event.before }}
       HEAD_SHA: ${{ github.sha }}
@@ -174,8 +176,9 @@ jobs:
 
           const LINEAR_GRAPHQL_URL = 'https://api.linear.app/graphql';
           const LINEAR_OAUTH_TOKEN_URL = 'https://api.linear.app/oauth/token';
-          // Exactly read,write: another scope set revokes the app tokens other services use.
-          const LINEAR_APP_TOKEN_SCOPE = 'read,write';
+          // Actions supplies an empty string for an unset repository variable.
+          const mentions = process.env.LINEAR_OPENBOT_MENTIONS ?? '';
+          const LINEAR_APP_TOKEN_SCOPE = mentions === '1' ? 'read,write,app:mentionable' : 'read,write';
 
           function warn(message) {
             console.log(`::warning title=Linear status sync::${String(message).replace(/\r?\n/g, ' ')}`);
@@ -311,6 +314,10 @@ jobs:
           }
 
           (async () => {
+            if (!['', '0', '1'].includes(mentions)) {
+              warn('Invalid LINEAR_OPENBOT_MENTIONS. Expected 0, 1 or unset. Skipping Linear sync.');
+              return;
+            }
             const branch = String(process.env.BRANCH || '').trim();
             const config = loadConfig();
             const statuses = resolveStatuses(config);
