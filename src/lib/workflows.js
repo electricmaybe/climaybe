@@ -78,14 +78,14 @@ const DEPRECATED_WORKFLOW_FILES = [
 /**
  * Remove previously scaffolded climaybe workflows from target.
  */
-function cleanWorkflows(cwd = process.cwd()) {
+function cleanWorkflows(cwd, { keepVoldtBuild, hasManagedMerge }) {
   const dest = ghWorkflowsDir(cwd);
   if (!existsSync(dest)) return;
 
   const known = getKnownWorkflowFiles();
   for (const file of readdirSync(dest)) {
-    if (file === VOLDT_MERGE &&
-        (!isVoldt(cwd) || !readFileSync(join(dest, file), 'utf8').startsWith(VOLDT_HEADER))) continue;
+    if (keepVoldtBuild && ['build-pipeline.yml', 'reusable-build.yml'].includes(file)) continue;
+    if (file === VOLDT_MERGE && !hasManagedMerge) continue;
     if (known.has(file) || DEPRECATED_WORKFLOW_FILES.includes(file)) {
       rmSync(join(dest, file));
     }
@@ -111,7 +111,8 @@ export function scaffoldWorkflows(mode = 'single', options = {}, cwd = process.c
 
   const includeVoldtMerge = mode === 'multi' && readClimaybeConfig(cwd)?.voldt_staging_merge === true && isVoldt(cwd);
   const mergePath = join(dest, VOLDT_MERGE);
-  if (includeVoldtMerge && existsSync(mergePath) && !readFileSync(mergePath, 'utf8').startsWith(VOLDT_HEADER)) {
+  const hasManagedMerge = existsSync(mergePath) && isVoldt(cwd) && readFileSync(mergePath, 'utf8').startsWith(VOLDT_HEADER);
+  if (includeVoldtMerge && existsSync(mergePath) && !hasManagedMerge) {
     throw new Error('Refusing to overwrite unmanaged ' + VOLDT_MERGE);
   }
 
@@ -123,7 +124,9 @@ export function scaffoldWorkflows(mode = 'single', options = {}, cwd = process.c
   }
 
   // Clean previously scaffolded files
-  cleanWorkflows(cwd);
+  // The opt-in must not remove Voldt's unit-tests job or its local build
+  // dependency when the caller isn't regenerating the build package.
+  cleanWorkflows(cwd, { hasManagedMerge, keepVoldtBuild: (includeVoldtMerge || hasManagedMerge) && !includeBuild });
 
   // Always copy shared workflows
   const sharedDir = join(TEMPLATES_DIR, 'shared');

@@ -1044,3 +1044,31 @@ describe('Voldt staging merge generation', () => {
     });
   }
 });
+
+it('preserves Voldt unit tests when installing the merge template with or without build regeneration', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'voldt-build-'));
+  t.after(() => rmSync(dir, { recursive: true }));
+  const git = (...args) => assert.equal(spawnSync('git', args, { cwd: dir }).status, 0);
+  git('init');
+  git('remote', 'add', 'origin', 'git@github.com:electricmaybe/voldt.git');
+  writeFileSync(join(dir, 'climaybe.config.json'), '{"voldt_staging_merge": true}');
+  const workflows = join(dir, '.github/workflows');
+  mkdirSync(workflows, { recursive: true });
+  const pipeline = join(workflows, 'build-pipeline.yml');
+  const reusable = join(workflows, 'reusable-build.yml');
+  const unitTests = '  unit-tests:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm test\n';
+  const original = 'jobs:\n  build:\n    uses: ./.github/workflows/reusable-build.yml\n' + unitTests;
+  writeFileSync(pipeline, original);
+  writeFileSync(reusable, 'existing reusable workflow');
+  scaffoldWorkflows('multi', {}, dir);
+  assert.ok(existsSync(join(workflows, 'voldt-staging-merge.yml')));
+  assert.equal(readFileSync(pipeline, 'utf8'), original);
+  assert.equal(readFileSync(reusable, 'utf8'), 'existing reusable workflow');
+  scaffoldWorkflows('multi', { includeBuild: true }, dir);
+  const regenerated = readFileSync(pipeline, 'utf8');
+  assert.equal(regenerated.split(unitTests).length, 2);
+  writeFileSync(join(dir, 'climaybe.config.json'), '{}');
+  scaffoldWorkflows('multi', {}, dir);
+  assert.equal(existsSync(join(workflows, 'voldt-staging-merge.yml')), false);
+  assert.equal(readFileSync(pipeline, 'utf8'), regenerated);
+});

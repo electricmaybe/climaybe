@@ -9,12 +9,14 @@ writer. No repository variable can override those interlocks.
    `efekurnaz` belongs to Efe and pin the immutable User node ID in reviewed
    default-branch policy. Review permissions and verify the automation identity
    has no bypass rights. Use no personal token.
-2. Select a nonempty list of trusted head checks by exact name and GitHub App
-   node ID. Verify their producers cannot be impersonated by PR workflows.
-   Inventory all required checks, status contexts, rulesets and protections for
-   staging. Verify these requirements on each attempt and block on unknowns.
-   The policy accepts `efeId`, `holdCleared`, `checks` and `requiredChecks`.
-   Both lists use `{name, appId}`. Unsupported requirements block activation.
+2. Pin the numeric Voldt repository ID (`repositoryId`), GitHub Actions App
+   node ID (`appId`), and a reviewed full Voldt commit SHA (`reviewedRevision`)
+   alongside `efeId` and `holdCleared`. Inspect both `build-pipeline.yml` and
+   `reusable-build.yml` at that revision, including Voldt's custom unit tests.
+   Re-review source changes before updating the pin. Review Actions read access
+   before activation. It is absent from the disabled template.
+   Inventory staging rules, including `requiredChecks` entries with `name` and
+   `appId`. Unsupported requirements block activation.
 3. Require a reviewed server-side implementation of `guardedSquash`. It must
    atomically enforce PR identity, staging target, base and head SHAs, current
    approval, holds, checks and all repository rules at the write. It must
@@ -28,8 +30,19 @@ writer. No repository variable can override those interlocks.
    and install via the trusted default branch. The repository variable
    `VOLDT_STAGING_MERGE` must equal `enabled` for the job to start.
 
-A scheduled sweep checks open staging PRs every 15 minutes, serially. Any label,
-incomplete connection, non-successful check, or unverified review blocks merging.
+## Build evidence
+
+The scheduled sweep would check open staging PRs serially every 15 minutes.
+Only Build Pipeline (205929168) push runs linked to this repository, PR,
+branch and head qualify. Both workflow blobs must match the reviewed revision.
+The newest run's latest attempt must contain successful `build / build` and
+`unit-tests` jobs linked to the corresponding GitHub checks. Missing linkage,
+incomplete pages, partial reruns and mismatched producers block merging.
+Unrelated completed neutral checks supply no evidence and do not veto the build.
+Two-store PR Update results and skipped uploads cannot establish Euro preview.
+If Euro preview is required, keep the gate closed until it has a verified producer.
+
+Any label, incomplete connection or unverified review blocks merging.
 A force push or retarget requires renewed approval. Verification checks that the
 single-parent squash is the staging tip. Investigate verification failures
 manually before resuming. No branch is deleted or draft marked ready.
