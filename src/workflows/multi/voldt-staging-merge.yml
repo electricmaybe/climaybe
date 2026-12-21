@@ -1,0 +1,156 @@
+# Managed by climaybe: Voldt staging merge
+name: Voldt staging merge
+# Only the default branch supplies code. Revisit open PRs even when the last
+# event was a review dismissal, a check rerun or a draft transition.
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+  statuses: read
+
+# One sequential sweep serializes every PR, including across overlapping ticks.
+concurrency:
+  group: voldt-staging-merge
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    if: github.repository == 'electricmaybe/voldt' && vars.VOLDT_STAGING_MERGE == 'enabled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Reconcile staging pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --input-type=module <<'NODE'
+          const repo = 'electricmaybe/voldt';
+          const sha = /^[a-f0-9]{40}$/;
+          const complete = connection => connection?.pageInfo?.hasNextPage === false &&
+            Array.isArray(connection.nodes) && connection.nodes.every(Boolean);
+
+          function eligible(pr, policy) {
+            if (!policy || policy.holdCleared !== true || !policy.efeId?.trim() ||
+                !Array.isArray(policy.checks) || !policy.checks.length ||
+                !Array.isArray(policy.requiredChecks)) return false;
+            if (!pr?.id || pr.state !== 'OPEN' || pr.isDraft !== false || pr.baseRefName !== 'staging' ||
+                /^(main|staging(?:-.*)?|live(?:-.*)?)$/.test(pr.headRefName) || !pr.headRefName ||
+                pr.baseRepository?.nameWithOwner !== repo || pr.headRepository?.nameWithOwner !== repo ||
+                !sha.test(pr.headRefOid) || !sha.test(pr.baseRefOid) ||
+                pr.mergeable !== 'MERGEABLE' || pr.mergeStateStatus !== 'CLEAN' ||
+                pr.reviewDecision !== 'APPROVED') return false;
+
+            // Until label policy is reviewed, any label could be a hold.
+            if (pr.labels?.totalCount !== 0 || !complete(pr.reviewThreads) ||
+                !pr.reviewThreads.nodes.every(t => t.isResolved === true) ||
+                !complete(pr.latestOpinionatedReviews)) return false;
+            const reviews = pr.latestOpinionatedReviews.nodes;
+            if (reviews.some(r => !r.author?.id || !['APPROVED', 'DISMISSED'].includes(r.state))) return false;
+            const efe = reviews.filter(r => r.author.id === policy.efeId);
+            if (efe.length !== 1 || efe[0].author.login !== 'efekurnaz' ||
+                efe[0].state !== 'APPROVED' || efe[0].commit?.oid !== pr.headRefOid) return false;
+
+            // A force-push can restore an old approved SHA. Invalidate approval
+            // across that transition and across a change of target branch.
+            const submitted = Date.parse(efe[0].submittedAt);
+            if (!Number.isFinite(submitted) || !Array.isArray(pr.timelineItems?.nodes) ||
+                !pr.timelineItems.nodes.every(event => Date.parse(event?.createdAt) < submitted)) return false;
+
+            const head = pr.commits?.nodes?.[0]?.commit;
+            const rollup = head?.statusCheckRollup;
+            if (head?.oid !== pr.headRefOid || rollup?.state !== 'SUCCESS' ||
+                !complete(rollup.contexts)) return false;
+            const contexts = rollup.contexts.nodes;
+            if (!contexts.every(c => c.__typename === 'StatusContext' ? c.state === 'SUCCESS' :
+                c.__typename === 'CheckRun' && c.status === 'COMPLETED' && c.conclusion === 'SUCCESS')) return false;
+            return [...policy.checks, ...policy.requiredChecks].every(({ name, appId }) => {
+              if (!name?.trim() || !appId?.trim()) return false;
+              const matches = contexts.filter(c => (c.name ?? c.context) === name);
+              return matches.length === 1 && matches[0].checkSuite?.app?.id === appId;
+            });
+          }
+
+          async function reconcile(number, read, policy, guardedSquash) {
+            const first = await read(number);
+            if (!eligible(first, policy) || !guardedSquash) return;
+            const current = await read(number);
+            if (!eligible(current, policy) || current.id !== first.id ||
+                current.headRefOid !== first.headRefOid || current.baseRefOid !== first.baseRefOid) return;
+
+            // The writer must enforce the entire policy at commit time, including
+            // the target ref. GitHub's head-only precondition is insufficient.
+            const result = await guardedSquash({
+              repo, number, method: 'squash', base: 'staging', expectedBase: current.baseRefOid,
+              expectedHead: current.headRefOid, pullRequestId: current.id, policy
+            });
+            if (!sha.test(result?.oid)) throw new Error('Missing squash commit');
+            const after = await read(number);
+            const commit = after.mergeCommit;
+            if (after.id !== current.id || after.state !== 'MERGED' || after.baseRefName !== 'staging' ||
+                after.headRefOid !== current.headRefOid || after.baseRef?.target?.oid !== result.oid ||
+                commit?.oid !== result.oid || commit.parents.totalCount !== 1 ||
+                commit.parents.nodes[0].oid !== current.baseRefOid) throw new Error('Unverified staging squash');
+          }
+
+          const query = `query($number: Int!) {
+            repository(owner:"electricmaybe", name:"voldt") {
+              pullRequest(number:$number) {
+                id state isDraft baseRefName baseRefOid headRefName headRefOid mergeable mergeStateStatus reviewDecision
+                baseRef { target { oid } }
+                baseRepository { nameWithOwner }
+                headRepository { nameWithOwner }
+                labels { totalCount }
+                reviewThreads(first:100) { pageInfo { hasNextPage } nodes { isResolved } }
+                latestOpinionatedReviews(first:100) {
+                  pageInfo { hasNextPage }
+                  nodes { state submittedAt author { login ... on User { id } } commit { oid } }
+                }
+                timelineItems(last:1, itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT, BASE_REF_CHANGED_EVENT]) {
+                  nodes {
+                    ... on HeadRefForcePushedEvent { createdAt }
+                    ... on BaseRefChangedEvent { createdAt }
+                  }
+                }
+                commits(last:1) { nodes { commit { oid statusCheckRollup {
+                  state contexts(first:100) {
+                    pageInfo { hasNextPage }
+                    nodes {
+                      __typename
+                      ... on StatusContext { context state }
+                      ... on CheckRun { name status conclusion checkSuite { app { id } } }
+                    }
+                  }
+                } } } }
+                mergeCommit { oid parents(first:1) { totalCount nodes { oid } } }
+              }
+            }
+          }`;
+          async function api(path, body) {
+            const response = await fetch('https://api.github.com/' + path, {
+              headers: { Authorization: 'Bearer ' + process.env.GH_TOKEN, 'Content-Type': 'application/json' },
+              method: body ? 'POST' : 'GET', body: JSON.stringify(body)
+            });
+            if (!response.ok) throw new Error('GitHub HTTP ' + response.status);
+            const json = await response.json();
+            if (json.errors) throw new Error('Incomplete GitHub data');
+            return json;
+          }
+          async function read(number) {
+            const { data } = await api('graphql', { query, variables: { number } });
+            return data.repository.pullRequest;
+          }
+
+          // Release interlock. No verified policy or atomic writer is installed.
+          const policy = null;
+          const guardedSquash = null;
+          if (!policy || !guardedSquash) throw new Error('Voldt staging merges disabled');
+          for (let page = 1; ; page++) {
+            const pulls = await api('repos/' + repo + '/pulls?state=open&base=staging&per_page=100&page=' + page);
+            for (const { number } of pulls) await reconcile(number, read, policy, guardedSquash);
+            if (pulls.length < 100) break;
+          }
+          NODE

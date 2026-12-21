@@ -1,10 +1,20 @@
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, copyFileSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pc from 'picocolors';
 import { ensureBuildWorkflowDefaults } from './build-workflows.js';
-import { isNightlyHotfixEnabled } from './config.js';
+import { readClimaybeConfig, isNightlyHotfixEnabled } from './config.js';
 import { PRESERVE_CUSTOM_JOBS_FILES, mergeCustomJobs } from './workflow-custom-jobs.js';
+
+const VOLDT_MERGE = 'voldt-staging-merge.yml';
+const VOLDT_HEADER = '# Managed by climaybe: Voldt staging merge';
+
+function isVoldt(cwd) {
+  const origin = spawnSync('git', ['remote', 'get-url', 'origin'], { cwd, encoding: 'utf8' });
+  return origin.status === 0 &&
+    /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)electricmaybe\/voldt(?:\.git)?$/i.test(origin.stdout.trim());
+}
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const TEMPLATES_DIR = join(__dirname, '..', 'workflows');
@@ -74,6 +84,8 @@ function cleanWorkflows(cwd = process.cwd()) {
 
   const known = getKnownWorkflowFiles();
   for (const file of readdirSync(dest)) {
+    if (file === VOLDT_MERGE &&
+        (!isVoldt(cwd) || !readFileSync(join(dest, file), 'utf8').startsWith(VOLDT_HEADER))) continue;
     if (known.has(file) || DEPRECATED_WORKFLOW_FILES.includes(file)) {
       rmSync(join(dest, file));
     }
@@ -96,6 +108,12 @@ export function scaffoldWorkflows(mode = 'single', options = {}, cwd = process.c
   } = options;
   const dest = ghWorkflowsDir(cwd);
   mkdirSync(dest, { recursive: true });
+
+  const includeVoldtMerge = mode === 'multi' && readClimaybeConfig(cwd)?.voldt_staging_merge === true && isVoldt(cwd);
+  const mergePath = join(dest, VOLDT_MERGE);
+  if (includeVoldtMerge && existsSync(mergePath) && !readFileSync(mergePath, 'utf8').startsWith(VOLDT_HEADER)) {
+    throw new Error('Refusing to overwrite unmanaged ' + VOLDT_MERGE);
+  }
 
   // Remember existing workflows whose repo-specific jobs must survive regeneration.
   const previous = {};
@@ -124,6 +142,7 @@ export function scaffoldWorkflows(mode = 'single', options = {}, cwd = process.c
   if (mode === 'multi') {
     const multiDir = join(TEMPLATES_DIR, 'multi');
     for (const f of listYmls(multiDir)) {
+      if (f === VOLDT_MERGE && !includeVoldtMerge) continue;
       copyWorkflow(multiDir, f, dest);
     }
   }

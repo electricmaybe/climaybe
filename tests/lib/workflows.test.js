@@ -1008,3 +1008,39 @@ describe('workflows', () => {
     });
   });
 });
+
+describe('Voldt staging merge generation', () => {
+  for (const [mode, origin, enabled, expected] of [
+    ['multi', 'git@github.com:electricmaybe/voldt.git', true, true],
+    ['multi', 'https://github.com/electricmaybe/voldt', true, true],
+    ['multi', 'https://github.com/electricmaybe/voldt', undefined, false],
+    ['multi', 'https://github.com/electricmaybe/voldt', 'true', false],
+    ['single', 'https://github.com/electricmaybe/voldt', true, false],
+    ['multi', 'https://github.com/other/voldt', true, false],
+    ['multi', 'https://github.com/electricmaybe/other', true, false],
+    ['multi', 'https://fakegithub.com/electricmaybe/voldt', true, false],
+    ['multi', null, true, false],
+  ]) {
+    it(`${mode} ${origin} opt-in ${JSON.stringify(enabled)} => ${expected}`, t => {
+      const dir = mkdtempSync(join(tmpdir(), 'voldt-'));
+      t.after(() => rmSync(dir, { recursive: true }));
+      const git = (...args) => assert.equal(spawnSync('git', args, { cwd: dir }).status, 0);
+      git('init');
+      if (origin) git('remote', 'add', 'origin', origin);
+      const config = join(dir, 'climaybe.config.json');
+      const file = join(dir, '.github/workflows/voldt-staging-merge.yml');
+      writeFileSync(config, JSON.stringify({ voldt_staging_merge: enabled }));
+      scaffoldWorkflows(mode, {}, dir);
+      assert.equal(existsSync(file), expected);
+      if (expected) {
+        writeFileSync(config, '{}');
+        scaffoldWorkflows(mode, {}, dir);
+        assert.equal(existsSync(file), false);
+      } else {
+        writeFileSync(file, 'customer workflow');
+        scaffoldWorkflows(mode, {}, dir);
+        assert.equal(readFileSync(file, 'utf8'), 'customer workflow');
+      }
+    });
+  }
+});
