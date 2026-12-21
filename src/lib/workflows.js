@@ -318,6 +318,79 @@ async function postPreview(api, issue, url, sha, pr) {
   if (!result.commentCreate.success || !result.commentCreate.comment?.id) throw Error('Preview comment failed');
 }
 
+// The storefront sets its preview cookie on the canonical domain before
+// redirecting to /. Never share a jar with another delivery or an API request.
+async function verifyEuroPreview(fetch, start, sha, id) {
+  const hosts = new Set(['voldt-staging.myshopify.com', 'voldt.eu']);
+  const visited = new Set();
+  const jar = new Map();
+
+  function remember(url, header) {
+    const [pair, ...fields] = header.split(';');
+    // Accept only RFC 6265 cookie octets in these two preview values.
+    const match = /^(preview_theme|preview_theme_id)=([\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*)$/.exec(pair.trim());
+    if (!match) return;
+    const [, name, value] = match;
+    const attrs = new Map();
+    for (const field of fields) {
+      const [key, ...parts] = field.trim().split('=');
+      attrs.set(key.toLowerCase(), parts.join('='));
+    }
+    // Even domain cookies are restricted to the exact issuing host.
+    if (attrs.has('domain') && attrs.get('domain').toLowerCase().replace(/^\./, '') !== url.hostname) return;
+    const path = attrs.get('path') ?? (url.pathname.slice(0, url.pathname.lastIndexOf('/')) || '/');
+    if (!path.startsWith('/')) return;
+    let expires = Infinity;
+    if (attrs.has('max-age')) {
+      if (!/^-?\d+$/.test(attrs.get('max-age'))) return;
+      expires = Date.now() + Number(attrs.get('max-age')) * 1000;
+    } else if (attrs.has('expires')) {
+      expires = Date.parse(attrs.get('expires'));
+    }
+    const key = [url.hostname, path, name].join('\n');
+    if (!value || !(expires > Date.now())) jar.delete(key);
+    else jar.set(key, { host: url.hostname, path, expires, pair: name + '=' + value });
+  }
+
+  try {
+    let url = new URL(start);
+    for (let hop = 0; hop <= 5; hop++) {
+      url.hash = '';
+      if (url.protocol !== 'https:' || !hosts.has(url.hostname) || url.port || url.username || url.password ||
+          visited.has(url.href) || /(^|\/)password(\/|$)/i.test(decodeURIComponent(url.pathname)) ||
+          url.searchParams.getAll('preview_theme_id').some(value => value !== id)) break;
+      visited.add(url.href);
+      const cookie = [...jar.values()]
+        .filter(c => c.host === url.hostname && c.expires > Date.now() &&
+          (url.pathname === c.path || url.pathname.startsWith(c.path.endsWith('/') ? c.path : c.path + '/')))
+        .sort((a, b) => b.path.length - a.path.length)
+        .map(c => c.pair).join('; ');
+      const response = await fetch(url.href, {
+        credentials: 'omit', redirect: 'manual', headers: cookie ? { cookie } : {},
+        signal: AbortSignal.timeout(15000),
+      });
+      if (response.url !== url.href) break;
+      if ([301, 302, 303, 307, 308].includes(response.status)) {
+        await response.body?.cancel();
+        const location = response.headers.get('location');
+        if (!location) break;
+        for (const header of response.headers.getSetCookie()) remember(url, header);
+        url = new URL(location, url);
+        continue;
+      }
+      if (response.status !== 200) break;
+      const html = await response.text();
+      const passwordWall = /shopify-section-password|storefront_password|action\s*=\s*["']?(?:https?:\/\/[^/]+)?\/password|template-password/i;
+      const proof = html.match(/<!-- euro:[^>]*-->/g) ?? [];
+      if (proof.length === 1 && proof[0] === '<!-- euro:' + sha + ':' + id + ' -->' && !passwordWall.test(html)) return;
+      break;
+    }
+  } catch {
+    // Network and parsing errors can contain private redirect URLs or cookie values.
+  }
+  throw Error('Signed-out preview failed');
+}
+
 async function managePreview(api, delivery, shop, post) {
   const { context, github } = api;
   const closed = context.payload.pull_request;
@@ -366,11 +439,7 @@ async function managePreview(api, delivery, shop, post) {
     else await issues.createComment({ ...args, body });
   }
   const url = 'https://' + store + '/?preview_theme_id=' + record.id;
-  const response = await api.fetch(url, { credentials: 'omit', redirect: 'error' });
-  const html = await response.text();
-  const passwordWall = /shopify-section-password|storefront_password|action\s*=\s*["']?\/password|template-password/i;
-  if (!response.ok || response.url !== url || passwordWall.test(html) ||
-      !html.includes('<!-- euro:' + sha + ':' + record.id + ' -->')) throw Error('Signed-out preview failed');
+  await verifyEuroPreview(api.fetch, url, sha, record.id);
   await currentDelivery(api);
   verify(record.id);
   await post(api, issue, url, sha, pr);
@@ -384,7 +453,7 @@ function writePreviewTemplate(src, dest, enabled) {
   const scripts = {
     GATE: [currentDelivery, 'const delivery = await currentDelivery(api);',
       "core.setOutput('sha', delivery.sha);"],
-    DELIVER: [currentDelivery, euroStore, postPreview, managePreview,
+    DELIVER: [currentDelivery, euroStore, postPreview, verifyEuroPreview, managePreview,
       'const delivery = await currentDelivery(api);',
       'await managePreview(api, delivery, euroStore(api), postPreview);'],
     CLEANUP: [euroStore, managePreview, 'await managePreview(api, null, euroStore(api));'],

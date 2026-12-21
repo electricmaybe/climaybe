@@ -54,7 +54,18 @@ function fixture(t, read = scaffold(t, { voldt_euro_preview: true, stores: { eur
     head: { repo, ref: 'vol-42-test', sha },
     base: { repo, ref: 'staging' },
   };
-  const state = { env, payload, pr, root, calls: [], records: [], themes: [], comments: [], reviews: [] };
+  const state = {
+    requests: [],
+    env,
+    payload,
+    pr,
+    root,
+    calls: [],
+    records: [],
+    themes: [],
+    comments: [],
+    reviews: [],
+  };
   const issues = {
     listComments: () => state.records,
     createComment: ({ body }) => state.records.push({ user: { login: 'github-actions[bot]' }, body, id: 1 }),
@@ -111,14 +122,18 @@ function fixture(t, read = scaffold(t, { voldt_euro_preview: true, stores: { eur
     'node:child_process': { spawnSync },
   };
   async function fetch(url, opts) {
-    assert.equal(opts.redirect, 'error');
-    if (url === 'https://' + store + '/?preview_theme_id=123') {
-      assert.equal(opts.credentials, 'omit');
-      assert.equal(opts.headers, undefined);
+    if (opts.credentials === 'omit') {
+      state.requests.push([url, opts.headers ?? {}]);
       state.calls.push('verify');
       state.onVerify?.();
-      return { ok: true, url, text: () => state.page ?? state.html };
+      const { status, location, cookies = [] } = state.respond?.(url) ?? { status: 200 };
+      const headers = new Headers();
+      if (location) headers.set('location', location);
+      for (const cookie of cookies) headers.append('set-cookie', cookie);
+      if (opts.redirect !== 'manual' && status !== 200) throw Error('Redirect refused');
+      return { status, headers, ok: status === 200, url, text: () => state.page ?? state.html };
     }
+    assert.equal(opts.redirect, 'error');
     if (url === 'https://api.linear.app/oauth/token')
       return { ok: true, json: () => ({ access_token: 'bot' }) };
     assert.equal(url, 'https://api.linear.app/graphql');
@@ -254,6 +269,116 @@ describe('Voldt Euro delivery', () => {
     assert.equal(f.themes.length, 1);
     assert.equal(f.records.length, 1);
     assert.equal(f.comments.length, 2);
+  });
+  it('follows the Euro 301 and 302 anonymously with only the scoped preview cookie', async (t) => {
+    const f = fixture(t);
+    const start = 'https://' + store + '/?preview_theme_id=123';
+    const euro = 'https://voldt.eu/?preview_theme_id=123';
+    f.respond = (url) => {
+      if (url === start) return { status: 301, location: euro, cookies: ['preview_theme=store; Secure'] };
+      if (url === euro)
+        return {
+          status: 302,
+          location: '/',
+          cookies: [
+            'preview_theme=opaque%3D; Secure; HttpOnly; Domain=.voldt.eu; Path=/',
+            'session=secret; Secure; Path=/',
+            'preview_theme_id=invalid; Domain=eu; Path=/',
+            'preview_theme_id=elsewhere; Path=/private',
+            'preview_theme_id=stale; Max-Age=0',
+            'preview_theme_id=past; Expires=Wed, 21 Oct 2015 07:28:00 GMT',
+          ],
+        };
+      return { status: 200 };
+    };
+    await f.deliver();
+    await f.deliver();
+    const chain = [
+      [start, {}],
+      [euro, {}],
+      ['https://voldt.eu/', { cookie: 'preview_theme=opaque%3D' }],
+    ];
+    assert.deepEqual(f.requests, [...chain, ...chain]);
+    assert.equal(f.comments.length, 1);
+    assert.ok(f.comments[0].body.includes(start));
+    assert.ok(!f.comments[0].body.includes('opaque'));
+    assert.equal(f.pr.draft, true);
+  });
+  it('respects cookie path boundaries and removal during the anonymous session', async (t) => {
+    const f = fixture(t);
+    const responses = [
+      { status: 301, location: 'https://voldt.eu/start' },
+      { status: 302, location: '/preview-other', cookies: ['preview_theme_id=123; Path=/preview'] },
+      { status: 303, location: '/preview/show' },
+      { status: 308, location: '/preview/end', cookies: ['preview_theme_id=; Max-Age=0; Path=/preview'] },
+      { status: 200 },
+    ];
+    f.respond = () => responses.shift();
+    await f.deliver();
+    assert.deepEqual(
+      f.requests.map(([, headers]) => headers),
+      [{}, {}, {}, { cookie: 'preview_theme_id=123' }, {}],
+    );
+  });
+  it('blocks unsafe redirect destinations before making a request', async (t) => {
+    const f = fixture(t);
+    for (const location of [
+      'http://voldt.eu/',
+      '//voldt.eu.example/',
+      'https://www.voldt.eu/',
+      'https://voldt-norway.myshopify.com/',
+      'https://user:secret@voldt.eu/',
+      'https://voldt.eu:8443/',
+      '/password',
+      '/?preview_theme_id=456',
+      '/?preview_theme_id=123#loop',
+      'https://[bad',
+      null,
+    ]) {
+      f.requests.length = 0;
+      f.respond = () => ({ status: 302, location });
+      await assert.rejects(f.deliver(), /^Error: Signed-out preview failed$/);
+      assert.equal(f.requests.length, 1, location);
+    }
+    assert.equal(f.comments.length, 0);
+  });
+  it('checks later hops, detects loops and caps redirect chains', async (t) => {
+    const f = fixture(t);
+    for (const target of ['https://foreign.invalid/', 'https://' + store + '/?preview_theme_id=123']) {
+      f.requests.length = 0;
+      f.respond = () => ({ status: 301, location: f.requests.length === 1 ? 'https://voldt.eu/' : target });
+      await assert.rejects(f.deliver(), /Signed-out/);
+      assert.equal(f.requests.length, 2);
+    }
+    f.requests.length = 0;
+    f.respond = () => ({ status: 307, location: '/hop' + f.requests.length });
+    await assert.rejects(f.deliver(), /Signed-out/);
+    assert.equal(f.requests.length, 6);
+    assert.equal(f.comments.length, 0);
+  });
+  it('requires unambiguous theme and revision proof on the final 200, even after a redirect', async (t) => {
+    const f = fixture(t);
+    f.respond = (url) =>
+      url.includes(store) ? { status: 302, location: 'https://voldt.eu/' } : { status: 200 };
+    const proof = '<!-- euro:' + sha + ':123 -->';
+    for (const page of [
+      'no proof',
+      proof.replace('123', '124'),
+      proof.replace(sha, 'b'.repeat(40)),
+      proof + proof.replace('123', '124'),
+      '<form action="/password">' + proof,
+    ]) {
+      f.page = page;
+      await assert.rejects(f.deliver(), /Signed-out/);
+    }
+    f.page = proof;
+    f.respond = () => ({ status: 403 });
+    await assert.rejects(f.deliver(), /Signed-out/);
+    f.respond = () => {
+      throw Error('private-cookie-value');
+    };
+    await assert.rejects(f.deliver(), /^Error: Signed-out preview failed$/);
+    assert.equal(f.comments.length, 0);
   });
   it('rejects a password wall, wrong theme, stale response and personal token', async (t) => {
     const f = fixture(t);
