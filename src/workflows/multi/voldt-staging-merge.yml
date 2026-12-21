@@ -1,0 +1,231 @@
+# Managed by climaybe: Voldt staging merge
+name: Voldt staging merge
+# Only the default branch supplies code. Revisit open PRs even when the last
+# event was a review dismissal, a check rerun or a draft transition.
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+  statuses: read
+
+# One sequential sweep serializes every PR, including across overlapping ticks.
+concurrency:
+  group: voldt-staging-merge
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    if: github.repository == 'electricmaybe/voldt' && vars.VOLDT_STAGING_MERGE == 'enabled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Reconcile staging pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --input-type=module <<'NODE'
+          const repo = 'electricmaybe/voldt';
+          const sha = /^[a-f0-9]{40}$/;
+          const complete = connection => connection?.pageInfo?.hasNextPage === false &&
+            Array.isArray(connection.nodes) && connection.nodes.every(Boolean);
+
+          const pipeline = 205929168;
+          const sources = ['.github/workflows/build-pipeline.yml', '.github/workflows/reusable-build.yml'];
+          const jobs = ['build / build', 'unit-tests'];
+          const positive = n => Number.isSafeInteger(n) && n > 0;
+          const succeeded = item => item?.status === 'completed' && item.conclusion === 'success';
+
+          // Never filter by conclusion. A newer incomplete run supersedes a green one.
+          function latestRun(list) {
+            if (!positive(list?.total_count) || list.workflow_runs?.length !== list.total_count ||
+                !list.workflow_runs.every(r => positive(r?.run_number)) ||
+                new Set(list.workflow_runs.map(r => r.run_number)).size !== list.total_count) return;
+            return list.workflow_runs.reduce((a, b) => a.run_number > b.run_number ? a : b);
+          }
+
+          function trustedBuild(pr, policy, contexts) {
+            const evidence = pr.build;
+            const run = latestRun(evidence?.runs);
+            if (!succeeded(run) || !positive(run.id) || !run.node_id || !positive(run.run_attempt) ||
+                run.workflow_id !== pipeline || run.name !== 'Build Pipeline' || run.path !== sources[0] ||
+                run.event !== 'push' || run.head_sha !== pr.headRefOid || run.head_branch !== pr.headRefName ||
+                run.repository?.full_name !== repo || run.head_repository?.full_name !== repo ||
+                !positive(pr.number) || !run.pull_requests?.some(link =>
+                  link.number === pr.number && link.head?.sha === pr.headRefOid &&
+                  link.head.ref === pr.headRefName && link.base?.ref === 'staging' &&
+                  link.head.repo?.id === policy.repositoryId && link.base.repo?.id === policy.repositoryId) ||
+                !positive(policy.repositoryId) || run.repository.id !== policy.repositoryId ||
+                run.head_repository.id !== policy.repositoryId) return false;
+
+            // Both local workflow files execute from the push SHA. Pin their blobs
+            // to a separately reviewed commit, never to a branch supplied by the PR.
+            if (!sha.test(policy.reviewedRevision) || evidence.revision !== policy.reviewedRevision ||
+                !sources.every(path => {
+                  const pair = evidence.files?.[path];
+                  return pair?.head?.type === 'file' && pair.reviewed?.type === 'file' &&
+                    pair.head.path === path && pair.reviewed.path === path &&
+                    sha.test(pair.head.sha) && pair.head.sha === pair.reviewed.sha;
+                })) return false;
+
+            const attempt = evidence.attempt;
+            if (!positive(attempt?.total_count) || attempt.jobs?.length !== attempt.total_count) return false;
+            return jobs.every(name => {
+              const matches = contexts.filter(c => (c.name ?? c.context) === name);
+              const results = attempt.jobs.filter(j => j.name === name);
+              const check = matches[0];
+              const job = results[0];
+              const origin = check?.checkSuite?.workflowRun;
+              return matches.length === 1 && results.length === 1 && succeeded(job) &&
+                job.run_id === run.id && job.run_attempt === run.run_attempt && job.head_sha === pr.headRefOid &&
+                check.__typename === 'CheckRun' && check.status === 'COMPLETED' && check.conclusion === 'SUCCESS' &&
+                check.checkSuite?.app?.id === policy.appId && origin?.id === run.node_id &&
+                origin.runAttempt === run.run_attempt && origin.workflow?.databaseId === pipeline &&
+                !!job.html_url && check.detailsUrl === job.html_url;
+            });
+          }
+
+          function eligible(pr, policy) {
+            if (!policy || policy.holdCleared !== true || !policy.efeId?.trim() ||
+                !policy.appId?.trim() || !Array.isArray(policy.requiredChecks) ||
+                !policy.requiredChecks.every(c => jobs.includes(c.name) && c.appId === policy.appId)) return false;
+            if (!pr?.id || pr.state !== 'OPEN' || pr.isDraft !== false || pr.baseRefName !== 'staging' ||
+                /^(main|staging(?:-.*)?|live(?:-.*)?)$/.test(pr.headRefName) || !pr.headRefName ||
+                pr.baseRepository?.nameWithOwner !== repo || pr.headRepository?.nameWithOwner !== repo ||
+                !sha.test(pr.headRefOid) || !sha.test(pr.baseRefOid) ||
+                pr.mergeable !== 'MERGEABLE' || pr.mergeStateStatus !== 'CLEAN' ||
+                pr.reviewDecision !== 'APPROVED') return false;
+
+            // Until label policy is reviewed, any label could be a hold.
+            if (pr.labels?.totalCount !== 0 || !complete(pr.reviewThreads) ||
+                !pr.reviewThreads.nodes.every(t => t.isResolved === true) ||
+                !complete(pr.latestOpinionatedReviews)) return false;
+            const reviews = pr.latestOpinionatedReviews.nodes;
+            if (reviews.some(r => !r.author?.id || !['APPROVED', 'DISMISSED'].includes(r.state))) return false;
+            const efe = reviews.filter(r => r.author.id === policy.efeId);
+            if (efe.length !== 1 || efe[0].author.login !== 'efekurnaz' ||
+                efe[0].state !== 'APPROVED' || efe[0].commit?.oid !== pr.headRefOid) return false;
+
+            // A force-push can restore an old approved SHA. Invalidate approval
+            // across that transition and across a change of target branch.
+            const submitted = Date.parse(efe[0].submittedAt);
+            if (!Number.isFinite(submitted) || !Array.isArray(pr.timelineItems?.nodes) ||
+                !pr.timelineItems.nodes.every(event => Date.parse(event?.createdAt) < submitted)) return false;
+
+            const head = pr.commits?.nodes?.[0]?.commit;
+            const rollup = head?.statusCheckRollup;
+            if (head?.oid !== pr.headRefOid || rollup?.state !== 'SUCCESS' ||
+                !complete(rollup.contexts)) return false;
+            const contexts = rollup.contexts.nodes;
+            // Neutral auxiliary checks cannot satisfy a required job. Other
+            // repository requirements need their own verified producer first.
+            if (!contexts.every(c => c.__typename === 'StatusContext' ? c.state === 'SUCCESS' :
+                c.__typename === 'CheckRun' && c.status === 'COMPLETED' &&
+                ['SUCCESS', 'NEUTRAL'].includes(c.conclusion))) return false;
+            return trustedBuild(pr, policy, contexts);
+          }
+
+          async function reconcile(number, read, policy, guardedSquash) {
+            const first = await read(number);
+            if (first?.number !== number || !eligible(first, policy) || !guardedSquash) return;
+            const current = await read(number);
+            if (current?.number !== number || !eligible(current, policy) || current.id !== first.id ||
+                current.headRefOid !== first.headRefOid || current.baseRefOid !== first.baseRefOid) return;
+
+            // The writer must enforce the entire policy at commit time, including
+            // the target ref. GitHub's head-only precondition is insufficient.
+            const result = await guardedSquash({
+              repo, number, method: 'squash', base: 'staging', expectedBase: current.baseRefOid,
+              expectedHead: current.headRefOid, pullRequestId: current.id, policy
+            });
+            if (!sha.test(result?.oid)) throw new Error('Missing squash commit');
+            const after = await read(number);
+            const commit = after.mergeCommit;
+            if (after.id !== current.id || after.state !== 'MERGED' || after.baseRefName !== 'staging' ||
+                after.headRefOid !== current.headRefOid || after.baseRef?.target?.oid !== result.oid ||
+                commit?.oid !== result.oid || commit.parents.totalCount !== 1 ||
+                commit.parents.nodes[0].oid !== current.baseRefOid) throw new Error('Unverified staging squash');
+          }
+
+          const query = `query($number: Int!) {
+            repository(owner:"electricmaybe", name:"voldt") {
+              pullRequest(number:$number) {
+                id number state isDraft baseRefName baseRefOid headRefName headRefOid mergeable mergeStateStatus reviewDecision
+                baseRef { target { oid } }
+                baseRepository { nameWithOwner }
+                headRepository { nameWithOwner }
+                labels { totalCount }
+                reviewThreads(first:100) { pageInfo { hasNextPage } nodes { isResolved } }
+                latestOpinionatedReviews(first:100) {
+                  pageInfo { hasNextPage }
+                  nodes { state submittedAt author { login ... on User { id } } commit { oid } }
+                }
+                timelineItems(last:1, itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT, BASE_REF_CHANGED_EVENT]) {
+                  nodes {
+                    ... on HeadRefForcePushedEvent { createdAt }
+                    ... on BaseRefChangedEvent { createdAt }
+                  }
+                }
+                commits(last:1) { nodes { commit { oid statusCheckRollup {
+                  state contexts(first:100) {
+                    pageInfo { hasNextPage }
+                    nodes {
+                      __typename
+                      ... on StatusContext { context state }
+                      ... on CheckRun {
+                        name status conclusion detailsUrl
+                        checkSuite { app { id } workflowRun { id runAttempt workflow { databaseId } } }
+                      }
+                    }
+                  }
+                } } } }
+                mergeCommit { oid parents(first:1) { totalCount nodes { oid } } }
+              }
+            }
+          }`;
+          async function api(path, body) {
+            const response = await fetch('https://api.github.com/' + path, {
+              headers: { Authorization: 'Bearer ' + process.env.GH_TOKEN, 'Content-Type': 'application/json' },
+              method: body ? 'POST' : 'GET', body: JSON.stringify(body)
+            });
+            if (!response.ok) throw new Error('GitHub HTTP ' + response.status);
+            const json = await response.json();
+            if (json.errors) throw new Error('Incomplete GitHub data');
+            return json;
+          }
+          async function readBuild(pr, revision, get = api) {
+            if (!sha.test(revision) || !sha.test(pr.headRefOid)) return;
+            const root = 'repos/' + repo;
+            const runs = await get(root + '/actions/workflows/' + pipeline + '/runs?per_page=100&event=push' +
+              '&head_sha=' + pr.headRefOid + '&branch=' + encodeURIComponent(pr.headRefName));
+            const run = latestRun(runs);
+            if (!succeeded(run) || !positive(run.id) || !positive(run.run_attempt)) return;
+            const files = {};
+            for (const path of sources) {
+              const url = root + '/contents/' + path + '?ref=';
+              files[path] = { reviewed: await get(url + revision), head: await get(url + pr.headRefOid) };
+            }
+            const attempt = await get(root + '/actions/runs/' + run.id + '/attempts/' + run.run_attempt +
+              '/jobs?per_page=100');
+            return { runs, files, revision, attempt };
+          }
+          async function read(number) {
+            const { data } = await api('graphql', { query, variables: { number } });
+            const pr = data.repository.pullRequest;
+            if (pr?.state === 'OPEN') pr.build = await readBuild(pr, policy.reviewedRevision);
+            return pr;
+          }
+
+          // Release interlock. No verified policy or atomic writer is installed.
+          const policy = null;
+          const guardedSquash = null;
+          if (!policy || !guardedSquash) throw new Error('Voldt staging merges disabled');
+          for (let page = 1; ; page++) {
+            const pulls = await api('repos/' + repo + '/pulls?state=open&base=staging&per_page=100&page=' + page);
+            for (const { number } of pulls) await reconcile(number, read, policy, guardedSquash);
+            if (pulls.length < 100) break;
+          }
+          NODE
