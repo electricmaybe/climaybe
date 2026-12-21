@@ -164,7 +164,7 @@ describe('cursor-bundle (AI config)', () => {
       assert.ok(index.includes('figma-design-system.mdc'));
       assert.ok(index.includes('ios-safari-memory.mdc'));
       assert.match(index, /must read.*theme-color-modes\.mdc[\s\S]*tailwindcss-rules\.mdc/);
-      assert.match(index, /must read.*theme-color-modes\.mdc[\s\S]*figma-design-system.mdc/);
+      assert.match(index, /design-to-theme[\s\S]*figma-design-system\.mdc[\s\S]*must read.*theme-color-modes\.mdc/);
       assert.ok(index.includes('<html>') || index.includes('`<html>`'));
       assert.ok(index.includes('discover') || index.includes('Discover'));
 
@@ -178,19 +178,10 @@ describe('cursor-bundle (AI config)', () => {
       assert.ok(iosMemory.includes('other slider slides') || iosMemory.includes('other slider'));
       assert.ok(srcRules.includes('ios-safari-memory.mdc'));
 
-      assert.ok(!figma.includes('Voldt Theme'));
-      assert.ok(!figma.includes('--color-dune-'));
+      // figma-design-system.mdc is now a short pointer to the shared design-to-theme skill.
+      assert.ok(figma.includes('design-to-theme'));
       assert.ok(figma.includes('theme-color-modes.mdc'));
-      assert.ok(figma.includes('a--button'));
-      assert.ok(figma.includes('max-w-'));
-      assert.ok(figma.includes('stock Tailwind') || figma.includes('stock Tailwind values'));
-      assert.ok(figma.includes('accent-1'));
-      assert.doesNotMatch(figma, /[Oo]lder[\s\S]{0,80}accent-1/);
-      assert.ok(figma.includes('does not scaffold') || figma.includes('Do **not** scaffold'));
-      assert.match(figma, /letterSpacing/);
-      assert.match(figma, /2%/);
-      assert.match(figma, /letter-spacing:\s*2%/);
-      assert.match(figma, /[Nn]ever map the raw (?:API )?number to `em` or `px`/);
+      assert.ok(figma.split('\n').length < 40, 'figma-design-system.mdc should stay a short pointer');
 
       assert.ok(tailwind.includes('theme-color-modes.mdc'));
       assert.ok(!tailwind.includes('--color-dune-'));
@@ -215,5 +206,46 @@ describe('cursor-bundle (AI config)', () => {
     } finally {
       teardown();
     }
+  });
+});
+
+describe('shipped bundle stays generic', () => {
+  const SRC_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'src');
+
+  function listFiles(dir, out = []) {
+    for (const name of readdirSync(dir)) {
+      const full = join(dir, name);
+      if (lstatSync(full).isDirectory()) listFiles(full, out);
+      else out.push(full);
+    }
+    return out;
+  }
+
+  it('has no hard-coded workspace IDs, GTM IDs or personal paths in rules, skills, agents or harness templates', () => {
+    const files = [...listFiles(join(SRC_ROOT, 'cursor')), ...listFiles(join(SRC_ROOT, 'harness'))];
+    assert.ok(files.length > 10);
+    for (const file of files) {
+      const text = readFileSync(file, 'utf-8');
+      assert.doesNotMatch(
+        text,
+        /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i,
+        `${file} must not hard-code UUIDs (Linear team/label/user IDs)`
+      );
+      assert.doesNotMatch(text, /\/Users\/[a-z]|\/home\/[a-z]/, `${file} must not contain a personal path`);
+      assert.doesNotMatch(text, /\bGTM-[A-Z0-9]{6,}\b/, `${file} must not hard-code a store's GTM container ID`);
+    }
+  });
+
+  it('linear-create-task only drafts issue text and names no project or people', () => {
+    const skill = readFileSync(join(SRC_ROOT, 'cursor', 'skills', 'linear-create-task', 'SKILL.md'), 'utf-8');
+    const rule = readFileSync(join(SRC_ROOT, 'cursor', 'rules', 'linear-task-creation.mdc'), 'utf-8');
+    for (const [label, text] of [['SKILL.md', skill], ['linear-task-creation.mdc', rule]]) {
+      assertDiscoveryContract(text, label);
+      assert.match(text, /[Cc]oding sessions do not write to Linear/, `${label} says drafts only`);
+      assert.doesNotMatch(text, /save_issue|create_attachment|create_issue/, `${label} must not call Linear write tools`);
+      assert.doesNotMatch(text, /[Aa]ssign(?:ee)? (?:to )?\*\*[A-Z]/, `${label} must not assign named people`);
+      assert.doesNotMatch(text, /\bRedesign\b/, `${label} must not name a project`);
+    }
+    assert.match(skill, /^name: linear-create-task$/m);
   });
 });

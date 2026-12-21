@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import pc from 'picocolors';
 import { isHarnessEnabled, readConfig, readPkg, writeConfig } from './config.js';
 import { isGitRepo } from './git.js';
-import { AI_RULES_ENTRY } from './cursor-bundle.js';
+import { AI_RULES_ENTRY, AI_SKILLS_DIR, linkHarnessSkills } from './cursor-bundle.js';
 
 export { isHarnessEnabled };
 
@@ -298,8 +298,9 @@ function writeHarnessFile(fullPath, content, mode) {
 }
 
 /**
- * Scaffold harness files. Never overwrites real existing files (except Climaybe
- * AGENTS.md/CLAUDE.md symlinks that still point at `.config/ai/rules.md`).
+ * Scaffold harness files and the `.claude/skills` / `.agents/skills` links.
+ * Never overwrites real existing files (except Climaybe AGENTS.md/CLAUDE.md
+ * symlinks that still point at `.config/ai/rules.md`).
  *
  * @param {object} [options]
  * @param {string} [options.cwd]
@@ -307,7 +308,7 @@ function writeHarnessFile(fullPath, content, mode) {
  * @param {boolean} [options.markEnabled] - write `harness: true` into config when scaffolding
  * @param {string} [options.climaybeVersion]
  * @param {string} [options.date]
- * @returns {{ created: string[], skipped: string[], warnings: string[], values: Record<string, string> }}
+ * @returns {{ created: string[], skipped: string[], warnings: string[], values: Record<string, string>, skillLinks: ReturnType<typeof linkHarnessSkills> }}
  */
 export function scaffoldHarness({
   cwd = process.cwd(),
@@ -346,11 +347,20 @@ export function scaffoldHarness({
     created.push(file.relativePath);
   }
 
+  // Skill links: `.claude/skills` and `.agents/skills` → `.config/ai/skills`.
+  // `pending` when the AI ruleset is not installed yet; scaffoldAiConfig links them later.
+  const skillLinks = linkHarnessSkills(cwd, { dryRun });
+  for (const link of skillLinks) {
+    if (link.mode === 'exists') skipped.push(link.link);
+    else if (link.mode === 'copy') created.push(`${link.link} (copy)`);
+    else if (link.mode !== 'pending') created.push(link.link);
+  }
+
   if (!dryRun && markEnabled) {
     writeConfig({ harness: true }, cwd);
   }
 
-  return { created, skipped, warnings, values };
+  return { created, skipped, warnings, values, skillLinks };
 }
 
 /**
@@ -371,6 +381,14 @@ export function logHarnessResult(result, { dryRun = false } = {}) {
   if (result.skipped.length > 0) {
     console.log(pc.dim('  Skipped (already exist):'));
     for (const f of result.skipped) console.log(pc.dim(`    · ${f}`));
+  }
+  const pending = (result.skillLinks || []).filter((l) => l.mode === 'pending');
+  if (pending.length > 0) {
+    console.log(
+      pc.dim(
+        `  Skill links (${pending.map((l) => l.link).join(', ')}) wait for ${AI_SKILLS_DIR}/ — created when the AI ruleset is installed.`
+      )
+    );
   }
 }
 
