@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,6 +17,10 @@ const repo = { full_name: 'electricmaybe/voldt' };
 function scaffold(t, config) {
   const root = fs.mkdtempSync(join(tmpdir(), 'euro-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  if (config.voldt_staging_merge) {
+    execFileSync('git', ['init', '--quiet'], { cwd: root });
+    execFileSync('git', ['remote', 'add', 'origin', 'git@github.com:electricmaybe/voldt.git'], { cwd: root });
+  }
   fs.writeFileSync(join(root, 'climaybe.config.json'), JSON.stringify(config));
   scaffoldWorkflows('multi', { includePreview: true }, root);
   return (file) => fs.readFileSync(join(root, '.github/workflows', file + '.yml'), 'utf8');
@@ -23,8 +28,7 @@ function scaffold(t, config) {
 
 // Execute the actual generated github-script steps. Only the filesystem inside
 // this fixture is real. Neither a network request nor a child process can run.
-function fixture(t) {
-  const read = scaffold(t, { voldt_euro_preview: true, stores: { euro: store } });
+function fixture(t, read = scaffold(t, { voldt_euro_preview: true, stores: { euro: store } })) {
   const steps = yaml.load(read('pr-preview-redeploy')).jobs.deliver.steps;
   const cleanup = yaml.load(read('pr-close')).jobs.cleanup.steps.at(-1);
   const root = fs.mkdtempSync(join(tmpdir(), 'voldt-'));
@@ -59,7 +63,16 @@ function fixture(t) {
     },
   };
   const github = {
-    rest: { issues, pulls: { get: () => ({ data: pr }), listReviews: () => state.reviews } },
+    rest: {
+      issues,
+      pulls: {
+        get: () => ({ data: pr }),
+        listReviews: () => {
+          state.calls.push('reviews');
+          return state.reviews;
+        },
+      },
+    },
     paginate: (fn) => fn(),
     graphql: () => {
       state.calls.push('ready');
@@ -198,17 +211,44 @@ describe('Voldt Euro delivery', () => {
     await assert.rejects(f.deliver(), /Invalid theme file/);
     assert.deepEqual(f.calls, []);
   });
-  it('does not gate an approved revision again', async (t) => {
-    const f = fixture(t);
-    f.reviews.push({ state: 'APPROVED', commit_id: sha });
+  it('generates Euro delivery alongside the staging merge opt-in without taking over review policy', async (t) => {
+    const read = scaffold(t, {
+      voldt_euro_preview: true,
+      voldt_staging_merge: true,
+      stores: { euro: store },
+    });
+    // #106 supplies this template independently. When present, both workflows must be generated intact.
+    const merge = new URL('../../src/workflows/multi/voldt-staging-merge.yml', import.meta.url);
+    if (fs.existsSync(merge)) {
+      assert.equal(read('voldt-staging-merge'), fs.readFileSync(merge, 'utf8'));
+    }
+    assert.equal(
+      yaml.load(read('pr-update')).jobs.preview.uses,
+      './.github/workflows/pr-preview-redeploy.yml',
+    );
+    for (const file of ['pr-update', 'pr-preview-redeploy', 'pr-close']) {
+      assert.doesNotMatch(
+        read(file),
+        /listReviews|markPullRequestReadyForReview|requestReviewers|ready_for_review/,
+      );
+    }
+    const f = fixture(t, read);
+    f.reviews.push(
+      { state: 'APPROVED', commit_id: sha, user: { login: 'unrelated-reviewer' } },
+      { state: 'APPROVED', commit_id: 'b'.repeat(40), user: { login: 'previous-reviewer' } },
+    );
+    await f.gate();
     await f.deliver();
-    assert.deepEqual(f.calls, []);
+    assert.deepEqual(f.calls, ['push', 'verify', 'post']);
+    assert.ok(f.comments[0].body.includes(sha));
+    assert.ok(f.comments[0].body.includes('https://' + store + '/?preview_theme_id=123'));
+    assert.equal(f.pr.draft, true);
   });
-  it('posts before ready and deduplicates delivery, updating only that ID for a new revision', async (t) => {
+  it('deduplicates delivery, updating only that ID for a new revision', async (t) => {
     const f = fixture(t);
     await f.deliver();
     await f.deliver();
-    assert.deepEqual(f.calls, ['push', 'verify', 'post', 'ready', 'verify']);
+    assert.deepEqual(f.calls, ['push', 'verify', 'post', 'verify']);
     f.pr.head.sha = f.payload.client_payload.sha = 'b'.repeat(40);
     await f.deliver();
     assert.equal(f.themes.length, 1);
@@ -235,14 +275,14 @@ describe('Voldt Euro delivery', () => {
     assert.equal(f.comments.length, 0);
     assert.equal(f.pr.draft, true);
   });
-  it('retries failed Linear writes without republishing or requesting early review', async (t) => {
+  it('retries failed Linear writes without republishing or changing readiness', async (t) => {
     const f = fixture(t);
     f.fail = true;
     await assert.rejects(f.deliver(), /comment failed/);
     assert.equal(f.pr.draft, true);
     f.fail = false;
     await f.deliver();
-    assert.deepEqual(f.calls, ['push', 'verify', 'post', 'verify', 'post', 'ready']);
+    assert.deepEqual(f.calls, ['push', 'verify', 'post', 'verify', 'post']);
   });
   it('ignores forged ownership and refuses to adopt a same-name theme', async (t) => {
     const f = fixture(t);

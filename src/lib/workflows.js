@@ -3,7 +3,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pc from 'picocolors';
 import { ensureBuildWorkflowDefaults } from './build-workflows.js';
-import { isNightlyHotfixEnabled, readClimaybeConfig } from './config.js';
+import { readClimaybeConfig, isNightlyHotfixEnabled } from './config.js';
 import { PRESERVE_CUSTOM_JOBS_FILES, mergeCustomJobs } from './workflow-custom-jobs.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -201,7 +201,6 @@ async function currentDelivery({ github, context }) {
       typeof issue !== 'string' || !/^VOL-[1-9]\d*$/.test(issue)) throw Error('Invalid Build delivery');
 
   const args = { ...context.repo, pull_number: pr };
-  const reviews = await github.paginate(github.rest.pulls.listReviews, args);
   const { data } = await github.rest.pulls.get(args);
   const keys = new Set((data.head.ref + ' ' + data.title).toUpperCase().match(/\bVOL-\d+\b/g));
   if (data.state !== 'open' || data.base.ref !== 'staging' || data.head.sha !== sha ||
@@ -209,8 +208,7 @@ async function currentDelivery({ github, context }) {
       /^(live|staging)(-|$)/.test(data.head.ref) || keys.size !== 1 || !keys.has(issue)) {
     throw Error('Stale or mismatched Voldt delivery');
   }
-  if (reviews.some(r => r.state === 'APPROVED' && r.commit_id === sha)) return null;
-  return { pr, sha, issue, draft: data.draft, nodeId: data.node_id };
+  return { pr, sha, issue };
 }
 
 function euroStore({ require, env }) {
@@ -313,7 +311,7 @@ async function postPreview(api, issue, url, sha, pr) {
     if (nodes.some(c => c.user?.id === data.viewer.id && c.body.includes(sha) && c.body.includes(url))) return;
     after = pageInfo.hasNextPage && pageInfo.endCursor;
   } while (after);
-  if (!await currentDelivery(api)) return;
+  await currentDelivery(api);
   const result = await graph(`mutation($input:CommentCreateInput!) {
     commentCreate(input:$input) { success comment { id } }
   }`, { input: { issueId, body } });
@@ -373,17 +371,9 @@ async function managePreview(api, delivery, shop, post) {
   const passwordWall = /shopify-section-password|storefront_password|action\s*=\s*["']?\/password|template-password/i;
   if (!response.ok || response.url !== url || passwordWall.test(html) ||
       !html.includes('<!-- euro:' + sha + ':' + record.id + ' -->')) throw Error('Signed-out preview failed');
-  if (!await currentDelivery(api)) return;
+  await currentDelivery(api);
   verify(record.id);
   await post(api, issue, url, sha, pr);
-  const latest = await currentDelivery(api);
-  // A ready event is never a delivery trigger. A retry after a lost response
-  // sees the current draft flag and does not request review twice.
-  if (latest?.draft) {
-    await github.graphql(`mutation($id:ID!) {
-      markPullRequestReadyForReview(input:{pullRequestId:$id}) { pullRequest { id } }
-    }`, { id: latest.nodeId });
-  }
 }
 
 // Keep default generated workflows byte-for-byte unchanged. Only the opted-in
@@ -393,10 +383,10 @@ function writePreviewTemplate(src, dest, enabled) {
   if (!enabled || !variant) return writeFileSync(dest, standard);
   const scripts = {
     GATE: [currentDelivery, 'const delivery = await currentDelivery(api);',
-      "if (delivery) core.setOutput('sha', delivery.sha);"],
+      "core.setOutput('sha', delivery.sha);"],
     DELIVER: [currentDelivery, euroStore, postPreview, managePreview,
       'const delivery = await currentDelivery(api);',
-      'if (delivery) await managePreview(api, delivery, euroStore(api), postPreview);'],
+      'await managePreview(api, delivery, euroStore(api), postPreview);'],
     CLEANUP: [euroStore, managePreview, 'await managePreview(api, null, euroStore(api));'],
   };
   const rendered = variant.replace(/^#\| ?/gm, '').replace(/^( +)\/\/ VOLDT_(\w+)$/gm, (_, indent, key) =>
