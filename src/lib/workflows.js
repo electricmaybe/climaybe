@@ -3,7 +3,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pc from 'picocolors';
 import { ensureBuildWorkflowDefaults } from './build-workflows.js';
-import { isNightlyHotfixEnabled } from './config.js';
+import { isNightlyHotfixEnabled, readClimaybeConfig } from './config.js';
 import { PRESERVE_CUSTOM_JOBS_FILES, mergeCustomJobs } from './workflow-custom-jobs.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -94,6 +94,11 @@ export function scaffoldWorkflows(mode = 'single', options = {}, cwd = process.c
     includeStoreQa = false,
     includeNightlyHotfix = isNightlyHotfixEnabled(cwd),
   } = options;
+  const config = includePreview && readClimaybeConfig(cwd);
+  const euro = config?.voldt_euro_preview === true;
+  if (euro && config.stores?.euro !== 'voldt-staging.myshopify.com') {
+    throw Error('Voldt preview requires the Euro staging store');
+  }
   const dest = ghWorkflowsDir(cwd);
   mkdirSync(dest, { recursive: true });
 
@@ -131,7 +136,8 @@ export function scaffoldWorkflows(mode = 'single', options = {}, cwd = process.c
   if (includePreview) {
     const previewDir = join(TEMPLATES_DIR, 'preview');
     for (const f of listYmls(previewDir)) {
-      copyWorkflow(previewDir, f, dest);
+      if (euro && f === 'cleanup-orphan-preview-themes.yml') continue;
+      writePreviewTemplate(join(previewDir, f), join(dest, f), euro);
     }
   }
 
@@ -183,4 +189,218 @@ export function scaffoldWorkflows(mode = 'single', options = {}, cwd = process.c
   console.log(pc.dim(`  Nightly hotfix tag: ${includeNightlyHotfix ? 'enabled' : 'disabled'}`));
   console.log(pc.dim(`  Linear workflows: ${includeLinear ? 'enabled' : 'disabled'}`));
   console.log(pc.dim(`  Store QA workflows: ${includeStoreQa ? 'enabled' : 'disabled'}`));
+}
+
+// These functions run in actions/github-script on the trusted default branch.
+// Pass dependencies explicitly so no code or modules are loaded from the PR.
+async function currentDelivery({ github, context }) {
+  const { pr, sha, issue, verified } = context.payload.client_payload;
+  if (context.payload.sender.login !== 'boilerroom-em[bot]' ||
+      context.payload.action !== 'voldt-build-delivered' || verified !== true ||
+      !Number.isSafeInteger(pr) || pr < 1 || typeof sha !== 'string' || !/^[a-f0-9]{40}$/.test(sha) ||
+      typeof issue !== 'string' || !/^VOL-[1-9]\d*$/.test(issue)) throw Error('Invalid Build delivery');
+
+  const args = { ...context.repo, pull_number: pr };
+  const reviews = await github.paginate(github.rest.pulls.listReviews, args);
+  const { data } = await github.rest.pulls.get(args);
+  const keys = new Set((data.head.ref + ' ' + data.title).toUpperCase().match(/\bVOL-\d+\b/g));
+  if (data.state !== 'open' || data.base.ref !== 'staging' || data.head.sha !== sha ||
+      data.head.repo?.full_name !== 'electricmaybe/voldt' || data.base.repo.full_name !== 'electricmaybe/voldt' ||
+      /^(live|staging)(-|$)/.test(data.head.ref) || keys.size !== 1 || !keys.has(issue)) {
+    throw Error('Stale or mismatched Voldt delivery');
+  }
+  if (reviews.some(r => r.state === 'APPROVED' && r.commit_id === sha)) return null;
+  return { pr, sha, issue, draft: data.draft, nodeId: data.node_id };
+}
+
+function euroStore({ require, env }) {
+  const store = 'voldt-staging.myshopify.com';
+  if (env.STORE?.replace(/^https:\/\//, '').replace(/\/$/, '') !== store || !env.THEME_TOKEN) {
+    throw Error('Expected Euro staging credentials');
+  }
+  const { spawnSync } = require('node:child_process');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const cwd = fs.mkdtempSync(path.join(env.RUNNER_TEMP, 'euro-'));
+  function cli(command, ...args) {
+    const result = spawnSync('shopify', ['theme', command, '--store', store, ...args], {
+      cwd, encoding: 'utf8',
+      env: { PATH: env.PATH, HOME: env.HOME, CI: 'true', SHOPIFY_CLI_THEME_TOKEN: env.THEME_TOKEN },
+    });
+    if (result.status !== 0) throw Error('Euro theme ' + command + ' failed');
+    if (command !== 'delete') return JSON.parse(result.stdout);
+  }
+  return {
+    store,
+    list() {
+      const result = cli('list', '--json');
+      return result.themes ?? result;
+    },
+    remove(id) { cli('delete', '--theme', id, '--force'); },
+    push(name, id, sha) {
+      // Only regular theme files. Never copy git metadata, CLI configuration,
+      // symlinks, dependencies, scripts or any other store's overlay.
+      const root = path.resolve('source');
+      const target = path.join(cwd, 'theme');
+      function copy(src, dest, overlay = false) {
+        if (!fs.existsSync(src)) return;
+        if (!fs.lstatSync(src).isDirectory()) throw Error('Invalid theme directory');
+        fs.mkdirSync(dest, { recursive: true });
+        for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+          const file = entry.name;
+          if (file.startsWith('.')) continue;
+          const from = path.join(src, file);
+          const to = path.join(dest, file);
+          if (entry.isDirectory()) copy(from, to, overlay);
+          else if (!entry.isFile()) throw Error('Invalid theme file');
+          else if (!overlay || (file.endsWith('.json') && file !== 'settings_schema.json')) {
+            fs.copyFileSync(from, to);
+          }
+        }
+      }
+      for (const dir of ['assets','blocks','config','layout','locales','sections','snippets','templates']) {
+        copy(path.join(root, dir), path.join(target, dir));
+      }
+      const stores = path.join(root, 'stores');
+      const euro = path.join(stores, 'euro');
+      if (![stores, euro].every(p => fs.lstatSync(p).isDirectory())) throw Error('Missing Euro overlay');
+      for (const dir of ['config','sections','templates']) {
+        copy(path.join(euro, dir), path.join(target, dir), true);
+      }
+      const layout = path.join(target, 'layout/theme.liquid');
+      if (!fs.statSync(layout).isFile()) throw Error('Missing theme layout');
+      fs.appendFileSync(layout,
+        '\n<!-- euro:' + sha + ':{{ theme.id }} -->\n');
+      const args = id ? ['--theme', id] : ['--unpublished', '--theme', name];
+      return String(cli('push', '--path', target, ...args, '--json').theme.id);
+    },
+  };
+}
+
+async function postPreview(api, issue, url, sha, pr) {
+  const { env, fetch } = api;
+  async function request(endpoint, body, headers) {
+    const res = await fetch('https://api.linear.app/' + endpoint, {
+      method: 'POST', redirect: 'error', body, headers,
+    });
+    if (!res.ok) throw Error('Linear request failed');
+    const json = await res.json();
+    if (json.errors?.length) throw Error('Linear operation failed');
+    return json;
+  }
+  if (!env.CLIENT || !env.SECRET) throw Error('Missing OpenBot credentials');
+  const token = await request('oauth/token', new URLSearchParams({
+    grant_type: 'client_credentials', client_id: env.CLIENT, client_secret: env.SECRET, scope: 'read,write',
+  }));
+  if (!token.access_token) throw Error('OpenBot authentication failed');
+  const graph = async (query, variables) => (await request('graphql', JSON.stringify({ query, variables }), {
+    'Content-Type': 'application/json', Authorization: 'Bearer ' + token.access_token,
+  })).data;
+  const body = 'Verified Euro preview for [PR #' + pr + '](https://github.com/electricmaybe/voldt/pull/' +
+    pr + ') at ' + sha + '\n\n' + url;
+  let after = null;
+  let issueId;
+  do {
+    const data = await graph(`query($key:String!, $after:String) {
+      viewer { id app }
+      issue(id:$key) { id identifier comments(first:50, after:$after) {
+        nodes { body user { id } } pageInfo { hasNextPage endCursor }
+      } }
+    }`, { key: issue, after });
+    if (data.viewer.app !== true || data.issue.identifier !== issue) throw Error('Unexpected bot or issue');
+    issueId = data.issue.id;
+    const { nodes, pageInfo } = data.issue.comments;
+    if (nodes.some(c => c.user?.id === data.viewer.id && c.body.includes(sha) && c.body.includes(url))) return;
+    after = pageInfo.hasNextPage && pageInfo.endCursor;
+  } while (after);
+  if (!await currentDelivery(api)) return;
+  const result = await graph(`mutation($input:CommentCreateInput!) {
+    commentCreate(input:$input) { success comment { id } }
+  }`, { input: { issueId, body } });
+  if (!result.commentCreate.success || !result.commentCreate.comment?.id) throw Error('Preview comment failed');
+}
+
+async function managePreview(api, delivery, shop, post) {
+  const { context, github } = api;
+  const closed = context.payload.pull_request;
+  const pr = delivery?.pr ?? closed.number;
+  const owner = 'electricmaybe/voldt';
+  if (!delivery && (!closed.merged || closed.base.ref !== 'staging' ||
+      closed.base.repo.full_name !== owner || closed.head.repo?.full_name !== owner)) return;
+  const args = { ...context.repo, issue_number: pr };
+  const issues = github.rest.issues;
+  const prefix = 'Voldt Euro preview record\n';
+  const records = (await github.paginate(issues.listComments, args)).filter(c =>
+    c.user.login === 'github-actions[bot]' && c.body.startsWith(prefix));
+  if (records.length > 1) throw Error('Ambiguous preview ownership');
+  const comment = records[0];
+  const store = shop.store;
+  const role = 'unpublished';
+  const name = 'em-euro-pr-' + pr;
+  let record;
+  function verify(id) {
+    const matches = shop.list().filter(t => t.name === name || String(t.id) === id);
+    if (matches.length !== 1 || matches[0].name !== name || matches[0].role !== role ||
+        String(matches[0].id) !== id) throw Error('Unverified Euro theme');
+  }
+  if (comment) {
+    record = JSON.parse(comment.body.slice(prefix.length));
+    if (record.owner !== owner || record.store !== store || record.role !== role || record.pr !== pr ||
+        !/^[a-f0-9]{40}$/.test(record.sha) || typeof record.id !== 'string' || !/^[1-9]\d*$/.test(record.id)) {
+      throw Error('Invalid preview record');
+    }
+    verify(record.id);
+  }
+  if (!delivery) {
+    if (record) shop.remove(record.id);
+    return;
+  }
+  const { sha, issue } = delivery;
+  if (record?.sha === sha && record.issue !== issue) throw Error('Issue changed for this revision');
+  if (record?.sha !== sha) {
+    if (!record && shop.list().some(t => t.name === name)) throw Error('Unowned preview');
+    const id = shop.push(name, record?.id, sha);
+    if (!/^[1-9]\d*$/.test(id) || (record && id !== record.id)) throw Error('Unexpected theme ID');
+    verify(id);
+    record = { owner, store, role, pr, sha, id, issue };
+    const body = prefix + JSON.stringify(record);
+    if (comment) await issues.updateComment({ ...context.repo, comment_id: comment.id, body });
+    else await issues.createComment({ ...args, body });
+  }
+  const url = 'https://' + store + '/?preview_theme_id=' + record.id;
+  const response = await api.fetch(url, { credentials: 'omit', redirect: 'error' });
+  const html = await response.text();
+  const passwordWall = /shopify-section-password|storefront_password|action\s*=\s*["']?\/password|template-password/i;
+  if (!response.ok || response.url !== url || passwordWall.test(html) ||
+      !html.includes('<!-- euro:' + sha + ':' + record.id + ' -->')) throw Error('Signed-out preview failed');
+  if (!await currentDelivery(api)) return;
+  verify(record.id);
+  await post(api, issue, url, sha, pr);
+  const latest = await currentDelivery(api);
+  // A ready event is never a delivery trigger. A retry after a lost response
+  // sees the current draft flag and does not request review twice.
+  if (latest?.draft) {
+    await github.graphql(`mutation($id:ID!) {
+      markPullRequestReadyForReview(input:{pullRequestId:$id}) { pullRequest { id } }
+    }`, { id: latest.nodeId });
+  }
+}
+
+// Keep default generated workflows byte-for-byte unchanged. Only the opted-in
+// scaffold gets the trusted dispatch and merge handlers, never both paths.
+function writePreviewTemplate(src, dest, enabled) {
+  const [standard, variant] = readFileSync(src, 'utf8').split('\n# Voldt Euro variant\n');
+  if (!enabled || !variant) return writeFileSync(dest, standard);
+  const scripts = {
+    GATE: [currentDelivery, 'const delivery = await currentDelivery(api);',
+      "if (delivery) core.setOutput('sha', delivery.sha);"],
+    DELIVER: [currentDelivery, euroStore, postPreview, managePreview,
+      'const delivery = await currentDelivery(api);',
+      'if (delivery) await managePreview(api, delivery, euroStore(api), postPreview);'],
+    CLEANUP: [euroStore, managePreview, 'await managePreview(api, null, euroStore(api));'],
+  };
+  const rendered = variant.replace(/^#\| ?/gm, '').replace(/^( +)\/\/ VOLDT_(\w+)$/gm, (_, indent, key) =>
+    ['const api = { github, context, core, require, env: process.env, fetch };', ...scripts[key]]
+      .join('\n').replace(/^(?=.)/gm, indent));
+  writeFileSync(dest, rendered);
 }

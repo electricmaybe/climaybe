@@ -232,3 +232,52 @@ jobs:
               comment_id: context.payload.comment.id,
               content: ok ? 'rocket' : 'confused',
             });
+
+# Voldt Euro variant
+#| name: Deliver or retry Voldt Euro preview
+#| on:
+#|   workflow_call:
+#|     secrets:
+#|       store: { required: true }
+#|       token: { required: true }
+#|       client: { required: true }
+#|       secret: { required: true }
+#|
+#| permissions:
+#|   contents: read
+#|   pull-requests: write
+#|
+#| jobs:
+#|   deliver:
+#|     if: >-
+#|       github.repository == 'electricmaybe/voldt' && github.event_name == 'repository_dispatch' &&
+#|       github.event.action == 'voldt-build-delivered' && github.event.sender.login == 'boilerroom-em[bot]'
+#|     concurrency: voldt-euro-${{ github.event.client_payload.pr }}
+#|     runs-on: ubuntu-latest
+#|     steps:
+#|       - name: Validate delivery before fetching any PR data
+#|         id: gate
+#|         uses: actions/github-script@v7
+#|         with:
+#|           script: |
+#|             // VOLDT_GATE
+#|
+#|       - if: steps.gate.outputs.sha
+#|         run: npm install --global --ignore-scripts @shopify/cli@5.2.1
+#|       - if: steps.gate.outputs.sha
+#|         uses: actions/checkout@v4
+#|         with:
+#|           ref: ${{ steps.gate.outputs.sha }}
+#|           path: source
+#|           persist-credentials: false
+#|
+#|       - if: steps.gate.outputs.sha
+#|         uses: actions/github-script@v7
+#|         env:
+#|           STORE: ${{ secrets.store }}
+#|           THEME_TOKEN: ${{ secrets.token }}
+#|           CLIENT: ${{ secrets.client }}
+#|           SECRET: ${{ secrets.secret }}
+#|         with:
+#|           script: |
+#|             // VOLDT_DELIVER

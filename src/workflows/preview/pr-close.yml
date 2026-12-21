@@ -175,3 +175,31 @@ jobs:
               repo: context.repo.repo,
               body: lines.join('\n')
             });
+
+# Voldt Euro variant
+#| name: Clean up Voldt Euro preview
+#| on:
+#|   pull_request_target:
+#|     types: [closed]
+#|     branches: [staging]
+#|
+#| permissions:
+#|   contents: read
+#|   pull-requests: write
+#|
+#| jobs:
+#|   cleanup:
+#|     if: >-
+#|       github.repository == 'electricmaybe/voldt' && github.event.pull_request.merged &&
+#|       github.event.pull_request.head.repo.full_name == github.repository
+#|     concurrency: voldt-euro-${{ github.event.pull_request.number }}
+#|     runs-on: ubuntu-latest
+#|     steps:
+#|       - run: npm install --global --ignore-scripts @shopify/cli@5.2.1
+#|       - uses: actions/github-script@v7
+#|         env:
+#|           STORE: ${{ secrets.SHOPIFY_STORE_URL_EURO }}
+#|           THEME_TOKEN: ${{ secrets.SHOPIFY_THEME_ACCESS_TOKEN_EURO }}
+#|         with:
+#|           script: |
+#|             // VOLDT_CLEANUP

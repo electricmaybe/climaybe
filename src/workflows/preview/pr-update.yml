@@ -461,3 +461,20 @@ jobs:
       store_alias_secret: ${{ needs.preview.outputs.store_alias_secret }}
       use_preview_fragments: 'true'
     secrets: inherit
+
+# Voldt Euro variant
+#| name: Voldt Euro preview
+#| # Only the Build bot sends this event, after verifying delivery for {pr, sha, issue, verified: true}.
+#| on:
+#|   repository_dispatch:
+#|     types: [voldt-build-delivered]
+#|
+#| jobs:
+#|   preview:
+#|     if: github.repository == 'electricmaybe/voldt' && github.event.sender.login == 'boilerroom-em[bot]'
+#|     uses: ./.github/workflows/pr-preview-redeploy.yml
+#|     secrets:
+#|       store: ${{ secrets.SHOPIFY_STORE_URL_EURO }}
+#|       token: ${{ secrets.SHOPIFY_THEME_ACCESS_TOKEN_EURO }}
+#|       client: ${{ secrets.LINEAR_OPENBOT_CLIENT_ID }}
+#|       secret: ${{ secrets.LINEAR_OPENBOT_CLIENT_SECRET }}
