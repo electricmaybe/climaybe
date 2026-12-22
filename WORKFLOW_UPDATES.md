@@ -4,6 +4,15 @@
 
 ---
 
+## Theme code uses tokens first; a check stops new arbitrary values (EM-4771)
+
+- **Rule:** `tailwindcss-rules.mdc` §2 now sets the order for any style value: the theme's own token class → the default Tailwind class → an arbitrary value only with `arbitrary-ok: <reason>`. `figma-design-system.mdc`, `project-overview.mdc`, `00-rule-index.mdc` and the harness `AGENTS.md` point there. The old "good" example (`w-32` for `w-[123px]`) is corrected: a close class is not the same value.
+- **New build workflow `style-values.yml`** and managed helper **`.github/climaybe/style-values.mjs`** (plain Node, no dependencies), installed, updated and removed with the build workflows. Runs on `pull_request` `opened`, `synchronize`, `reopened` only (not `ready_for_review` / `edited`), when `*.liquid`, `_scripts/**` or `_styles/**` changed.
+- Fails only when a PR raises the count of an arbitrary value in a file (added lines between merge base and head; `@apply` in `_styles/`; never `assets/`). Message: file, line, value and the matching class (own token first, then Tailwind's `canonicalizeCandidates`), or "No token or default class has this value. Check the design first. If it is right, add a reason."
+- `permissions: contents: read`, no secrets, no write token, no PR comment; `npm ci --ignore-scripts`; refs only through `env`. Not a required check.
+- Same command locally: `node .github/climaybe/style-values.mjs --base origin/staging`.
+- Covered by `tests/workflows/style-values.test.js`.
+
 ## One managed preview comment for drafts and ready PRs (EM-4730)
 
 - Every same-repository PR update builds the current revision, including drafts. Becoming ready alone does not repeat the upload. The existing `skip-preview` opt-out and manual `/redeploy` remain available.

@@ -1,0 +1,62 @@
+# climaybe — Style values (Optional Build Package)
+# Fails a pull request that adds a new arbitrary Tailwind value (`gap-y-[8px]`) to
+# `*.liquid`, `_scripts/**/*.js` or `_styles/**/*.css` (`@apply`). Order of use:
+# the theme's own token class → the default Tailwind class → an arbitrary value with
+# `arbitrary-ok: <reason>`. Rule: tailwindcss-rules.mdc. Same check locally:
+#   node .github/climaybe/style-values.mjs --base origin/staging
+#
+# Only on opened / synchronize / reopened: an approved commit keeps its result
+# (no new run for ready_for_review or a changed description).
+# Read-only: no secrets, no write token, no PR comment. The result is the job log
+# and the job summary. Not a required check.
+
+name: Style values
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - '**/*.liquid'
+      - '_scripts/**'
+      - '_styles/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: style-values-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  style-values:
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      # Only for Tailwind's suggestions. Without it the new values are still listed.
+      - name: Install theme dependencies (no install scripts)
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --ignore-scripts --no-audit --no-fund || echo "::warning::npm ci failed; the check runs without Tailwind suggestions."
+          else
+            echo "No package-lock.json; the check runs without Tailwind suggestions."
+          fi
+
+      - name: Check for new arbitrary values
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node .github/climaybe/style-values.mjs --base "$BASE_SHA" --head "$HEAD_SHA"

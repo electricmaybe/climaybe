@@ -135,6 +135,22 @@ When enabled (`store_qa_workflows: true`), climaybe scaffolds `store-qa.yml` and
 - Script builds write readable bundles to `assets/*.js` (use `climaybe build-scripts --minify` locally or in a custom job if you want minified output in-repo).
 - Hotfix backport logic excludes `assets/` commits (including `chore(assets)` minify commits) from `live-*` backports to `main`.
 
+### Style values check (`style-values.yml`)
+
+| | |
+|---|---|
+| Trigger | `pull_request` types `opened`, `synchronize`, `reopened`; paths `**/*.liquid`, `_scripts/**`, `_styles/**`. No run for `ready_for_review` or `edited`, so an approved commit keeps its result. |
+| Permissions | `contents: read`. No secrets, no write token, no PR comment, no network service. Result: job log, `::error` annotations, job summary. |
+| Steps | Checkout PR head (`fetch-depth: 0`, `persist-credentials: false`) → `npm ci --ignore-scripts` when `package-lock.json` exists (only for suggestions; a failure is a warning) → `node .github/climaybe/style-values.mjs --base "$BASE_SHA" --head "$HEAD_SHA"` (SHAs via `env`, never inline). |
+| Required | No. climaybe does not add it to branch protection or the QA ruleset. |
+
+1. **Helper:** `.github/climaybe/style-values.mjs`, plain Node without dependencies, from `src/workflows/helpers/`; `scaffoldWorkflows` installs, updates and removes it with the build package. git runs through `execFileSync` with `--literal-pathspecs`, never a shell, so file names are never command text.
+2. **What it reads:** `git diff -M` between `merge-base(base, head)` and head. Files: `*.liquid`, `_scripts/**/*.js`, `_styles/**/*.css` (only `@apply` text); never `assets/`; deleted files skipped; a renamed file is compared with its old path.
+3. **When it fails:** per file and value (variants + utility, e.g. `lg:gap-y-[8px]`), when the head count is higher than the merge-base count. Reported lines are the added ones holding the value. Removing a reason from an existing value also raises the count.
+4. **Exceptions:** `env()` / `calc()` in the value; selector variants (`data-[…]`, `has-[…]`, `aria-[…]`, `group-*`, `peer-*`, `supports-[…]`, `[&…]:`), while the utility behind them is checked; `min-[…]` / `max-[…]` breakpoint values are checked. `arbitrary-ok: <reason>` on the same line or the line directly above (when that line holds no value of its own); an empty reason does not count and the message says so.
+5. **Suggestions:** (1) the theme's own `@utility` classes, plain single-class rules and `@theme` values from `_styles/`, compared by compiled declarations with `var()` and `--spacing()` resolved; (2) `canonicalizeCandidates(…, { rem: 16 })` from the theme's own `tailwindcss` (`__unstable__loadDesignSystem` on `_styles/main.css`); (3) none: "No token or default class has this value. Check the design first. If it is right, add a reason." Numeric classes only in whole or half steps. A px value matched to a class without px adds "same at 16 px root size, check the look". `@plugin` / `@config` modules are replaced by empty ones, never run.
+6. **Failure modes:** Tailwind missing or its API changed → values listed, "Suggestions are missing: …", exit 1. git error or bad ref → message, exit 1. Never a silent pass.
+
 ## Hotfix flow (multi-store)
 
 - Direct pushes to **`staging-<store>`** or **`live-<store>`** are synced back to `main` automatically by **multistore-hotfix-to-main**.

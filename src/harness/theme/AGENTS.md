@@ -63,6 +63,7 @@ If `./init.sh` fails, repair that first. Do not stack new feature work on a brok
 ## Theme conventions
 
 - Edit sources under `_scripts/`, `_styles/`, and `_schemas/` — never hand-edit compiled `assets/*` bundles that Climaybe/build owns.
+- Style values: the theme's own token class from `_styles/` → else the default Tailwind class → an arbitrary value (`gap-y-[8px]`) only with `arbitrary-ok: <reason>` ([tailwindcss-rules.mdc §2](.config/ai/rules/tailwindcss-rules.mdc); check before you push: `node .github/climaybe/style-values.mjs --base origin/{{PR_BASE_BRANCH}}`).
 - Naming prefixes: `s--` (section), `a--` (atom/component), `m--` (molecule/block), `api--` (JS API modules).
 - Host images in **Shopify Files** (or theme settings that reference Files); do not dump large binaries into git without a clear reason.
 - Follow Electric Maybe AI rules via [`.config/ai/rules/00-rule-index.mdc`](.config/ai/rules/00-rule-index.mdc). Do not duplicate those rules here.

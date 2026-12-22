@@ -133,16 +133,58 @@ Tailwind v4 content sources are in `_styles/main.css`. All template and asset pa
 
 Token imports: `01_theme/01_primitives.css`, `02_base/02.01_sizes.css`, `02_base/02.02_colors.css`, `02_base/02.03_typography.css`. Any file that uses Tailwind classes must be covered by these `@source` paths so classes are not purged.
 
-### 2. Avoid Arbitrary Values
-Prefer predefined Tailwind classes and theme tokens over arbitrary values. **Never** use arbitrary hex/rgb for brand UI (`text-[#d1d1d1]`, `bg-[#fff]`) — see `theme-color-modes.mdc`.
+### 2. Style values: own token → default class → arbitrary value
+For any size, color, gap or other style value, use **in this order**:
+
+1. **The theme's own token class** from `_styles/` (`@theme` values, `@utility` classes, atoms). Grep `_styles/` for the value first.
+2. **If none fits, the default Tailwind class** (`gap-y-2`).
+3. **An arbitrary value** (`gap-y-[8px]`) **only if neither exists.** Then first suspect a mistake in the design or in how you read it. If the value is right, write the reason next to it.
 
 ```liquid
-<!-- ❌ Bad: Arbitrary values -->
-<div class="w-[123px] h-[456px] text-[#d1d1d1]">
+<!-- 1. Own token. Theme has --spacing-hero: 48vw in _styles/ -->
+<!-- ✅ Good --> <div class="lg:h-hero">
+<!-- ❌ Bad  --> <div class="lg:h-[48vw]">        <!-- the token exists -->
 
-<!-- ✅ Good: Predefined / semantic classes (confirm names in _styles/) -->
-<div class="w-32 h-40 text-primary">
+<!-- 2. Default class. No own token is 8px, Tailwind's gap-y-2 is 8px (0.5rem) -->
+<!-- ✅ Good --> <div class="gap-y-2">
+<!-- ❌ Bad  --> <div class="gap-y-[8px]">        <!-- the default class exists -->
+
+<!-- 3. Arbitrary value. Neither exists and the design was checked -->
+<!-- ✅ Good --> {% # arbitrary-ok: logo crop is fixed by the brand file %}
+               <div class="w-[317px]">
+<!-- ❌ Bad  --> <div class="w-[317px]">          <!-- no reason -->
+<!-- ❌ Bad  --> <div class="w-32">               <!-- w-32 is 128px, not 317px: never swap a value for a "close" class -->
 ```
+
+- **Same value, not a close one.** `w-32` is 128px; it does not replace `w-[123px]`. If no class has the exact value, the design is probably off by a little: check it before you write an arbitrary value.
+- **Whole and half steps only.** `h-38.25` (153px) is a default class in name only; such a number is usually a misread design. Treat it like step 3.
+- **px and rem.** Some themes scale the root font size with the screen, so `8px` and `0.5rem` are only equal at a 16px root. When you swap px for a rem class, check the look.
+- **Never** arbitrary hex/rgb for brand UI (`text-[#d1d1d1]`, `bg-[#fff]`) — see `theme-color-modes.mdc`.
+
+**Allowed without a reason:** `env()` and `calc()` inside the value (`pt-[env(safe-area-inset-top)]`, `w-[calc(100%-1rem)]`), and selectors as variants: `data-[…]`, `has-[…]`, `aria-[…]`, `group-*`, `peer-*`, `supports-[…]`, `[&…]:`. A normal arbitrary value behind such a variant still needs a reason (`data-[open]:p-[3px]`).
+
+**How to write a reason:** `arbitrary-ok: <reason>` in a comment on the same line or the line directly above. A reason says why no token fits; an empty reason does not count.
+
+```liquid
+<div class="w-[317px]">{% # arbitrary-ok: logo crop from the brand file %}</div>
+<!-- arbitrary-ok: map embed needs the provider's fixed height -->
+<iframe class="h-[450px]"></iframe>
+```
+```js
+el.classList.add('top-[13px]'); // arbitrary-ok: aligns with the third-party badge
+```
+```css
+/* arbitrary-ok: matches the payment icon sprite */
+@apply h-[23px];
+```
+
+**Check before you push.** CI (`style-values.yml`, build package) fails a PR that adds a new arbitrary value without a reason and names the matching class. Run the same check locally:
+
+```bash
+node .github/climaybe/style-values.mjs --base origin/staging
+```
+
+It compares your commits with the merge base. Only added values count: existing ones, moved or re-indented lines pass. Compiled `assets/` are never checked.
 
 ### 3. Use CSS Custom Properties
 For dynamic values, use CSS custom properties defined in `_styles/main.css` and imported token files (`01_primitives.css`, `02.02_colors.css`, etc.).
@@ -174,7 +216,7 @@ Prefer semantic utilities under the active mode. **Forbidden for brand UI:** arb
 If Figma names a role `_styles/` does not define, use the closest existing semantic utility — do not invent or hex, and do not scaffold tokens from Figma.
 
 ### 4. Overridden Tailwind utilities (`02.01` / sizes)
-Figma size layers may **redefine stock** `max-w-*` etc. via `@theme` / `@utility`. **Do not assume stock Tailwind values** for anything listed in `_styles/02_base/*sizes*` (`max-w-*`, `px` / `py` / `gap` / `height` / `icon` / `text-size`). Grep first. Map Figma `lg` | `md` | `default` → `lg:` | `md:` | base **only when CSS remaps exist**. Never hard `px`.
+Figma size layers may **redefine stock** `max-w-*` etc. via `@theme` / `@utility`. **Do not assume stock Tailwind values** for anything listed in `_styles/02_base/*sizes*` (`max-w-*`, `px` / `py` / `gap` / `height` / `icon` / `text-size`). Grep first. Map Figma `lg` | `md` | `default` → `lg:` | `md:` | base **only when CSS remaps exist**. Values follow §2 (own token → default class → arbitrary value with a reason).
 
 ### 5. Components → atoms (`03.01` / `03.02`)
 When this theme has component tokens, button/input size and color live on **atoms** (`a--button`, inputs), composed from Base tokens. Do not invent `button/height` utilities. If no matching atom exists, compose from shipped semantic utilities — not hex.
@@ -408,7 +450,7 @@ Before committing any Tailwind CSS changes, ensure:
 - [ ] Classes are logically grouped and organized
 - [ ] Custom CSS used for truly dynamic values
 - [ ] Content sources in `_styles/main.css` include all template files
-- [ ] No arbitrary values unless absolutely necessary
+- [ ] Style values follow §2: own token → default class → arbitrary value with `arbitrary-ok: <reason>`; `node .github/climaybe/style-values.mjs --base origin/staging` passes
 - [ ] No arbitrary hex/rgb for brand UI (`text-[#…]`, `bg-[#…]`)
 - [ ] Brand class on `<html>` only if this theme ships one; section tone on the section root from discovered `color-schema-*`; children semantic only (`theme-color-modes.mdc`)
 - [ ] Did not assume stock Tailwind for utilities listed in `_styles/02_base/*sizes*` (`max-w-*`, spacing)

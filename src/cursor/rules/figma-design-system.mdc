@@ -16,4 +16,5 @@ Theme-specific facts still live here:
 
 - Colors and modes: read `theme-color-modes.mdc` and discover tokens from this theme's `_styles/`.
 - Tailwind usage: `tailwindcss-rules.mdc`.
+- Values from the design (sizes, gaps, colors): order and reasons in `tailwindcss-rules.mdc` §2. A value with no matching token or class is first a question about the design.
 - Sections, snippets and schemas: `sections.mdc`, `snippets.mdc`, `schemas.mdc`.

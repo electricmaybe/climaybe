@@ -488,6 +488,21 @@ Build workflows install deps with `npm ci` and run `npx --no-install climaybe bu
 | `build-pipeline.yml` | Push to any branch (ignores docs-only/tooling-only paths; see CI/CD reference) | Runs reusable build; skips entirely on **`live-*`** when the pusher is a GitHub **`[bot]`** user; Lighthouse only on branch **`staging`**, when a build ran, and secrets allow |
 | `reusable-build.yml` | workflow_call | Path-filtered `build-scripts` / Tailwind (`climaybe build`). Commits changed compiled assets on `main`, `staging`, `develop`, `staging-*` and `live-*` only; on any other branch it is a build check. PR previews build these files themselves |
 | `create-release.yml` | Push tag `v*`, or **workflow_run** after Post-Merge Tag / Nightly Hotfix Tag succeed on `main` | Builds release archive and creates GitHub Release notes from commits since the previous tag. It filters repetitive automation subjects (main→staging syncs, store/root sync chores, bot merge noise) before generating notes. If remaining subjects are low-signal and `GEMINI_API_KEY` exists, it uses Gemini to generate cleaner merchant-facing notes. Also covers tags created by workflows with `GITHUB_TOKEN`, which may not trigger tag-push workflows. An API-only `gate` job skips everything when the tag already has a release. |
+| `style-values.yml` | Pull request opened / synchronize / reopened, when `*.liquid`, `_scripts/**` or `_styles/**` changed | Fails when the PR adds a new arbitrary Tailwind value (`gap-y-[8px]`) without `arbitrary-ok: <reason>`, and names the matching class: the theme's own token first, then the default Tailwind class. Read-only, no secrets, no PR comment; result in the job log and summary. See [Style values check](#style-values-check) |
+
+#### Style values check
+
+Theme code uses style values in this order: the theme's own token class from `_styles/` → the default Tailwind class → an arbitrary value only when neither exists, with a reason (rule: `tailwindcss-rules.mdc` §2). The managed helper `.github/climaybe/style-values.mjs` (plain Node, no dependencies; installed, updated and removed with the build workflows) checks it in CI and locally:
+
+```bash
+node .github/climaybe/style-values.mjs --base origin/staging
+```
+
+- **What counts:** added lines between the merge base and the PR head in `*.liquid`, `_scripts/**/*.js` and `_styles/**/*.css` (`@apply` only); never `assets/`. It fails only when the PR raises the count of a value in a file, so existing, moved or re-indented values pass. Variants and signs count (`lg:gap-y-[8px]`, `-ml-[1.375rem]`, `!w-[4rem]`).
+- **Allowed without a reason:** `env()` / `calc()` in the value; selector variants `data-[…]`, `has-[…]`, `aria-[…]`, `group-*`, `peer-*`, `supports-[…]`, `[&…]:` (the value behind them is still checked).
+- **Allowed with a reason:** `arbitrary-ok: <reason>` in a Liquid, HTML, JS or CSS comment on the same line or the line directly above. An empty reason fails.
+- **Suggestions:** the theme's own `@utility` / plain classes and `@theme` values (with `var()` and `--spacing()` resolved), then Tailwind's `canonicalizeCandidates` from the theme's installed `tailwindcss` (rem 16). Only whole or half steps; `h-38.25` gets "check the design first". A px value matched to a rem class says "same at 16 px root size, check the look". Without Tailwind the values are still listed and the check still fails. Theme `@plugin` / `@config` modules are never run.
+- Not a required check; climaybe does not change repository settings for it.
 
 ### Theme dev kit
 
