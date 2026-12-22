@@ -1,13 +1,14 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { watchTree } from './watch.js';
-import { isAbsolute, join, relative } from 'node:path';
+import { join } from 'node:path';
 import pc from 'picocolors';
 import { readConfig, getStoreDomainFromBranch } from './config.js';
 import { prepareMultiStoreForServe } from './serve-multi-store.js';
 import { buildScripts } from './build-scripts.js';
 import { buildSchemas } from './schema-builder.js';
 import { runShopify } from './shopify-cli.js';
+import { themeRelativePath } from './theme-check.js';
 
 function tagLabel(tag, color = (s) => s) {
   return color(`[${tag}]`);
@@ -134,7 +135,7 @@ function writeThemeCheckErrorsOnly(chunk, stream = process.stdout) {
   }
 }
 
-function collectThemeCheckOffenses(payload) {
+export function collectThemeCheckOffenses(payload) {
   const out = [];
   const visit = (value, inheritedPath = '') => {
     if (!value) return;
@@ -145,6 +146,7 @@ function collectThemeCheckOffenses(payload) {
     if (typeof value !== 'object') return;
 
     const localPath =
+      value.filePath ||
       value.path ||
       value.file ||
       value.file_path ||
@@ -165,35 +167,45 @@ function collectThemeCheckOffenses(payload) {
       for (const check of value.checks) visit(check, localPath || inheritedPath);
     }
 
-    for (const nested of Object.values(value)) visit(nested, localPath || inheritedPath);
+    for (const [key, nested] of Object.entries(value)) {
+      if (key === 'offenses' || key === 'checks') continue;
+      visit(nested, localPath || inheritedPath);
+    }
   };
   visit(payload);
   return out;
 }
 
-function normalizeThemeCheckPath(file, cwd) {
-  const raw = String(file || '').trim();
-  if (!raw) return 'unknown';
-  if (isAbsolute(raw)) {
-    const rel = relative(cwd, raw);
-    if (rel && !rel.startsWith('..')) return rel;
-  }
-  return raw;
+function themeCheckOffenseFile(offense) {
+  return (
+    offense.__path ||
+    offense.filePath ||
+    offense.path ||
+    offense.file ||
+    offense.file_path ||
+    offense.relative_path ||
+    ''
+  );
 }
 
-function formatThemeCheckError(offense, { cwd = process.cwd() } = {}) {
-  const file = offense.__path || offense.path || offense.file || offense.file_path || offense.relative_path || 'unknown';
+function themeCheckOffenseLine(offense) {
   const line =
-    offense.start_line ||
-    offense.startLine ||
-    offense.line ||
-    offense.line_number ||
-    offense.start_row ||
-    offense.row ||
-    '?';
+    offense.start_line ??
+    offense.startLine ??
+    offense.startRow ??
+    offense.start_row ??
+    offense.line ??
+    offense.line_number ??
+    offense.row;
+  return line == null || line === '' ? '' : String(line);
+}
+
+export function formatThemeCheckError(offense, { cwd = process.cwd() } = {}) {
+  const file = themeCheckOffenseFile(offense);
+  const line = themeCheckOffenseLine(offense) || '?';
   const check = offense.check || offense.check_name || 'theme-check';
   const message = offense.message || '';
-  const safeFile = normalizeThemeCheckPath(file, cwd);
+  const safeFile = themeRelativePath(file, cwd) || 'unknown';
   return `${pc.cyan(safeFile)}:${pc.yellow(String(line))} ${pc.magenta(`[${check}]`)} ${pc.white(message)}`;
 }
 
@@ -222,8 +234,8 @@ function runThemeCheckFiltered({ cwd = process.cwd() } = {}) {
         const seen = new Set();
         for (const offense of offenses) {
           const key = JSON.stringify([
-            offense.__path || offense.path || offense.file || offense.file_path || offense.relative_path || '',
-            offense.start_line || offense.startLine || offense.line || offense.line_number || offense.start_row || offense.row || '',
+            themeCheckOffenseFile(offense),
+            themeCheckOffenseLine(offense),
             offense.check || offense.check_name || '',
             offense.message || '',
           ]);
