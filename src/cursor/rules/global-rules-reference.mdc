@@ -28,7 +28,7 @@ This agent has deep knowledge of:
 ## Syncing Rules
 To sync latest global rules to this project:
 ```bash
-~/.claude/rules/sync-rules.sh /Users/efe/dev/12_agency/voldt
+~/.claude/rules/sync-rules.sh /path/to/theme-repo
 ```
 
 ## Current Project Rules
@@ -42,7 +42,7 @@ These rules are synced from ~/.claude/rules/:
 - `commit-rules.mdc` - Git commit conventions
 - `theme-color-modes.mdc` - Color modes (discover from `_styles/`; optional brand on `<html>`; section tone; components → atoms)
 - `tailwindcss-rules.mdc` - Tailwind CSS standards (static classes; do not assume stock `max-w-*` when sizes override)
-- `figma-design-system.mdc` - Figma → Liquid + Tailwind (discover from `_styles/`; no baked collection catalog)
+- `figma-design-system.mdc` - Pointer: design work follows the shared `design-to-theme` skill
 
 **Shopify Theme Development:**
 - `liquid.mdc` - Liquid syntax rules

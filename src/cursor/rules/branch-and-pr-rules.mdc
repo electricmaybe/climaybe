@@ -4,7 +4,7 @@ globs:
   - "**/*"
 alwaysApply: true
 ---
-# Branch & PR Rules (mandatory for every agent, including Cursor cloud/background agents)
+# Branch & PR Rules (mandatory for every agent, local or cloud)
 
 ## PR base branch — read this before `gh pr create` or any "Create PR" action
 
@@ -29,5 +29,5 @@ Cloud/background agents: when the platform opens the PR for you, set the target/
 - Never open a PR whose base is `main` or `live-*`. `staging → main` release PRs and `staging-<alias> → live-<alias>` PRs are created by climaybe workflows, not by agents.
 - Never push, commit, force-push, or rebase onto `main`, `live-*`, or `staging-<alias>` branches directly.
 - Branch feature work off the resolved base branch (`git switch -c feat/... origin/staging`).
-- Open PRs as **draft**; keep them draft until the Bugbot / code review has finished and is clean. Do not merge your own PR without human approval.
+- Route: Linear issue → Build session → **one draft PR**. Keep it draft until a human has reviewed it. Do not merge your own PR.
 - Keep climaybe sync commit markers intact: `[hotfix-backport]`, `[stores-to-root]`, `[root-to-stores]`.
