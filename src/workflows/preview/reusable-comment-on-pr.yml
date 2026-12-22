@@ -60,7 +60,7 @@ jobs:
           cd "$RUNNER_TEMP"
           node <<'NODE'
           const fs = require('node:fs');
-          async function verifyPreview(fetch, start, sha, id, domains) {
+          async function verifyPreview(fetch, start, sha, id, domains, attempt) {
             const hosts = new Set(domains.map(host => String(host).toLowerCase().replace(/^https?:\/\//, '').replace(/\/$/, '')));
             hosts.add(new URL(start).hostname);
             const visited = new Set();
@@ -108,10 +108,14 @@ jobs:
                     (url.pathname === c.path || url.pathname.startsWith(c.path.endsWith('/') ? c.path : c.path + '/')))
                   .sort((a, b) => b.path.length - a.path.length)
                   .map(c => c.pair).join('; ');
+                const remaining = Math.floor(attempt.deadline - performance.now());
+                if (remaining <= 0) break;
+                attempt.status = 'none';
                 const response = await fetch(url.href, {
                   credentials: 'omit', redirect: 'manual', headers: cookie ? { cookie } : {},
-                  signal: AbortSignal.timeout(15000),
+                  signal: AbortSignal.timeout(Math.min(15000, remaining)),
                 });
+                attempt.status = response.status;
                 if (response.url !== url.href) break;
                 if ([301, 302, 303, 307, 308].includes(response.status)) {
                   await response.body?.cancel();
@@ -137,19 +141,35 @@ jobs:
             return 'unreachable';
           }
 
+          async function checkStore(alias, start, id, domains) {
+            const deadline = performance.now() + 90000;
+            const interval = 10000;
+            let result = 'unreachable';
+            for (let number = 1; performance.now() < deadline; number++) {
+              const attempt = { deadline, status: 'none' };
+              result = await verifyPreview(fetch, start, process.env.SHA, id, domains, attempt);
+              console.log(`store=${alias} attempt=${number} result=${result} status=${attempt.status}`);
+              if (!['proof', 'revision', 'theme', 'unreachable'].includes(result)) break;
+              // Skip the wait if there is no time for another request.
+              if (performance.now() + interval >= deadline) break;
+              await new Promise(resolve => setTimeout(resolve, interval));
+            }
+            return result;
+          }
+
           async function checkStores() {
             const sites = JSON.parse(process.env.SITES || '{}');
             const results = Object.create(null);
             const dir = process.env.RUNNER_TEMP + '/preview-fragments';
-            for (const alias of Object.keys(sites)) {
-              if (!/^[a-z0-9-]+$/.test(alias)) continue;
+            await Promise.all(Object.keys(sites).map(async alias => {
+              if (!/^[a-z0-9-]+$/.test(alias)) return;
               const file = dir + '/fragment-' + alias + '.json';
-              if (!fs.existsSync(file)) continue;
+              if (!fs.existsSync(file)) return;
               const { store_host, theme_id } = JSON.parse(fs.readFileSync(file, 'utf8'));
-              if (!/^[a-z0-9.-]+$/i.test(store_host) || !/^\d+$/.test(theme_id)) continue;
+              if (!/^[a-z0-9.-]+$/i.test(store_host) || !/^\d+$/.test(theme_id)) return;
               const start = 'https://' + store_host + '/?preview_theme_id=' + theme_id;
-              results[alias] = await verifyPreview(fetch, start, process.env.SHA, String(theme_id), sites[alias]);
-            }
+              results[alias] = await checkStore(alias, start, String(theme_id), sites[alias]);
+            }));
             fs.appendFileSync(process.env.GITHUB_OUTPUT, 'checks=' + JSON.stringify(results) + '\n');
           }
           checkStores().catch(() => { process.exitCode = 1; });
