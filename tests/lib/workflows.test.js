@@ -1,3 +1,4 @@
+import '../clear-git-env.js';
 import { mkdtempSync, mkdirSync, rmSync, existsSync, readdirSync, readFileSync, writeFileSync, chmodSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
@@ -168,13 +169,13 @@ describe('workflows', () => {
       }
     });
 
-    it('pr-update skips drafts, listens to ready_for_review, and cancels in-progress', () => {
+    it('pr-update includes drafts, ignores ready_for_review, and cancels in-progress', () => {
       const dir = setup();
       try {
         scaffoldWorkflows('single', { includePreview: true }, dir);
         const wf = readFileSync(join(dir, '.github', 'workflows', 'pr-update.yml'), 'utf-8');
-        assert.match(wf, /ready_for_review/);
-        assert.match(wf, /github\.event\.pull_request\.draft == false/);
+        assert.doesNotMatch(wf, /ready_for_review/);
+        assert.doesNotMatch(wf, /pull_request\.draft/);
         assert.match(wf, /cancel-in-progress: true/);
         const close = readFileSync(join(dir, '.github', 'workflows', 'pr-close.yml'), 'utf-8');
         assert.match(close, /cleanup-theme:[\s\S]*?actions: write/);
@@ -257,46 +258,45 @@ describe('workflows', () => {
         const orphanCleanup = readFileSync(join(workflowsDir, 'cleanup-orphan-preview-themes.yml'), 'utf-8');
         const publishPreview = readFileSync(join(workflowsDir, 'reusable-publish-pr-preview-store.yml'), 'utf-8');
         const commentWorkflow = readFileSync(join(workflowsDir, 'reusable-comment-on-pr.yml'), 'utf-8');
-        // Single preview job: filter + resolve + per-store push in one runner.
-        assert.match(prUpdate, /^  preview:\s*$/m);
+        const prepare = readFileSync(join(workflowsDir, 'reusable-prepare-pr-preview.yml'), 'utf-8');
+        // One prepare job for all stores (no secrets), one publish job per store, one comment.
+        assert.match(prUpdate, /^  prepare:\s*$/m);
+        assert.match(prUpdate, /^  publish:\s*$/m);
         assert.doesNotMatch(prUpdate, /^  (filter|extract-pr-number|validate-environment|validate-secrets-per-store|publish-preview-store):/m);
         assert.doesNotMatch(prUpdate, /cleanup-themes:/);
-        assert.match(prUpdate, /comment-on-pr:\s*\n\s*needs:\s*\[preview\]/m);
-        assert.match(prUpdate, /SHOPIFY_STORE_URL_\$\{ALIAS_SECRET\}/);
+        assert.match(prUpdate, /comment-on-pr:\s*\n\s*needs:\s*\[prepare, publish\]/m);
+        assert.match(prUpdate, /secrets\[format\('SHOPIFY_STORE_URL_\{0\}', matrix\.alias_secret\)\] \|\| secrets\.SHOPIFY_STORE_URL/);
         // Previews are unpublished themes (development themes give random 422s on ?preview_theme_id=).
-        assert.doesNotMatch(prUpdate, /--development/);
-        assert.match(prUpdate, /PREVIEW_THEME_NAME="climaybe-pr-\$\(\(10#\$\{PR_NUMBER\}\)\)"/);
-        assert.match(prUpdate, /shopify theme list --store "\$SHOPIFY_STORE_URL" --password "\$CLI_TOKEN" --json/);
-        assert.match(prUpdate, /select\(\.name == \$n and \(\(\.role \/\/ ""\) \| ascii_downcase\) == "unpublished"\)/);
-        assert.match(prUpdate, /--theme "\$EXISTING_ID" --json/);
-        assert.match(prUpdate, /--unpublished --theme "\$PREVIEW_THEME_NAME" --json/);
-        assert.match(prUpdate, /Overlaying stores\/\$\{ALIAS\}\//);
-        assert.match(prUpdate, /name: preview-fragment-all/);
+        assert.doesNotMatch(publishPreview, /--development/);
+        assert.match(publishPreview, /PREVIEW_THEME_NAME="climaybe-pr-\$\{UNPADDED\}"/);
+        assert.match(publishPreview, /shopify theme list --store "\$SHOPIFY_STORE_URL" --password "\$CLI_TOKEN" --json/);
+        assert.match(publishPreview, /length == 1 and .*role == "unpublished"/);
+        assert.match(publishPreview, /name: preview-fragment-\$\{\{ inputs\.store_alias \}\}/);
         assert.match(prUpdate, /pull-requests: read/);
         assert.match(commentWorkflow, /process\.env\.HEAD_SHA_INPUT \|\| context\.payload\.pull_request\?\.head\?\.sha/);
         const redeployWf = readFileSync(join(workflowsDir, 'pr-preview-redeploy.yml'), 'utf-8');
-        assert.match(redeployWf, /head_sha: \$\{\{ needs\.prepare\.outputs\.head_sha \}\}/);
-        assert.match(prUpdate, /types:\s*\[opened,\s*synchronize,\s*reopened,\s*ready_for_review,\s*labeled,\s*unlabeled\]/);
-        assert.match(prUpdate, /contains\(github\.event\.pull_request\.labels\.\*\.name,\s*'skip-preview'\)/);
-        assert.match(prUpdate, /\\\[skip-preview\\\]/);
-        assert.match(prUpdate, /Detect skip-preview opt-out/);
+        assert.match(redeployWf, /head_sha: \$\{\{ needs\.gate\.outputs\.head_sha \}\}/);
+        assert.match(prUpdate, /types:\s*\[opened,\s*synchronize,\s*reopened,\s*labeled,\s*unlabeled\]/);
+        assert.match(prepare, /contains\(github\.event\.pull_request\.labels\.\*\.name,\s*'skip-preview'\)/);
+        assert.match(prepare, /\\\[skip-preview\\\]/);
+        assert.match(prepare, /Detect skip-preview opt-out/);
         assert.match(prUpdate, /github\.event\.label\.name\s*==\s*'skip-preview'/);
-        assert.match(prUpdate, /HEAD_REF:\s*\$\{\{\s*github\.event\.pull_request\.head\.ref\s*\}\}/);
-        assert.match(prUpdate, /const branchRef = headRef \|\| baseRef;/);
-        assert.match(prClose, /HEAD_REF:\s*\$\{\{\s*github\.event\.pull_request\.head\.ref\s*\}\}/);
-        assert.match(prClose, /const branchRef = headRef \|\| baseRef;/);
+        assert.match(prUpdate, /head_ref:\s*\$\{\{\s*github\.event\.pull_request\.head\.ref\s*\}\}/);
+        assert.match(prepare, /const branchRef = process\.env\.HEAD_REF \|\| process\.env\.BASE_REF/);
+        assert.doesNotMatch(prClose, /preview_stores|branchAlias/);
         assert.match(orphanCleanup, /actions:\s*write/);
         const cleanup = readFileSync(join(workflowsDir, 'reusable-cleanup-themes.yml'), 'utf-8');
         assert.doesNotMatch(cleanup, /\*"climaybe-pr-\$\{UNPADDED\}"\*/);
         assert.match(cleanup, /climaybe-pr-\$\{UNPADDED\}\(\\\$\|-\[a-z\]\)/);
         assert.match(orphanCleanup, /pull_request:\s*\n\s*types:\s*\[closed\]/m);
-        assert.match(publishPreview, /path:\s*fragment-\*\.json/);
-        assert.match(publishPreview, /Sync stores\/<alias>\/ JSON to root for preview/);
-        assert.match(publishPreview, /Overlaying stores\/\$\{ALIAS\}\//);
+        assert.match(publishPreview, /path: \$\{\{ runner\.temp \}\}\/fragments\/fragment-\*\.json/);
+        assert.match(publishPreview, /name: preview-themes/);
+        assert.match(publishPreview, /--path "\$RUNNER_TEMP\/preview-theme"/);
+        assert.match(prepare, /Overlaying stores\/\$\{alias\}\//);
         assert.match(publishPreview, /theme push/);
         assert.doesNotMatch(publishPreview, /--development/);
         assert.match(publishPreview, /PREVIEW_THEME_NAME="climaybe-pr-\$\{UNPADDED\}"/);
-        assert.match(publishPreview, /select\(\.name == \$n and \(\(\.role \/\/ ""\) \| ascii_downcase\) == "unpublished"\)/);
+        assert.match(publishPreview, /length == 1 and .*role == "unpublished"/);
         assert.match(publishPreview, /--theme "\$EXISTING_ID"/);
         assert.match(publishPreview, /--unpublished \\\s*\n\s*--theme "\$PREVIEW_THEME_NAME"/);
         // Cleanup deletes unpublished previews and leftover development previews, never main/live.
@@ -308,11 +308,12 @@ describe('workflows', () => {
         assert.doesNotMatch(commentWorkflow, /Expires after ~7 days/);
         assert.match(publishPreview, /SHOP_CLIENT_ID/);
         assert.match(commentWorkflow, /climaybe-preview-comment/);
-        assert.match(commentWorkflow, /\$\{alias\} editor preview/);
+        assert.match(commentWorkflow, /open in theme editor/);
         assert.match(commentWorkflow, /issues\.updateComment/);
         assert.match(commentWorkflow, /issues\.deleteComment/);
         assert.match(commentWorkflow, /\/redeploy/);
-        assert.doesNotMatch(prUpdate, /reusable-publish-pr-preview-store\.yml/);
+        assert.match(prUpdate, /uses: \.\/\.github\/workflows\/reusable-prepare-pr-preview\.yml/);
+        assert.match(prUpdate, /uses: \.\/\.github\/workflows\/reusable-publish-pr-preview-store\.yml/);
         assert.ok(files.includes('pr-preview-redeploy.yml'), 'expected pr-preview-redeploy.yml');
         const redeploy = readFileSync(join(workflowsDir, 'pr-preview-redeploy.yml'), 'utf-8');
         assert.match(redeploy, /issue_comment:/);
@@ -436,7 +437,7 @@ describe('workflows', () => {
         assert.match(wf, /playwright test -c "\$CONFIG"$/m);
         // Preview resolve failure must close qa-manual (not leave required check pending)
         assert.match(wf, /Close checks when preview URL cannot be resolved/);
-        assert.match(wf, /preview\.outcome == 'failure'/);
+        assert.match(wf, /preview_outcome == 'failure'/);
         assert.match(wf, /failed: preview URL unresolved/);
         assert.match(wf, /conclusion: 'neutral'/);
         // Theme specs via dual projects — do not pass qa/specs as CLI path
@@ -648,7 +649,7 @@ describe('workflows', () => {
       includeNightlyHotfix: true,
     };
     // Jobs that must stay GitHub-hosted: Playwright browser deps.
-    const HOSTED_ONLY = new Set(['store-qa.yml:qa-auto']);
+    const HOSTED_ONLY = new Set(['store-qa.yml:qa-auto', 'store-qa.yml:autofix']);
 
     /** Return [{ file, job, runsOn }] for every job in every generated workflow. */
     function collectRunsOn(dir) {
@@ -730,7 +731,7 @@ describe('workflows', () => {
       }
     });
 
-    it('leaves no bare runs-on: ubuntu-latest outside the two exceptions', () => {
+    it('leaves no bare runs-on: ubuntu-latest outside the exceptions', () => {
       const dir = setup();
       try {
         scaffoldWorkflows('multi', ALL, dir);
@@ -746,7 +747,6 @@ describe('workflows', () => {
 
   describe('Shopify client-credentials token request', () => {
     const TOKEN_FILES = [
-      'pr-update.yml',
       'reusable-publish-pr-preview-store.yml',
       'reusable-cleanup-themes.yml',
       'reusable-liquid-profile.yml',
@@ -858,7 +858,7 @@ describe('workflows', () => {
     it('cuts the error body to about 500 characters', () => {
       const dir = setup();
       try {
-        const [snippet] = extractTokenHelpers(scaffoldAll(dir)['pr-update.yml']);
+        const [snippet] = extractTokenHelpers(scaffoldAll(dir)['reusable-publish-pr-preview-store.yml']);
         const { out } = runHelpers(dir, snippet, {
           SHOP_CLIENT_ID: 'fake-client-id-0000',
           SHOP_CLIENT_SECRET: 'fake-client-secret-0000',
@@ -918,7 +918,7 @@ describe('workflows', () => {
     it('sends Accept: application/json on the token request', () => {
       const dir = setup();
       try {
-        const [snippet] = extractTokenHelpers(scaffoldAll(dir)['pr-update.yml']);
+        const [snippet] = extractTokenHelpers(scaffoldAll(dir)['reusable-publish-pr-preview-store.yml']);
         const hdrLog = join(dir, 'headers.log');
         runHelpers(dir, snippet, {
           SHOP_CLIENT_ID: 'fake-client-id-0000',

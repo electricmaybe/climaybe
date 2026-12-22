@@ -1,3 +1,4 @@
+import '../clear-git-env.js';
 import {
   chmodSync,
   existsSync,
