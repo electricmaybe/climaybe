@@ -143,8 +143,19 @@ describe('/redeploy: one fixed commit of an open PR of this repository', () => {
     return { outputs, created: [...first.created, ...second.created], failed: second.failed };
   };
 
+  it('prepares draft opens and pushes, skips forks and does not upload on ready', () => {
+    const actions = UPDATE.on.pull_request.types;
+    for (const action of ['opened', 'synchronize']) {
+      assert.ok(actions.includes(action));
+      const event = { action, pull_request: { draft: true, head: { repo: { full_name: 'o/r' } } } };
+      assert.equal(evaluate(UPDATE.jobs.prepare.if, { github: { event, repository: 'o/r' } }), true);
+      assert.equal(evaluate(UPDATE.jobs.prepare.if, { github: { event, repository: 'fork/r' } }), false);
+    }
+    assert.ok(!actions.includes('ready_for_review'));
+  });
+
   it('an open PR passes; every later job gets the same commit', async () => {
-    const { outputs, failed } = await gate();
+    const { outputs, failed } = await gate({ draft: true });
     assert.deepStrictEqual([outputs.allowed, outputs.head_sha, outputs.base_sha, failed], ['true', A, B, []]);
     const needs = { gate: { outputs } };
     assert.strictEqual(evaluate(REDEPLOY.jobs.prepare.with.head_sha, { needs }), A);
@@ -255,13 +266,13 @@ describe('preview theme: the answers of the store are checked', () => {
   const NAME = 'climaybe-pr-7-store-a';
   const theme = (id, role, name = NAME) => ({ id, name, role });
   const LIVE = theme('1', 'live', 'shop');
-  const push = (list, pushed = { theme: theme('42', 'unpublished') }) => {
+  const push = (list, pushed = { theme: theme('42', 'unpublished') }, exit = 0) => {
     const dir = tempDir();
     const bin = join(dir, 'bin');
     mkdirSync(bin);
     writeFileSync(join(dir, 'list'), typeof list === 'string' ? list : json(list));
     writeFileSync(join(dir, 'push'), typeof pushed === 'string' ? pushed : JSON.stringify(pushed, null, 2));
-    writeFileSync(join(bin, 'shopify'), `#!/bin/sh\necho "$@" >> "${dir}/calls"\ncat "${dir}/$2"\n`);
+    writeFileSync(join(bin, 'shopify'), `#!/bin/sh\necho "$@" >> "${dir}/calls"\ncat "${dir}/$2"\nif [ "$2" = push ]; then exit ${exit}; fi\n`);
     chmodSync(join(bin, 'shopify'), 0o755);
     const r = runShell(stepOf(PUBLISH, 'Push unpublished preview theme'), {
       SHOPIFY_STORE_URL: 'https://store-a.myshopify.com', SHOPIFY_THEME_ACCESS_TOKEN: 'fake-key', PR_NUMBER: '7', STORE_ALIAS: 'store-a',
@@ -279,7 +290,19 @@ describe('preview theme: the answers of the store are checked', () => {
       assert.match(r.call, / --theme 42 --json$/);
       assert.deepStrictEqual([r.checked, r.id], [0, '42']);
     }
-    for (const role of ['live', 'main', 'development', 'demo']) assert.match(push({ themes: [LIVE, theme('41', role)] }).call, / --unpublished --theme climaybe-pr-7-store-a --json$/, role);
+    for (const role of ['live', 'main', 'development', 'demo']) {
+      const refused = push({ themes: [LIVE, theme('41', role)] });
+      assert.notEqual(refused.status, 0);
+      assert.equal(refused.call, '');
+      assert.equal(refused.outputs.problem, 'role');
+    }
+  });
+
+  it('reports exhausted theme capacity without deleting anything', () => {
+    const r = push([], 'You have reached the theme limit', 1);
+    assert.notEqual(r.status, 0);
+    assert.equal(r.outputs.problem, 'limit');
+    assert.doesNotMatch(stepOf(PUBLISH, 'Push unpublished').run, /theme delete/);
   });
 
   it('an answer that is no valid theme list: nothing is reused, created or pushed', () => {
@@ -318,14 +341,15 @@ describe('preview comment', () => {
   const FRAGMENT = { alias: 'store-a', theme_id: '42', store_host: 'store-a.myshopify.com' };
   const bot = (id, body) => ({ id, body: `<!-- climaybe-preview-comment -->\n${body}`, user: { type: 'Bot' } });
   /** The comment job: the head is read first, then the comment is written. */
-  const comment = async ({ head = A, prState = 'open', commits = [], fragments = [FRAGMENT], reason = '', runId = 100, attempt = 1, comments = [bot(5, 'old')] } = {}) => {
+  const comment = async ({ sites = {}, checks = {}, head = A, prState = 'open', commits = [], fragments = [FRAGMENT], reason = '', runId = 100, attempt = 1, comments = [bot(5, 'old')] } = {}) => {
     const dir = tempDir();
     for (const f of fragments) {
       mkdirSync(join(dir, 'preview-fragments'), { recursive: true });
       writeFileSync(join(dir, 'preview-fragments', `fragment-${f.alias}.json`), json(f));
     }
     const ctx = {
-      inputs: { head_sha: A, head_ref: 'feature', pr_number: '7', use_preview_fragments: 'true', failure_reason: reason },
+      needs: { verify: { outputs: { checks: json(checks) } } },
+      inputs: { preview_sites: json(sites), head_sha: A, head_ref: 'feature', pr_number: '7', use_preview_fragments: 'true', failure_reason: reason },
       github: { run_id: runId, run_attempt: attempt, server_url: 'https://github.example', repository: 'o/r' },
       steps: {},
     };
@@ -359,6 +383,11 @@ describe('preview comment', () => {
     }
   });
 
+  it('serializes comment creation for manual and automatic uploads', () => {
+    assert.equal(COMMENT.concurrency, 'pr-preview-comment-${{ inputs.pr_number }}');
+    assert.equal(UPDATE.jobs['comment-on-pr'].uses, REDEPLOY.jobs['comment-on-pr'].uses);
+  });
+
   it('a failure of an old run that was started again does not replace the result of a newer run', async () => {
     const newer = (await comment({ runId: 200 })).updated[0][1];
     const r = await comment({ runId: 100, attempt: 2, reason: 'An old run was started again.', comments: [bot(5, newer)] });
@@ -375,21 +404,45 @@ describe('preview comment', () => {
     assert.strictEqual((await comment({ runId: 100, attempt: 2, comments: [bot(5, newer)] })).updated.length, 1, 'a run started again');
   });
 
-  it('a failure: one short status in the same comment, no preview link, and the job fails', async () => {
-    const links = await comment({ comments: [] });
-    const before = [bot(5, links.created[0])];
-    for (const [over, text] of [[{ reason: 'The theme could not be published.' }, /\*\*Status:\*\* The theme could not be published\./], [{ fragments: [] }, /links of the published theme could not be loaded/]]) {
-      const r = await comment({ ...over, comments: before });
-      assert.deepStrictEqual([r.created.length, r.updated.map((u) => u[0]), r.failed.length], [0, [5], 1]);
+  it('retains the last good link on build and upload failures but never hands it to QA for a failed head', async () => {
+    const good = (await comment({ comments: [] })).created[0].replaceAll(A, B);
+    for (const [fragments, reason, message] of [
+      [[], 'The theme build failed.', /theme build failed/],
+      [[{ alias: 'store-a', problem: 'upload' }], '', /may be incomplete/],
+    ]) {
+      const r = await comment({ fragments, reason, comments: [bot(5, good)] });
+      assert.equal(r.failed.length, 1);
       const body = r.updated[0][1];
-      assert.match(body, /^<!-- climaybe-preview-comment -->\n## ⚠️ Theme Preview Failed/);
-      assert.match(body, text);
-      assert.match(body, /https:\/\/github\.example\/o\/r\/actions\/runs\/100/);
-      assert.doesNotMatch(body, /preview_theme_id|myshopify|climaybe-preview-sha|Theme Preview Generated/);
-      assert.strictEqual(pickPreviewUrlFromComment(body, { headSha: A }), null);
-      // The next good run takes the same comment again.
-      assert.strictEqual((await comment({ runId: 101, comments: [bot(5, body)] })).updated[0][0], 5);
+      assert.match(body, message);
+      assert.ok(body.includes('climaybe-preview-sha:' + B));
+      assert.ok(body.includes(A.slice(0, 12)) && !body.includes(A));
+      assert.match(body, /Open the run/);
+      assert.match(body, /store-a preview/);
+      assert.doesNotMatch(body, /climaybe-preview-url/);
+      assert.equal(pickPreviewUrlFromComment(body, { headSha: A }), null);
     }
+  });
+  it('reports the first failure without a preview link and preserves per-store status', async () => {
+    const sites = { 'store-a': [], 'store-b': [] };
+    const limited = { alias: 'store-b', problem: 'limit' };
+    const first = (await comment({ fragments: [limited], comments: [] })).created[0];
+    assert.match(first, /No preview has been published/);
+    assert.match(first, /no free theme slot/);
+    assert.doesNotMatch(first, /preview_theme_id|climaybe-preview-sha/);
+    const good = (await comment({ comments: [], fragments: [FRAGMENT, { ...FRAGMENT, alias: 'store-b' }] })).created[0].replaceAll(A, B);
+    const partial = await comment({ sites, comments: [bot(5, good)], fragments: [FRAGMENT, limited] });
+    const body = partial.updated[0][1];
+    assert.match(body, /store-a preview/);
+    assert.match(body, /store-b preview/);
+    assert.ok(body.includes(B.slice(0, 12)));
+    assert.equal(pickPreviewUrlFromComment(body, { headSha: A, storeAlias: 'store-b' }), null);
+  });
+  it('only general store links end in preview and a password is informational', async () => {
+    const look_here = { links: [{ label: 'Product preview', path: '/products/item' }] };
+    const r = await comment({ comments: [], fragments: [{ ...FRAGMENT, look_here }], checks: { 'store-a': 'password' } });
+    assert.deepEqual(r.failed, []);
+    assert.match(r.created[0], /store asks for a password/);
+    assert.deepEqual([...r.created[0].matchAll(/\[([^\]]*preview)\]\(/gi)].map(m => m[1]), ['store-a preview']);
   });
 });
 
@@ -445,7 +498,7 @@ describe('/redeploy: a failure is written and keeps the run red', () => {
       [{ result: 'success', outputs: { theme: 'true', prepared: 'true' } }, { ...published, result: 'failure' }, true],
       [{ result: 'success', outputs: { theme: 'false' } }, skipped, false],
     ]) assert.deepStrictEqual(at({ prepare, publish }), [runs, '']);
-    assert.strictEqual(at({ prepare: skipped, publish: skipped })[0], false, 'a draft');
+    assert.strictEqual(at({ prepare: skipped, publish: skipped })[0], false, 'a skipped run');
     const late = at({ prepare: { ...built, result: 'cancelled' }, publish: skipped });
     assert.strictEqual(late[0], true, 'the build ran into its time limit');
     assert.match(late[1], /^The theme build failed/);
@@ -534,7 +587,8 @@ describe('right before the push: the PR is open and has no newer commit', () => 
     const names = PUBLISH.steps.map((s) => s.name);
     const i = PUBLISH.steps.indexOf(step);
     assert.match(names[i + 1], /^Push unpublished preview theme/);
-    for (const s of PUBLISH.steps.slice(i + 1)) assert.strictEqual(s.if, "steps.pr.outputs.current == 'true'", s.name);
+    for (const s of PUBLISH.steps.slice(i + 1)) assert.strictEqual(s.if,
+      (s.name.includes('fragment') ? '!cancelled() && ' : '') + "steps.pr.outputs.current == 'true'", s.name);
     assert.ok(!step.if && !step['continue-on-error']);
     assert.deepStrictEqual(step.env, { PR_NUMBER: '${{ inputs.pr_number }}', HEAD_SHA: '${{ inputs.head_sha }}' });
     assert.strictEqual(UPDATE.jobs.publish.with.head_sha, UPDATE.jobs.prepare.with.head_sha);

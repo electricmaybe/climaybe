@@ -98,7 +98,8 @@ describe('multistore-hotfix-to-main merge step', () => {
     git(seed, 'push', '-q', 'origin', 'main', source);
     git(root, 'clone', '-q', origin, work);
 
-    const script = extractMergeStep(workflow, source, isDefault);
+    // Keep the extracted step's scratch files inside this disposable fixture.
+    const script = extractMergeStep(workflow, source, isDefault).replaceAll('/tmp/', '../');
     const r = spawnSync('bash', ['-e', '-c', script], { cwd: work, env: GIT_ENV, encoding: 'utf-8' });
     return { status: r.status, output: `${r.stdout}\n${r.stderr}`, origin, mainSha: () => git(origin, 'rev-parse', 'main') };
   }

@@ -206,6 +206,15 @@ jobs:
             fi
           done
 
+      - name: Stamp the preview copy with the exact revision
+        env:
+          HEAD_SHA: ${{ inputs.head_sha }}
+        run: |
+          set -euo pipefail
+          layout="$RUNNER_TEMP/preview-theme/layout/theme.liquid"
+          [[ "$HEAD_SHA" =~ ^[a-f0-9]{40}$ && -f "$layout" ]]
+          printf '\n<!-- climaybe-revision:%s:{{ theme.id }} -->\n' "$HEAD_SHA" >> "$layout"
+
       # This job holds the theme of the PR (concurrency in the caller), and the cleanup of a closed PR
       # waits for it. So a PR that is open here is cleaned after this push, never before it.
       - name: Check that the PR is open and has no newer commit
@@ -403,9 +412,17 @@ jobs:
             echo "::error::shopify theme list gave no valid list of themes; nothing was pushed."
             exit 1
           fi
-          EXISTING_ID="$(printf '%s' "$LIST_OUT" | jq -r --arg n "$PREVIEW_THEME_NAME" \
-            '[ (.themes? // .)[] | select(.name == $n and ((.role // "") | ascii_downcase) == "unpublished") | .id ] | sort | first // empty')"
+          if ! EXISTING_ID="$(jq -r --arg n "$PREVIEW_THEME_NAME" '
+            [(.themes? // .)[] | select(.name == $n)]
+            | if length == 0 then ""
+              elif length == 1 and .[0].role == "unpublished" then .[0].id
+              else error("Expected one unpublished theme") end' <<<"$LIST_OUT")"; then
+            echo "problem=role" >> "$GITHUB_OUTPUT"
+            echo "::error::Preview name already in use by another role or multiple themes."
+            exit 1
+          fi
 
+          echo "problem=upload" >> "$GITHUB_OUTPUT"
           OUTPUT_FILE="$(mktemp)"
           ERR_FILE="$(mktemp)"
           set +e
@@ -433,13 +450,11 @@ jobs:
           set -e
 
           OUTPUT="$(cat "$OUTPUT_FILE")"
-          echo "$OUTPUT"
-          if [ -s "$ERR_FILE" ]; then
-            echo "--- stderr ---"
-            cat "$ERR_FILE"
-          fi
           if [ $STATUS -ne 0 ]; then
-            echo "Theme push (unpublished) failed. If the store reached its theme limit, delete unused themes in Online Store → Themes."
+            if grep -Eiq 'theme(s)? (count )?limit|maximum (number of )?themes|too many themes|limit of [0-9]+ themes|cannot (add|create) (any )?more themes' "$OUTPUT_FILE" "$ERR_FILE"; then
+              echo "problem=limit" >> "$GITHUB_OUTPUT"
+            fi
+            echo "::error::Theme upload failed."
             exit $STATUS
           fi
 
@@ -482,10 +497,11 @@ jobs:
           echo "theme_id=$THEME_ID" >> "$GITHUB_OUTPUT"
 
       - name: Write preview fragment for PR comment
-        if: steps.pr.outputs.current == 'true'
+        if: "!cancelled() && steps.pr.outputs.current == 'true'"
         env:
           STORE_ALIAS: ${{ inputs.store_alias }}
           THEME_ID: ${{ steps.check.outputs.theme_id }}
+          PROBLEM: ${{ steps.push.outputs.problem }}
           SHOPIFY_STORE_URL: ${{ secrets.SHOPIFY_STORE_URL }}
         run: |
           cd "$RUNNER_TEMP"
@@ -495,6 +511,7 @@ jobs:
           const alias = process.env.STORE_ALIAS;
           const payload = {
             alias,
+            problem: process.env.THEME_ID ? '' : process.env.PROBLEM || 'publish',
             theme_id: process.env.THEME_ID || '',
             store_host: (process.env.SHOPIFY_STORE_URL || '').replace(/^https?:\/\//, '').replace(/\/.*$/, ''),
           };
@@ -513,7 +530,7 @@ jobs:
           NODE
 
       - name: Upload preview fragment
-        if: steps.pr.outputs.current == 'true'
+        if: "!cancelled() && steps.pr.outputs.current == 'true'"
         uses: actions/upload-artifact@v4
         with:
           name: preview-fragment-${{ inputs.store_alias }}

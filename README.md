@@ -216,7 +216,7 @@ npx climaybe update:runner --clear      # back to ubuntu-latest
 ```
 
 - Needs a GitHub `origin` remote and an authenticated `gh` CLI
-- `lighthouse-ci` (Docker action) and Store QA `qa-auto` (Playwright) and `autofix` always stay on `ubuntu-latest`
+- Store QA `qa-auto` (Playwright) and `autofix` always stay on `ubuntu-latest`
 - The runner must be registered for the repo with that label. Details: [CI/CD reference → Actions runner](docs/CI_CD_REFERENCE.md#actions-runner-climaybe_runner)
 
 ### `climaybe setup-commitlint`
@@ -272,6 +272,8 @@ The CLI writes config into `climaybe.config.json`:
 `linear_team` is the Linear team key (from IDs like `VOL-77`). `linear_statuses.store` is a **literal** Linear workflow state name (angle brackets included), not interpolated with a store alias. Do **not** put `LINEAR_API_KEY` in this file.
 
 `lighthouse_workflows` gates the `lighthouse.yml` workflow, which runs only on non-draft pull requests from `staging` into `main` (with the right secrets). `store_qa_workflows: true` opts into change-aware Playwright store QA on non-draft PRs into `main` (single-store) or `live-*` (multi-store); see [Store QA](#store-qa-optional). `nightly_hotfix: true` opts into the scheduled Nightly Hotfix Tag workflow (off by default). `ai_editors` records which editors are bridged to `.config/ai/`. `harness` opts into the coding-agent harness (and lets `update` create only missing harness files). Optional `base_branch` defaults to `staging`. Optional `dev_store` overrides which domain AGENTS.md labels as the default/dev store (falls back to `default_store`). Older configs without these keys keep working: Lighthouse defaults to on when build workflows exist.
+
+Optional `preview_stores` selects which aliases get PR previews. For example, `"preview_stores": ["store-a"]` selects one configured store. Both PR Update and `/redeploy` read the list from the PR base commit. An empty list or unknown alias stops the run before upload. Omit the list to use the usual branch rules. Closing the PR checks every configured store.
 
 Optional `preview_links` sets, per store alias, the domains and sample pages for the ["Look here" links](#look-here-links-changed-pages) in the PR preview comment. The first domain is the default for that store (without `domains`, the store host is used); `samples` maps a template key (`product`, `page.quick-order`, …) to a real storefront path:
 
@@ -362,13 +364,13 @@ Idempotent: create if missing, update if drift, no-op if already correct. Never 
 
 ### Preview and cleanup workflows
 
-Optional package, enabled via the `climaybe init` prompt (`Enable preview + cleanup workflows?`; default: yes). These publish a per-PR preview theme, post preview and editor preview links, and clean the theme up when the PR closes.
+Optional package, enabled via the `climaybe init` prompt (`Enable preview + cleanup workflows?`; default: yes). These publish a per-PR preview theme, post storefront and editor links, and clean the theme up when the PR closes.
 
 | Workflow | Trigger | What it does |
 |----------|---------|-------------|
-| `pr-update.yml` | PR opened/synchronize/reopened/labeled/unlabeled (base: main, staging, develop, staging-*, live-*) | Pushes an **unpublished** theme (`climaybe-pr-<n>`; one per PR and store, updated in place, deleted on PR close), comments preview and editor preview URLs (`euro preview` · `euro editor preview`). **Skip theme push:** PR label `skip-preview`, or `[skip-preview]` in PR title/body or head commit message. **Refresh:** comment `/redeploy`. **Multi-store + source branch (`pull_request.head.ref`) not** `staging-<alias>` **or** `live-<alias>`**:** publishes to **every** configured store (matrix) and posts **all** links in one PR comment. For `staging-<alias>` / `live-<alias>` source branches, only that store is used. **Path filter:** theme paths only (`assets/`, `blocks/`, `config/`, `layout/`, `locales/`, `sections/`, `snippets/`, `templates/`, `_scripts/`, `_styles/`, `shopify.theme.toml`, `stores/**`). |
+| `pr-update.yml` | Same-repository PR opened, updated or reopened on main, staging, develop, staging-* or live-* | Builds drafts too. Updates one unpublished theme per selected store and one managed PR comment. Adding or removing `skip-preview` rechecks the opt-out. Marking ready alone does not upload again. |
 | `pr-preview-redeploy.yml` | PR comment `/redeploy` | Builds and re-pushes the PR's unpublished preview theme(s) (same build and publish path as `pr-update`). Open PRs of the same repository; one at a time per PR. With several stores, each needs its own `SHOPIFY_STORE_URL_<ALIAS>`. A failure shows in the preview comment. |
-| `pr-close.yml` | PR closed (same branch set) | Deletes this PR’s preview themes using the **same store matrix rule** as `pr-update`; PR comment shows **total** deleted count across stores. |
+| `pr-close.yml` | PR closed (same branch set) | Deletes this PR’s preview themes across all configured stores; PR comment shows **total** deleted count across stores. |
 | `cleanup-orphan-preview-themes.yml` | PR closed (same branch set) + weekly (Mon 06:00 UTC) + `workflow_dispatch` | Per store: deletes themes ending with `-PR<n>` when PR `#n` is **not** open (merged/closed without cleanup). Uses `gh pr list` (limit 1000 open PRs). |
 | `reusable-prepare-pr-preview.yml` | workflow_call | Resolves the stores from the base branch config, copies the theme files (store JSON, highlight) and uploads them for the publish jobs. With the build package, a second job builds `assets/*.js`, `assets/style.css` and `assets/critical.css` from the PR head. No store secret. |
 | `reusable-publish-pr-preview-store.yml` | workflow_call | Pushes the prepared copy and uploads the comment fragment for **one** store (matrix in `pr-update` and `/redeploy`). |
@@ -380,7 +382,13 @@ Optional package, enabled via the `climaybe init` prompt (`Enable preview + clea
 
 #### How a preview is made
 
-`prepare` copies the theme files of the PR, the store JSON and the highlight, without any store secret. Then one `publish` job per store pushes that copy with the secrets of its own store, and `comment-on-pr` writes the comment. Stores, domains and the helper come from the base branch. Store aliases have `a-z`, `0-9` and `-` only. Symbolic links in the theme folders are refused. Details, also for self-hosted runners: [CI/CD reference → PR preview jobs](docs/CI_CD_REFERENCE.md#pr-preview-jobs).
+For each eligible commit, the workflow prepares a clean theme copy, builds compiled assets when needed and updates `climaybe-pr-<n>[-<alias>]` in place. The upload waits for a successful build. PR code runs without store credentials. Only the job for that store receives its keys.
+
+The managed PR comment contains one stable link labeled `<alias> preview` per store. Linear reads those links directly. The preview workflows need no Linear key. Editor and changed-page links use distinct labels. A signed-out check reports whether the page shows the exact theme and commit, asks for a password, or could not be verified.
+
+If a build or upload fails, the comment keeps each previous link, identifies the last complete commit and failed commit, and links to the run. A partial upload can leave the theme incomplete. When a store has no free slot, the workflow reports it and leaves other themes alone. Use `/redeploy` on an open PR to retry, including drafts.
+
+**Existing repositories** should regenerate the workflows and helper together with `npx climaybe@latest update-workflows` after release. Review the [one-time migration steps](docs/CI_CD_REFERENCE.md#pr-preview-jobs) before adopting them.
 
 #### "Look here" links (changed pages)
 
@@ -388,7 +396,7 @@ Above the general preview links, the preview comment shows up to 3 links per sto
 
 > **Look here (store-a)**
 >
-> - [Quick order page](https://example.com/pages/contact?view=quick-order&preview_theme_id=123#climaybe-look) : The heading is now translated. Only with a B2B login.
+> - **Quick order page** — The heading is now translated. Only with a B2B login.
 
 The managed helper `.github/climaybe/look-here.mjs` (plain Node, no dependencies; installed, updated and removed with the preview workflows) finds the pages in the prepare job, **without any store secret**. The helper and `preview_links` are read from the base branch of the PR, so a change to them works after it is merged:
 
@@ -671,7 +679,7 @@ Add the following secrets to your GitHub repository (or use **GitLab CI/CD varia
 
 **Store URL:** During `climaybe init` (or `add-store`), store URL secret(s) are set from your configured store domain(s); theme tokens are optional prompts.
 
-**Multi-store:** Per-store secrets `SHOPIFY_STORE_URL_<ALIAS>` (and optional legacy `SHOPIFY_THEME_ACCESS_TOKEN_<ALIAS>`). Prefer repo-level `SHOP_CLIENT_ID` / `SHOP_CLIENT_SECRET` when your agency app is installed on each store. `<ALIAS>` is uppercase with hyphens as underscores (e.g. `voldt-norway` → `SHOPIFY_STORE_URL_VOLDT_NORWAY`). **Preview:** if the PR source branch is **`staging-<alias>`** or **`live-<alias>`**, only that store is used. Otherwise, with **multiple** stores in `climaybe.config.json`, **pr-update** publishes the preview theme to **every** store (each must have URL + auth) and **pr-close** cleans that PR’s preview themes on **all** stores. For a **single** store in config, behavior matches the default-store case. Optional **cleanup-orphan-preview-themes** (weekly + manual) removes stale `climaybe-pr-<n>` / `-PR<n>` themes when PR `n` is no longer open.
+**Multi-store:** Supply `SHOPIFY_STORE_URL_<ALIAS>` and the per-store token or installed app credentials. Without `preview_stores`, a source branch named `staging-<alias>` or `live-<alias>` selects that configured store. Other branches preview every store.
 
 ## Directory Structure (Multi-store)
 

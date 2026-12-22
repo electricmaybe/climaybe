@@ -169,13 +169,13 @@ describe('workflows', () => {
       }
     });
 
-    it('pr-update skips drafts, listens to ready_for_review, and cancels in-progress', () => {
+    it('pr-update includes drafts, ignores ready_for_review, and cancels in-progress', () => {
       const dir = setup();
       try {
         scaffoldWorkflows('single', { includePreview: true }, dir);
         const wf = readFileSync(join(dir, '.github', 'workflows', 'pr-update.yml'), 'utf-8');
-        assert.match(wf, /ready_for_review/);
-        assert.match(wf, /github\.event\.pull_request\.draft == false/);
+        assert.doesNotMatch(wf, /ready_for_review/);
+        assert.doesNotMatch(wf, /pull_request\.draft/);
         assert.match(wf, /cancel-in-progress: true/);
         const close = readFileSync(join(dir, '.github', 'workflows', 'pr-close.yml'), 'utf-8');
         assert.match(close, /cleanup-theme:[\s\S]*?actions: write/);
@@ -270,21 +270,20 @@ describe('workflows', () => {
         assert.doesNotMatch(publishPreview, /--development/);
         assert.match(publishPreview, /PREVIEW_THEME_NAME="climaybe-pr-\$\{UNPADDED\}"/);
         assert.match(publishPreview, /shopify theme list --store "\$SHOPIFY_STORE_URL" --password "\$CLI_TOKEN" --json/);
-        assert.match(publishPreview, /select\(\.name == \$n and \(\(\.role \/\/ ""\) \| ascii_downcase\) == "unpublished"\)/);
+        assert.match(publishPreview, /length == 1 and .*role == "unpublished"/);
         assert.match(publishPreview, /name: preview-fragment-\$\{\{ inputs\.store_alias \}\}/);
         assert.match(prUpdate, /pull-requests: read/);
         assert.match(commentWorkflow, /process\.env\.HEAD_SHA_INPUT \|\| context\.payload\.pull_request\?\.head\?\.sha/);
         const redeployWf = readFileSync(join(workflowsDir, 'pr-preview-redeploy.yml'), 'utf-8');
         assert.match(redeployWf, /head_sha: \$\{\{ needs\.gate\.outputs\.head_sha \}\}/);
-        assert.match(prUpdate, /types:\s*\[opened,\s*synchronize,\s*reopened,\s*ready_for_review,\s*labeled,\s*unlabeled\]/);
+        assert.match(prUpdate, /types:\s*\[opened,\s*synchronize,\s*reopened,\s*labeled,\s*unlabeled\]/);
         assert.match(prepare, /contains\(github\.event\.pull_request\.labels\.\*\.name,\s*'skip-preview'\)/);
         assert.match(prepare, /\\\[skip-preview\\\]/);
         assert.match(prepare, /Detect skip-preview opt-out/);
         assert.match(prUpdate, /github\.event\.label\.name\s*==\s*'skip-preview'/);
         assert.match(prUpdate, /head_ref:\s*\$\{\{\s*github\.event\.pull_request\.head\.ref\s*\}\}/);
         assert.match(prepare, /const branchRef = process\.env\.HEAD_REF \|\| process\.env\.BASE_REF/);
-        assert.match(prClose, /HEAD_REF:\s*\$\{\{\s*github\.event\.pull_request\.head\.ref\s*\}\}/);
-        assert.match(prClose, /const branchRef = headRef \|\| baseRef;/);
+        assert.doesNotMatch(prClose, /preview_stores|branchAlias/);
         assert.match(orphanCleanup, /actions:\s*write/);
         const cleanup = readFileSync(join(workflowsDir, 'reusable-cleanup-themes.yml'), 'utf-8');
         assert.doesNotMatch(cleanup, /\*"climaybe-pr-\$\{UNPADDED\}"\*/);
@@ -297,7 +296,7 @@ describe('workflows', () => {
         assert.match(publishPreview, /theme push/);
         assert.doesNotMatch(publishPreview, /--development/);
         assert.match(publishPreview, /PREVIEW_THEME_NAME="climaybe-pr-\$\{UNPADDED\}"/);
-        assert.match(publishPreview, /select\(\.name == \$n and \(\(\.role \/\/ ""\) \| ascii_downcase\) == "unpublished"\)/);
+        assert.match(publishPreview, /length == 1 and .*role == "unpublished"/);
         assert.match(publishPreview, /--theme "\$EXISTING_ID"/);
         assert.match(publishPreview, /--unpublished \\\s*\n\s*--theme "\$PREVIEW_THEME_NAME"/);
         // Cleanup deletes unpublished previews and leftover development previews, never main/live.
@@ -309,7 +308,7 @@ describe('workflows', () => {
         assert.doesNotMatch(commentWorkflow, /Expires after ~7 days/);
         assert.match(publishPreview, /SHOP_CLIENT_ID/);
         assert.match(commentWorkflow, /climaybe-preview-comment/);
-        assert.match(commentWorkflow, /\$\{alias\} editor preview/);
+        assert.match(commentWorkflow, /open in theme editor/);
         assert.match(commentWorkflow, /issues\.updateComment/);
         assert.match(commentWorkflow, /issues\.deleteComment/);
         assert.match(commentWorkflow, /\/redeploy/);
@@ -650,7 +649,7 @@ describe('workflows', () => {
       includeNightlyHotfix: true,
     };
     // Jobs that must stay GitHub-hosted: Playwright browser deps.
-    const HOSTED_ONLY = new Set(['store-qa.yml:qa-auto']);
+    const HOSTED_ONLY = new Set(['store-qa.yml:qa-auto', 'store-qa.yml:autofix']);
 
     /** Return [{ file, job, runsOn }] for every job in every generated workflow. */
     function collectRunsOn(dir) {

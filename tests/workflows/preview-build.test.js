@@ -109,8 +109,8 @@ describe('preview build: when', () => {
   });
 
   it('a PR that changes only the Tailwind or PostCSS config gets a preview', () => {
-    const filters = PREPARE.steps.find((s) => s.id === 'paths').with.filters;
-    for (const p of ['tailwind.config.*', 'postcss.config.*']) assert.ok(yaml.load(filters).theme.includes(p), p);
+    assert.ok(!PREPARE.steps.some(s => s.id === 'paths'));
+    assert.match(stepOf(PREPARE, 'Decide whether').run, /go=true/);
   });
 });
 

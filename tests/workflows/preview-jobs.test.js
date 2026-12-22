@@ -232,7 +232,7 @@ describe('preview jobs: normal previews', () => {
     const body = c.created[0];
     assert.match(body, /\*\*Look here \(store-a\)\*\*/);
     assert.match(body, /https:\/\/store-a\.example\.com\/products\/sample\?preview_theme_id=4242#climaybe-look/);
-    assert.ok(body.includes('- [store-a preview](https://store-a.myshopify.com?preview_theme_id=4242) · [store-a editor preview](https://store-a.myshopify.com/admin/themes/4242/editor)'));
+    assert.ok(body.includes('- [store-a preview](https://store-a.myshopify.com?preview_theme_id=4242) · [open in theme editor](https://store-a.myshopify.com/admin/themes/4242/editor)'));
   });
 
   it('an existing theme with the same name is updated in place', () => {
@@ -259,6 +259,19 @@ describe('preview jobs: normal previews', () => {
     const c = await comment([a.fragment, b.fragment], [{ id: 1, ...bot }, { id: 2, ...bot }]);
     assert.deepStrictEqual([c.created.length, c.updated.map((u) => u[0]), c.deleted], [0, [2], [1]], 'one comment, updated');
     assert.ok(c.updated[0][1].includes('[store-a preview]') && c.updated[0][1].includes('[store-b preview]'));
+  });
+
+  it('uses only preview_stores from the base, rejecting empty and unknown selections before publish', () => {
+    const run = preview_stores => prepare(setup({
+      base: base(json({ ...JSON.parse(CONFIG('store-a', 'store-b')), preview_stores })),
+      pr: { 'climaybe.config.json': CONFIG('store-b') },
+    }));
+    assert.deepEqual(run(['store-a']).targets.map(t => t.alias), ['store-a']);
+    for (const value of [[], ['missing'], 'store-a']) {
+      const result = run(value);
+      assert.equal(result.ok, false);
+      assert.match(result.log, /preview_stores/);
+    }
   });
 
   it('staging-<alias> and live-<alias> branches preview that store only', () => {
@@ -762,11 +775,11 @@ describe('PR close', () => {
     return { ...r, aliases: list?.map((t) => t.alias) };
   };
 
-  it('cleans the same stores that prepare publishes to', () => {
+  it('cleans every store regardless of branch or preview_stores', () => {
     for (const config of [CONFIG('store-a'), CONFIG('store-a', 'store-b')]) {
       for (const headRef of ['feature', 'staging-store-a', 'live-store-a', 'staging-header-fix', 'live-chat', "staging-'+x+'", 'staging-constructor']) {
-        const p = prepare(setup({ base: base(config), pr: {}, headRef }));
-        assert.deepStrictEqual(resolve(config, headRef).aliases, p.targets.map((t) => t.alias), headRef);
+        const cfg = JSON.parse(config);
+        assert.deepStrictEqual(resolve(json({ ...cfg, preview_stores: ['store-a'] }), headRef).aliases, Object.keys(cfg.stores), headRef);
       }
     }
   });
@@ -866,7 +879,7 @@ describe('artifact name of the theme copies', () => {
   };
 
   it('share asks for a name of its own; every call gets another one', () => {
-    assert.strictEqual(share.prepare.with.unique_artifact, 'true');
+    assert.strictEqual(share.prepare.with.unique_artifact, true);
     const names = [nameFor('true'), nameFor('true')];
     for (const n of names) assert.match(n, /^preview-themes-[0-9a-f-]{36}$/);
     assert.notStrictEqual(names[0], names[1]);

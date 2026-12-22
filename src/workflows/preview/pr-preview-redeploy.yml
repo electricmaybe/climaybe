@@ -260,7 +260,7 @@ jobs:
 
   comment-on-pr:
     needs: [gate, prepare, check-store, publish]
-    # Also after a failure: the comment then says so and has no link.
+    # Also after a failure: retain links to previous uploads.
     if: >-
       !cancelled() && needs.gate.outputs.allowed == 'true'
       && needs.check-store.outputs.superseded != 'true' && needs.publish.outputs.superseded != 'true'
@@ -268,10 +268,10 @@ jobs:
       pull-requests: write
     uses: ./.github/workflows/reusable-comment-on-pr.yml
     with:
-      theme_id: ${{ needs.publish.outputs.theme_id }}
       pr_number: ${{ needs.gate.outputs.pr_number }}
       store_alias: ${{ needs.prepare.outputs.store_alias }}
-      use_preview_fragments: 'true'
+      use_preview_fragments: ${{ needs.check-store.outputs.attempt == github.run_attempt && needs.publish.result != 'skipped' }}
+      preview_sites: ${{ needs.prepare.outputs.preview_sites }}
       # issue_comment payload has no pull_request.head; pass the published PR head.
       head_ref: ${{ needs.gate.outputs.head_ref }}
       head_sha: ${{ needs.gate.outputs.head_sha }}
@@ -307,7 +307,7 @@ jobs:
               });
               // Closed, or the same commit: the cleanup or a newer run has taken over.
               if (pr.state !== 'open' || pr.head.sha === process.env.HEAD_SHA) return;
-              // A draft or skip-preview PR gets no preview from its new commit, so say it here.
+              // The new commit might opt out, so explain how to retry.
               await github.rest.reactions.createForIssueComment({
                 owner: context.repo.owner,
                 repo: context.repo.repo,

@@ -4,6 +4,15 @@
 
 ---
 
+## One managed preview comment for drafts and ready PRs (EM-4730)
+
+- Every same-repository PR update builds the current revision, including drafts. Becoming ready alone does not repeat the upload. The existing `skip-preview` opt-out and manual `/redeploy` remain available.
+- Optional `preview_stores` selects aliases from the base config. Missing keeps branch selection, while invalid or empty lists stop uploads. Close checks all stores.
+- Only a uniquely named unpublished theme can be reused. Its ID stays stable. A separate signed-out job checks the theme and commit using the configured storefront domains.
+- Linear reads the storefront links from the managed PR comment. Only those labels end in `preview`. Build or upload failures retain previous links and show per-store warnings. Store QA refuses stale results.
+
+Follow the [one-time theme repository steps](docs/CI_CD_REFERENCE.md#pr-preview-jobs) after release.
+
 ## Compiled files: no commits on PR branches, built for every preview (EM-4430)
 
 **Cause.** `reusable-build.yml` committed `assets/style.css`, `assets/critical.css` and `assets/*.js` on every branch. After one merge, the other open PRs conflicted in these files. That commit was also a newer head commit without a preview run, so the preview stayed on the commit before the build.
@@ -40,7 +49,7 @@ Covered by `tests/workflows/preview-build.test.js` and `pr-preview-redeploy.test
 
 **From the base branch.** The store list, `preview_links` (domains, samples) and the helper `.github/climaybe/look-here.mjs` are read from the base commit of the PR; `/redeploy` takes the helper from the default branch. If the base has no helper yet, the preview goes out without "Look here" lines and highlight. If the base has no `climaybe.config.json` yet, there is no preview and the run stays green.
 
-**Store alias.** Letters `a-z`, digits and `-` only, and it must be in `stores` of the base config. A `staging-<alias>` / `live-<alias>` branch selects that one store when `<alias>` is in the config; any other name after the dash (`staging-header-fix`) is a normal branch. `pr-close.yml` follows the same rule.
+**Store alias.** Letters `a-z`, digits and `-` only, and it must be in `stores` of the base config. A `staging-<alias>` / `live-<alias>` branch selects that one store when `<alias>` is in the config; any other name after the dash (`staging-header-fix`) is a normal branch. Close cleanup now covers all stores.
 
 **Theme copy.** Regular files from the theme folders, `.shopifyignore`, `AGENTS.md` and `DESIGN.md` (what `shopify theme push` uploads). A symbolic link in a theme folder stops the preparation; one in `stores/<alias>/` leaves out that store only, and the other stores are published. `shopify.theme.toml` is not part of the copy.
 
@@ -149,10 +158,10 @@ Covered by `tests/workflows/preview-jobs.test.js`, `look-here.test.js` and `look
 
 Covered end to end by `tests/lib/multistore-hotfix-merge.test.js`, which runs the generated step against throwaway git repos.
 
-## Cut Actions minutes: Lighthouse release gate, draft-aware previews, opt-in nightly
+## Lighthouse release gate and opt-in nightly
 
 - **Lighthouse** moved out of `build-pipeline.yml` into `build/lighthouse.yml`. Runs **only** on pull requests `staging` → `main` (not drafts), with concurrency cancel-in-progress. Previously ran on every push to `staging`.
-- **`pr-update.yml`**: adds `ready_for_review`, skips draft PRs (`github.event.pull_request.draft == false` on `filter`, so every downstream job skips), and `concurrency: pr-update-<n>` with cancel-in-progress. Policy: PRs stay draft until Bugbot / cursor-review finish; the first preview is built on *Ready for review*.
+- **`pr-update.yml`** cancels superseded runs. Drafts now use the same preview path as ready PRs.
 - **`pr-update.yml` single job**: filter, store-target resolution, credential checks and the dev-theme push for every store (e.g. euro + norway) now run sequentially in one `preview` job, each store in an isolated copy so `stores/<alias>/` overlays don't leak. Previously it was ~5 + 2N jobs, each billed at least 1 minute. Scoped secrets (`SHOPIFY_STORE_URL_<ALIAS>`, …) are read by name at runtime. A failing store does not stop the others, but it still fails the run. `comment-on-pr` is unchanged (one comment from all fragments). `pr-preview-redeploy.yml` still uses `reusable-publish-pr-preview-store.yml`.
 - **`nightly-hotfix.yml`** is now **opt-in** (`"nightly_hotfix": true` in `climaybe.config.json`). `climaybe update` removes it from repos that do not opt in.
 - **`pr-close.yml`**: the `cleanup-theme` job grants `contents: read`, `pull-requests: read`, `actions: write` (required by `reusable-cleanup-themes.yml`; without it every PR Close run was `startup_failure`).
@@ -180,7 +189,7 @@ Optional `linear-status-sync.yml` (scaffolded when `linear_workflows` is true) u
 
 ## Path filters (reduce Actions minutes)
 
-Scaffolded **build** and **preview** workflows use `dorny/paths-filter` (and `build-pipeline.yml` uses `paths-ignore`) so script/Tailwind builds, Lighthouse, and PR preview deploys skip when changes are limited to docs, tooling, or paths outside the theme. Script builds also match `assets/**/*.js`; Tailwind does not use a blanket `**/*.js` so compiled asset edits trigger `build-scripts` only. **`github-actions[bot]`** pushes with the standard `chore(assets): …` message skip the build job. On **`live-*`** branches, pushes where **`github.actor`** contains **`[bot]`** skip the whole build job so automated commits do not compile JS/CSS. **Lighthouse** runs only on the **`staging`** branch (not `staging-*`). The **climaybe** repo’s own **CI** workflow runs tests only when `src/`, `tests/`, `scripts/`, lockfile, or `ci.yml` change; **commitlint** still runs on every PR. See [docs/CI_CD_REFERENCE.md](docs/CI_CD_REFERENCE.md) for the exact globs.
+Scaffolded **build** workflows use `dorny/paths-filter` (and `build-pipeline.yml` uses `paths-ignore`) so script/Tailwind builds skip when changes are limited to docs, tooling, or paths outside the theme. Script builds also match `assets/**/*.js`; Tailwind does not use a blanket `**/*.js` so compiled asset edits trigger `build-scripts` only. **`github-actions[bot]`** pushes with the standard `chore(assets): …` message skip the build job. On **`live-*`** branches, pushes where **`github.actor`** contains **`[bot]`** skip the whole build job so automated commits do not compile JS/CSS. **Lighthouse** runs only on the **`staging`** branch (not `staging-*`). The **climaybe** repo’s own **CI** workflow runs tests only when `src/`, `tests/`, `scripts/`, lockfile, or `ci.yml` change; **commitlint** still runs on every PR. See [docs/CI_CD_REFERENCE.md](docs/CI_CD_REFERENCE.md) for the exact globs.
 
 ## Latest tag = max semver merged into HEAD (not `git describe`)
 

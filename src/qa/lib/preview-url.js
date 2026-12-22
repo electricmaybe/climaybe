@@ -61,14 +61,12 @@ function joinPathnames(basePath, extraPath) {
 export function previewCommentMatchesHead(body, headSha) {
   const text = String(body || '');
   const sha = String(headSha || '');
-  if (!sha || sha.length < 7) return false;
-  if (text.includes(`<!-- climaybe-preview-sha:${sha} -->`)) return true;
-  if (text.includes(`**Commit:** ${sha}`)) return true;
-  // Prefer full SHA; reject short-only matches when full SHA was provided
-  if (sha.length >= 40) {
-    return text.includes(sha);
-  }
-  return text.includes(sha);
+  if (!/^[a-f0-9]{40}$/.test(sha) || text.includes('<!-- climaybe-preview-stale -->')) return false;
+  const pins = [...text.matchAll(/^<!-- climaybe-preview-sha:([^ ]+) -->$/gm)];
+  if (pins.length) return pins.length === 1 && pins[0][1] === sha;
+  // Older comments explicitly label the commit. A SHA in a failure message
+  // or in PR-supplied link text is never evidence of a published revision.
+  return /^\*\*Commit:\*\* ([a-f0-9]{40})$/m.exec(text)?.[1] === sha;
 }
 
 /**
@@ -95,7 +93,7 @@ export function pickPreviewUrlFromComment(body, opts) {
       'i'
     );
     const m = text.match(labeled);
-    if (m?.[1]) return m[1];
+    return m?.[1] || null;
   }
 
   const urls = text.match(/https?:\/\/[^\s)]+/g) || [];

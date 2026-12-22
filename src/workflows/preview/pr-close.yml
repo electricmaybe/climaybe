@@ -29,11 +29,8 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.base.sha }}
 
-      - name: Resolve preview store targets from source branch
+      - name: Resolve preview store targets for cleanup
         id: resolve
-        env:
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-          HEAD_REF: ${{ github.event.pull_request.head.ref }}
         run: |
           node <<'NODE' >>"$GITHUB_OUTPUT"
           const fs = require('fs');
@@ -46,15 +43,7 @@ jobs:
           const cfg = JSON.parse(fs.readFileSync('climaybe.config.json', 'utf8'));
           const stores = cfg?.stores || {};
           const keys = Object.keys(stores);
-          const baseRef = process.env.BASE_REF || '';
-          const headRef = process.env.HEAD_REF || '';
-          const branchRef = headRef || baseRef;
-          const isMulti = keys.length > 1;
-          // Same rule as reusable-prepare-pr-preview.yml: staging-<alias> / live-<alias> select one
-          // store only when <alias> is in the config.
-          const suffix = /^(?:staging|live)-/.test(branchRef) ? branchRef.replace(/^(?:staging|live)-/, '') : '';
-          const branchAlias = keys.includes(suffix) ? suffix : '';
-
+          // A PR may have targeted different stores over its lifetime.
           const aliasToSecret = (a) => String(a).toUpperCase().replace(/-/g, '_');
           const normalizeDomain = (v) =>
             String(v || '')
@@ -63,9 +52,7 @@ jobs:
               .replace(/\/.*$/, '');
 
           let targets = [];
-          if (branchAlias) {
-            targets = [{ alias: branchAlias, alias_secret: aliasToSecret(branchAlias) }];
-          } else if (isMulti) {
+          if (keys.length > 1) {
             targets = keys.map((alias) => ({ alias, alias_secret: aliasToSecret(alias) }));
           } else {
             const defaultStoreNorm = normalizeDomain(cfg?.default_store);
