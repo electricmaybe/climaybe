@@ -23,6 +23,20 @@ function ghWorkflowsDir(cwd = process.cwd()) {
  */
 export const PREVIEW_HELPER_FILES = ['look-here.mjs'];
 
+/**
+ * Helper scripts installed with the build workflows (`.github/climaybe/`).
+ * `style-values.mjs` is the check behind style-values.yml; it also runs locally.
+ */
+export const BUILD_HELPER_FILES = ['style-values.mjs'];
+
+function copyHelpers(files, cwd = process.cwd()) {
+  const helpersDest = ghHelpersDir(cwd);
+  mkdirSync(helpersDest, { recursive: true });
+  for (const f of files) {
+    copyWorkflow(join(TEMPLATES_DIR, 'helpers'), f, helpersDest);
+  }
+}
+
 function ghHelpersDir(cwd = process.cwd()) {
   return join(cwd, '.github', 'climaybe');
 }
@@ -30,7 +44,7 @@ function ghHelpersDir(cwd = process.cwd()) {
 function cleanHelpers(cwd = process.cwd()) {
   const dir = ghHelpersDir(cwd);
   if (!existsSync(dir)) return;
-  for (const f of PREVIEW_HELPER_FILES) {
+  for (const f of [...PREVIEW_HELPER_FILES, ...BUILD_HELPER_FILES]) {
     const p = join(dir, f);
     if (existsSync(p)) rmSync(p);
   }
@@ -155,11 +169,7 @@ export function scaffoldWorkflows(mode = 'single', options = {}, cwd = process.c
     for (const f of listYmls(previewDir)) {
       copyWorkflow(previewDir, f, dest);
     }
-    const helpersDest = ghHelpersDir(cwd);
-    mkdirSync(helpersDest, { recursive: true });
-    for (const f of PREVIEW_HELPER_FILES) {
-      copyWorkflow(join(TEMPLATES_DIR, 'helpers'), f, helpersDest);
-    }
+    copyHelpers(PREVIEW_HELPER_FILES, cwd);
   }
 
   if (includeBuild) {
@@ -167,6 +177,7 @@ export function scaffoldWorkflows(mode = 'single', options = {}, cwd = process.c
     for (const f of listYmls(buildDir)) {
       copyWorkflow(buildDir, f, dest);
     }
+    copyHelpers(BUILD_HELPER_FILES, cwd);
     ensureBuildWorkflowDefaults(cwd);
   }
 
