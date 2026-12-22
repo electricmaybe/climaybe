@@ -95,12 +95,32 @@ jobs:
         run: |
           NODE_ENV=production npx --no-install climaybe build
 
-      - name: Commit and push changes
+      # Compiled files are committed only on the branches that themes, releases and store syncs read:
+      # the same list as `branches` in pr-update.yml. On any other branch the build above is only a
+      # check. A commit there would make open PRs conflict in compiled files, and no PR run follows
+      # it, so the preview would stay one commit behind. The preview builds these files itself
+      # (reusable-prepare-pr-preview.yml).
+      - name: Decide whether to commit the compiled files
+        id: commit
         if: steps.run.outputs.build_ran == 'true'
+        env:
+          BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
+        run: |
+          COMMIT=false
+          case "$BRANCH_NAME" in
+            */*) ;; # like `branches`, where * does not match a slash
+            main|staging|develop|staging-*|live-*) COMMIT=true ;;
+          esac
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          if [ "$COMMIT" != "true" ]; then echo "Build check only: no compiled files are committed on this branch."; fi
+
+      - name: Commit and push changes
+        if: steps.run.outputs.build_ran == 'true' && steps.commit.outputs.commit == 'true'
+        env:
+          BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
-          BRANCH_NAME=${{ github.head_ref || github.ref_name }}
           git fetch origin "$BRANCH_NAME" || echo "Branch does not exist yet"
           git checkout -B "$BRANCH_NAME" "origin/$BRANCH_NAME" 2>/dev/null || git checkout -B "$BRANCH_NAME"
           if ls assets/*.js >/dev/null 2>&1; then

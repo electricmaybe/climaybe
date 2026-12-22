@@ -216,7 +216,7 @@ npx climaybe update:runner --clear      # back to ubuntu-latest
 ```
 
 - Needs a GitHub `origin` remote and an authenticated `gh` CLI
-- `lighthouse-ci` (Docker action) and Store QA `qa-auto` (Playwright) always stay on `ubuntu-latest`
+- `lighthouse-ci` (Docker action) and Store QA `qa-auto` (Playwright) and `autofix` always stay on `ubuntu-latest`
 - The runner must be registered for the repo with that label. Details: [CI/CD reference → Actions runner](docs/CI_CD_REFERENCE.md#actions-runner-climaybe_runner)
 
 ### `climaybe setup-commitlint`
@@ -272,6 +272,17 @@ The CLI writes config into `climaybe.config.json`:
 `linear_team` is the Linear team key (from IDs like `VOL-77`). `linear_statuses.store` is a **literal** Linear workflow state name (angle brackets included), not interpolated with a store alias. Do **not** put `LINEAR_API_KEY` in this file.
 
 `lighthouse_workflows` gates the `lighthouse.yml` workflow, which runs only on non-draft pull requests from `staging` into `main` (with the right secrets). `store_qa_workflows: true` opts into change-aware Playwright store QA on non-draft PRs into `main` (single-store) or `live-*` (multi-store); see [Store QA](#store-qa-optional). `nightly_hotfix: true` opts into the scheduled Nightly Hotfix Tag workflow (off by default). `ai_editors` records which editors are bridged to `.config/ai/`. `harness` opts into the coding-agent harness (and lets `update` create only missing harness files). Optional `base_branch` defaults to `staging`. Optional `dev_store` overrides which domain AGENTS.md labels as the default/dev store (falls back to `default_store`). Older configs without these keys keep working: Lighthouse defaults to on when build workflows exist.
+
+Optional `preview_links` sets, per store alias, the domains and sample pages for the ["Look here" links](#look-here-links-changed-pages) in the PR preview comment. The first domain is the default for that store (without `domains`, the store host is used); `samples` maps a template key (`product`, `page.quick-order`, …) to a real storefront path:
+
+```json
+"preview_links": {
+  "store-a": {
+    "domains": ["example.com", "example.no"],
+    "samples": { "page.quick-order": "/pages/contact", "product": "/products/sample" }
+  }
+}
+```
 
 Workflows read this config at runtime — no hardcoded values in YAML files.
 
@@ -356,15 +367,45 @@ Optional package, enabled via the `climaybe init` prompt (`Enable preview + clea
 | Workflow | Trigger | What it does |
 |----------|---------|-------------|
 | `pr-update.yml` | PR opened/synchronize/reopened/labeled/unlabeled (base: main, staging, develop, staging-*, live-*) | Pushes an **unpublished** theme (`climaybe-pr-<n>`; one per PR and store, updated in place, deleted on PR close), comments preview and editor preview URLs (`euro preview` · `euro editor preview`). **Skip theme push:** PR label `skip-preview`, or `[skip-preview]` in PR title/body or head commit message. **Refresh:** comment `/redeploy`. **Multi-store + source branch (`pull_request.head.ref`) not** `staging-<alias>` **or** `live-<alias>`**:** publishes to **every** configured store (matrix) and posts **all** links in one PR comment. For `staging-<alias>` / `live-<alias>` source branches, only that store is used. **Path filter:** theme paths only (`assets/`, `blocks/`, `config/`, `layout/`, `locales/`, `sections/`, `snippets/`, `templates/`, `_scripts/`, `_styles/`, `shopify.theme.toml`, `stores/**`). |
-| `pr-preview-redeploy.yml` | PR comment `/redeploy` | Re-pushes the PR's unpublished preview theme(s) (same publish path as `pr-update`) |
+| `pr-preview-redeploy.yml` | PR comment `/redeploy` | Builds and re-pushes the PR's unpublished preview theme(s) (same build and publish path as `pr-update`). Open PRs of the same repository; one at a time per PR. With several stores, each needs its own `SHOPIFY_STORE_URL_<ALIAS>`. A failure shows in the preview comment. |
 | `pr-close.yml` | PR closed (same branch set) | Deletes this PR’s preview themes using the **same store matrix rule** as `pr-update`; PR comment shows **total** deleted count across stores. |
 | `cleanup-orphan-preview-themes.yml` | PR closed (same branch set) + weekly (Mon 06:00 UTC) + `workflow_dispatch` | Per store: deletes themes ending with `-PR<n>` when PR `#n` is **not** open (merged/closed without cleanup). Uses `gh pr list` (limit 1000 open PRs). |
-| `reusable-publish-pr-preview-store.yml` | workflow_call | Share + rename + upload comment fragment for **one** store (matrix leg in `pr-update`). |
+| `reusable-prepare-pr-preview.yml` | workflow_call | Resolves the stores from the base branch config, copies the theme files (store JSON, highlight) and uploads them for the publish jobs. With the build package, a second job builds `assets/*.js`, `assets/style.css` and `assets/critical.css` from the PR head. No store secret. |
+| `reusable-publish-pr-preview-store.yml` | workflow_call | Pushes the prepared copy and uploads the comment fragment for **one** store (matrix in `pr-update` and `/redeploy`). |
 | `reusable-share-theme.yml` | workflow_call | Shares Shopify draft theme and returns `theme_id` (still available if you call it elsewhere) |
 | `reusable-rename-theme.yml` | workflow_call | Renames shared theme to include `PR<number>` (still available for custom flows) |
 | `reusable-comment-on-pr.yml` | workflow_call | Upserts one bot preview comment; aggregates `preview-fragment-*` artifacts when `use_preview_fragments` is true and removes older bot preview comments |
 | `reusable-cleanup-themes.yml` | workflow_call | `cleanup_mode: by_pr` deletes names ending with `-PR{padded}`; `orphan_pr` deletes `-PR<n>` when PR `n` is not open. Optional `result_artifact_prefix` for matrix fan-in on `pr-close` |
 | `reusable-extract-pr-number.yml` | workflow_call | Extracts padded/unpadded PR number outputs for naming and API-safe usage |
+
+#### How a preview is made
+
+`prepare` copies the theme files of the PR, the store JSON and the highlight, without any store secret. Then one `publish` job per store pushes that copy with the secrets of its own store, and `comment-on-pr` writes the comment. Stores, domains and the helper come from the base branch. Store aliases have `a-z`, `0-9` and `-` only. Symbolic links in the theme folders are refused. Details, also for self-hosted runners: [CI/CD reference → PR preview jobs](docs/CI_CD_REFERENCE.md#pr-preview-jobs).
+
+#### "Look here" links (changed pages)
+
+Above the general preview links, the preview comment shows up to 3 links per store that open the exact page the PR changed:
+
+> **Look here (store-a)**
+>
+> - [Quick order page](https://example.com/pages/contact?view=quick-order&preview_theme_id=123#climaybe-look) : The heading is now translated. Only with a B2B login.
+
+The managed helper `.github/climaybe/look-here.mjs` (plain Node, no dependencies; installed, updated and removed with the preview workflows) finds the pages in the prepare job, **without any store secret**. The helper and `preview_links` are read from the base branch of the PR, so a change to them works after it is merged:
+
+1. **A `look-here` block in the PR description** (read at run time, so `/redeploy` takes a later edit). One line per place: store alias (optional `@domain` from `preview_links`), path, what to look at, what is needed to see it (may be empty):
+
+   ````
+   ```look-here
+   store-a | /pages/contact?view=quick-order | The heading is now translated | Only with a B2B login
+   store-a@example.com | /products/sample | New stock line under the price |
+   ```
+   ````
+
+2. **Fallback: the changed files.** `templates/<type>[.<suffix>].json|liquid` (also `stores/<alias>/templates/…` for that store only), and sections, snippets and theme blocks through the templates that use them. A section in a section group (header, footer) or in the layout gives the home page ("header/footer, on every page"). Deleted files, locales, config and assets give no link.
+
+Sample pages per page type, in this order: `preview_links.<alias>.samples` in `climaybe.config.json`, then `qa/config.yml` (`products.sample`, `collections.sample`, `pages.sample`, per store under `stores:`), then safe defaults (`/`, `/cart`, `/search?q=a`, `/collections/all`). Without a known sample, a product or page gets no link (handles are never guessed). Paths from the PR text are checked on the address the browser opens (no host, no `.` or `..` segments, no `/admin`, `/checkout`, `/customer_authentication` or anything below `/cart/`, no discount link with a redirect, …), texts become plain text, refused lines are skipped with a note in the job log. If the helper fails or finds nothing, the comment is the same as before.
+
+**Highlight on the preview page.** A "Look here" link ends in `#climaybe-look`. On that page the preview scrolls to the first changed section (below a fixed header), outlines each changed section with a small "Changed" label and shows a highlight on/off button at the bottom. A changed section that is not on the page gives a note ("The changed part is not visible here. It may need a login, or it is empty.") plus the "what is needed" text. The general preview links do not have `#climaybe-look`, so they show a clean page. The script is added only to the temporary copy that is pushed to the preview theme (a snippet plus one render line before `</body>`, guarded by `theme.role != 'main'` and `request.design_mode`); it is never in your repository, so there is nothing to remove on merge.
 
 ### Optional Liquid performance profiling package
 
@@ -437,7 +478,7 @@ Build workflows install deps with `npm ci` and run `npx --no-install climaybe bu
 | Workflow | Trigger | What it does |
 |----------|---------|-------------|
 | `build-pipeline.yml` | Push to any branch (ignores docs-only/tooling-only paths; see CI/CD reference) | Runs reusable build; skips entirely on **`live-*`** when the pusher is a GitHub **`[bot]`** user; Lighthouse only on branch **`staging`**, when a build ran, and secrets allow |
-| `reusable-build.yml` | workflow_call | Path-filtered `build-scripts` / Tailwind (`climaybe build`), then commits compiled assets when changed |
+| `reusable-build.yml` | workflow_call | Path-filtered `build-scripts` / Tailwind (`climaybe build`). Commits changed compiled assets on `main`, `staging`, `develop`, `staging-*` and `live-*` only; on any other branch it is a build check. PR previews build these files themselves |
 | `create-release.yml` | Push tag `v*`, or **workflow_run** after Post-Merge Tag / Nightly Hotfix Tag succeed on `main` | Builds release archive and creates GitHub Release notes from commits since the previous tag. It filters repetitive automation subjects (main→staging syncs, store/root sync chores, bot merge noise) before generating notes. If remaining subjects are low-signal and `GEMINI_API_KEY` exists, it uses Gemini to generate cleaner merchant-facing notes. Also covers tags created by workflows with `GITHUB_TOKEN`, which may not trigger tag-push workflows. An API-only `gate` job skips everything when the tag already has a release. |
 
 ### Theme dev kit

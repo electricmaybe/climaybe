@@ -1,6 +1,7 @@
 # climaybe — Redeploy PR preview theme via `/redeploy` comment.
 # Pushes the PR head to its unpublished climaybe-pr-<n>[-<alias>] theme again (same theme,
-# updated in place) without a new commit.
+# updated in place) without a new commit. One fixed commit of an open PR of this repository; the
+# result, also a failure, goes into the one preview comment.
 
 name: PR Preview Redeploy
 
@@ -8,26 +9,39 @@ on:
   issue_comment:
     types: [created]
 
-permissions:
-  contents: read
-  pull-requests: write
-  actions: write
+permissions: {}
+
+# One /redeploy per PR at a time; a later one waits. Nothing is cancelled while it runs: who may use
+# the command is known only inside the run. Every other comment gets a group of its own.
+concurrency:
+  group: >-
+    ${{ github.event.issue.pull_request
+    && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+    && (github.event.comment.body == '/redeploy'
+    || startsWith(github.event.comment.body, '/redeploy ')
+    || startsWith(github.event.comment.body, fromJSON('"/redeploy\t"'))
+    || startsWith(github.event.comment.body, fromJSON('"/redeploy\r"'))
+    || startsWith(github.event.comment.body, fromJSON('"/redeploy\n"')))
+    && format('pr-preview-redeploy-{0}', github.event.issue.number)
+    || format('pr-preview-redeploy-other-{0}', github.run_id) }}
+  cancel-in-progress: false
 
 jobs:
-  prepare:
+  gate:
     if: >
       github.event.issue.pull_request &&
       startsWith(github.event.comment.body, '/redeploy')
     runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      # Reads the PR, reacts to the comment.
+      pull-requests: write
     outputs:
-      allowed: ${{ steps.gate.outputs.allowed }}
+      allowed: ${{ steps.target.outputs.allowed || 'false' }}
       pr_number: ${{ steps.gate.outputs.pr_number }}
       head_sha: ${{ steps.gate.outputs.head_sha }}
       head_ref: ${{ steps.gate.outputs.head_ref }}
       base_ref: ${{ steps.gate.outputs.base_ref }}
-      preview_targets_json: ${{ steps.resolve.outputs.preview_targets_json }}
-      store_alias: ${{ steps.resolve.outputs.store_alias }}
-      store_alias_secret: ${{ steps.resolve.outputs.store_alias_secret }}
+      base_sha: ${{ steps.gate.outputs.base_sha }}
     steps:
       - name: Gate /redeploy command
         id: gate
@@ -42,7 +56,22 @@ jobs:
               core.setOutput('allowed', 'false');
               return;
             }
-            if (!allowedAssocs.has(assoc)) {
+            // Both count: the association and the permission on the repository. The API answers
+            // "write" for the maintain role. No answer: not allowed.
+            const canWrite = async () => {
+              try {
+                const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  username: context.payload.comment.user.login,
+                });
+                return ['admin', 'write'].includes(data.permission);
+              } catch (err) {
+                core.warning(`Could not read the repository permission of the commenter (${err.status || 'no status'}).`);
+                return false;
+              }
+            };
+            if (!allowedAssocs.has(assoc) || !(await canWrite())) {
               core.setOutput('allowed', 'false');
               await github.rest.issues.createComment({
                 owner: context.repo.owner,
@@ -79,205 +108,225 @@ jobs:
 
             core.setOutput('allowed', 'true');
             core.setOutput('pr_number', String(pr.number));
+            core.setOutput('pr_state', pr.state);
             core.setOutput('head_sha', pr.head.sha);
             core.setOutput('head_ref', pr.head.ref);
             core.setOutput('base_ref', pr.base.ref);
+            core.setOutput('base_sha', pr.base.sha);
 
-      - name: Checkout for store config
+      # The run works with this one commit; a later push to the PR does not change it.
+      - name: Check the pull request
+        id: target
         if: steps.gate.outputs.allowed == 'true'
-        uses: actions/checkout@v4
+        uses: actions/github-script@v7
+        env:
+          PR_STATE: ${{ steps.gate.outputs.pr_state }}
+          HEAD_SHA: ${{ steps.gate.outputs.head_sha }}
         with:
-          ref: ${{ steps.gate.outputs.head_sha }}
-
-      - name: Resolve preview store targets
-        if: steps.gate.outputs.allowed == 'true'
-        id: resolve
-        env:
-          BASE_REF: ${{ steps.gate.outputs.base_ref }}
-          HEAD_REF: ${{ steps.gate.outputs.head_ref }}
-        run: |
-          node <<'NODE' >>"$GITHUB_OUTPUT"
-          const fs = require('fs');
-          const cfg = JSON.parse(fs.readFileSync('climaybe.config.json', 'utf8'));
-          const stores = cfg?.stores || {};
-          const keys = Object.keys(stores);
-          const baseRef = process.env.BASE_REF || '';
-          const headRef = process.env.HEAD_REF || '';
-          const branchRef = headRef || baseRef;
-          const isMulti = keys.length > 1;
-          const isStagingLive =
-            branchRef && (/^staging-/.test(branchRef) || /^live-/.test(branchRef));
-
-          const aliasToSecret = (a) => String(a).toUpperCase().replace(/-/g, '_');
-          const normalizeDomain = (v) =>
-            String(v || '')
-              .toLowerCase()
-              .replace(/^https?:\/\//, '')
-              .replace(/\/.*$/, '');
-
-          let targets = [];
-          if (isMulti && !isStagingLive) {
-            targets = keys.map((alias) => ({ alias, alias_secret: aliasToSecret(alias) }));
-          } else if (isStagingLive) {
-            let a = branchRef.replace(/^staging-/, '').replace(/^live-/, '');
-            targets = [{ alias: a, alias_secret: aliasToSecret(a) }];
-          } else {
-            const defaultStoreNorm = normalizeDomain(cfg?.default_store);
-            let alias = '';
-            if (defaultStoreNorm) {
-              for (const [k, d] of Object.entries(stores)) {
-                if (normalizeDomain(d) === defaultStoreNorm) {
-                  alias = k;
-                  break;
-                }
-              }
+          script: |
+            if (process.env.PR_STATE !== 'open') {
+              core.setOutput('allowed', 'false');
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body: '⚠️ `/redeploy` only supports open pull requests.',
+              });
+              return;
             }
-            if (!alias) alias = keys[0] || '';
-            if (!alias && cfg?.default_store) {
-              const sub = normalizeDomain(cfg.default_store).split('.')[0] || 'default';
-              alias = sub.replace(/[^a-z0-9-]/g, '-').replace(/-+/g, '-') || 'default';
+            if (!/^[0-9a-f]{40}$/.test(process.env.HEAD_SHA || '')) {
+              core.setOutput('allowed', 'false');
+              core.setFailed('The head of the PR is not a full commit id.');
+              return;
             }
-            if (!alias) alias = 'default';
-            targets = [{ alias, alias_secret: aliasToSecret(alias) }];
-          }
+            core.setOutput('allowed', 'true');
 
-          if (targets.length === 0 || targets.some((t) => !t.alias)) {
-            console.error('Could not resolve store targets from climaybe.config.json');
-            process.exit(1);
-          }
+  prepare:
+    needs: [gate]
+    if: needs.gate.outputs.allowed == 'true'
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/reusable-prepare-pr-preview.yml
+    with:
+      pr_number: ${{ needs.gate.outputs.pr_number }}
+      head_sha: ${{ needs.gate.outputs.head_sha }}
+      head_ref: ${{ needs.gate.outputs.head_ref }}
+      base_ref: ${{ needs.gate.outputs.base_ref }}
+      config_sha: ${{ needs.gate.outputs.base_sha }}
+      # issue_comment runs on the default branch: its last commit has the helper.
+      helper_sha: ${{ github.sha }}
 
-          console.log('preview_targets_json<<PT_JSON');
-          console.log(JSON.stringify(targets));
-          console.log('PT_JSON');
-          console.log(`store_alias=${targets[0].alias}`);
-          console.log(`store_alias_secret=${targets[0].alias_secret}`);
-          NODE
-
-  validate-secrets-per-store:
-    needs: [prepare]
-    if: needs.prepare.outputs.allowed == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJson(needs.prepare.outputs.preview_targets_json) }}
+  # Right before the push, per store: is the commit still the head, and does a store of a
+  # multi-store repository have secrets of its own? Sees only if a secret is set, never its value.
+  check-store:
+    needs: [gate, prepare]
+    if: needs.prepare.outputs.theme == 'true'
     runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
-    steps:
-      - name: Require Shopify URL + auth for this store
-        env:
-          SHOPIFY_STORE_URL_SCOPED: ${{ secrets[format('SHOPIFY_STORE_URL_{0}', matrix.alias_secret)] }}
-          SHOPIFY_THEME_ACCESS_TOKEN_SCOPED: ${{ secrets[format('SHOPIFY_THEME_ACCESS_TOKEN_{0}', matrix.alias_secret)] }}
-          SHOPIFY_STORE_URL_DEFAULT: ${{ secrets.SHOPIFY_STORE_URL }}
-          SHOPIFY_THEME_ACCESS_TOKEN_DEFAULT: ${{ secrets.SHOPIFY_THEME_ACCESS_TOKEN }}
-          SHOP_CLIENT_ID: ${{ secrets.SHOP_CLIENT_ID }}
-          SHOP_CLIENT_SECRET: ${{ secrets.SHOP_CLIENT_SECRET }}
-          SHOP_ACCESS_TOKEN: ${{ secrets.SHOP_ACCESS_TOKEN }}
-        run: |
-          SHOPIFY_STORE_URL="${SHOPIFY_STORE_URL_SCOPED:-$SHOPIFY_STORE_URL_DEFAULT}"
-          SHOPIFY_THEME_ACCESS_TOKEN="${SHOPIFY_THEME_ACCESS_TOKEN_SCOPED:-$SHOPIFY_THEME_ACCESS_TOKEN_DEFAULT}"
-          HAS_AUTH=false
-          if [ -n "$SHOP_CLIENT_ID" ] && [ -n "$SHOP_CLIENT_SECRET" ]; then
-            HAS_AUTH=true
-          elif [ -n "$SHOPIFY_THEME_ACCESS_TOKEN" ] || [ -n "$SHOP_ACCESS_TOKEN" ]; then
-            HAS_AUTH=true
-          fi
-          if [ -z "$SHOPIFY_STORE_URL" ] || [ "$HAS_AUTH" != "true" ]; then
-            echo "Missing SHOPIFY_STORE_URL or auth for ${{ matrix.alias }}."
-            exit 1
-          fi
-
-  publish-preview-store:
-    needs: [prepare, validate-secrets-per-store]
-    if: needs.prepare.outputs.allowed == 'true'
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJson(needs.prepare.outputs.preview_targets_json) }}
+    permissions:
+      pull-requests: read
+    outputs:
+      superseded: ${{ steps.check.outputs.superseded }}
+      # "Re-run failed jobs" keeps the value of the earlier attempt; publish then refuses.
+      attempt: ${{ github.run_attempt }}
+    steps:
+      - name: Check the head commit and the store secrets
+        id: check
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ needs.gate.outputs.pr_number }}
+          HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
+          ALIAS_SECRET: ${{ matrix.alias_secret }}
+          MULTI_STORE: ${{ needs.prepare.outputs.multi_store }}
+          HAS_STORE_URL: ${{ secrets[format('SHOPIFY_STORE_URL_{0}', matrix.alias_secret)] != '' }}
+          HAS_STORE_TOKEN: ${{ secrets[format('SHOPIFY_THEME_ACCESS_TOKEN_{0}', matrix.alias_secret)] != '' }}
+          HAS_APP: ${{ secrets.SHOP_CLIENT_ID != '' && secrets.SHOP_CLIENT_SECRET != '' }}
+        with:
+          script: |
+            // newest-head:start
+            // The same text is in pr-preview-redeploy.yml, reusable-publish-pr-preview-store.yml and
+            // reusable-comment-on-pr.yml. True when the PR is open and sha is its newest commit. On a PR
+            // from a long-lived branch the build adds commits with compiled files only. No PR run follows
+            // them and the preview has these files already, so they do not count as newer.
+            const isNewest = async (pr, sha) => {
+              if (pr.state !== 'open') return false;
+              if (pr.head.sha === sha) return true;
+              const commits = await github.paginate(github.rest.pulls.listCommits, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: pr.number,
+                per_page: 100,
+              });
+              const at = commits.findIndex((c) => c.sha === sha);
+              return at >= 0 && commits[commits.length - 1].sha === pr.head.sha
+                && commits.slice(at + 1).every((c) => c.commit.message.trim() === 'chore(assets): update compiled javascript and css');
+            };
+            // newest-head:end
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: Number(process.env.PR_NUMBER),
+            });
+            if (!(await isNewest(pr, process.env.HEAD_SHA))) {
+              core.notice('The PR was closed or has a newer commit; this run publishes nothing.');
+              core.setOutput('superseded', 'true');
+              return;
+            }
+            // One store: the unscoped names are the names of that store. Anything but a clear "false"
+            // counts as several stores.
+            if (process.env.MULTI_STORE === 'false') return;
+            const suffix = process.env.ALIAS_SECRET;
+            const missing = [];
+            if (process.env.HAS_STORE_URL !== 'true') missing.push(`SHOPIFY_STORE_URL_${suffix}`);
+            // The app credentials have no per-store name; the token made from them is for the store asked.
+            if (process.env.HAS_APP !== 'true' && process.env.HAS_STORE_TOKEN !== 'true') {
+              missing.push(`SHOPIFY_THEME_ACCESS_TOKEN_${suffix} (or SHOP_CLIENT_ID and SHOP_CLIENT_SECRET)`);
+            }
+            if (missing.length) core.setFailed(`Not set for this store: ${missing.join(', ')}. The secrets of the default store are not used.`);
+
+  publish:
+    needs: [gate, prepare, check-store]
+    if: needs.prepare.outputs.theme == 'true' && needs.check-store.outputs.superseded != 'true'
+    # Same group in pr-update.yml and pr-close.yml: one job at a time for the theme of this PR and store.
+    concurrency:
+      group: pr-preview-theme-${{ needs.gate.outputs.pr_number }}-${{ matrix.alias }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.prepare.outputs.preview_targets_json) }}
+    permissions:
+      pull-requests: read
     uses: ./.github/workflows/reusable-publish-pr-preview-store.yml
     with:
-      pr_number: ${{ needs.prepare.outputs.pr_number }}
+      pr_number: ${{ needs.gate.outputs.pr_number }}
       store_alias: ${{ matrix.alias }}
-      store_alias_secret: ${{ matrix.alias_secret }}
-      checkout_ref: ${{ needs.prepare.outputs.head_sha }}
-    secrets: inherit
+      theme_build: ${{ needs.prepare.outputs.theme_build }}
+      head_sha: ${{ needs.gate.outputs.head_sha }}
+      checked_attempt: ${{ needs.check-store.outputs.attempt }}
+      how_to_repeat: comment /redeploy again
+    # One job per store. The lookup by name happens here, so that job receives the values of its
+    # own store and no other secret. SHOPIFY_*_<ALIAS> first, then the unscoped name.
+    secrets:
+      SHOPIFY_STORE_URL: ${{ secrets[format('SHOPIFY_STORE_URL_{0}', matrix.alias_secret)] || secrets.SHOPIFY_STORE_URL }}
+      SHOPIFY_THEME_ACCESS_TOKEN: ${{ secrets[format('SHOPIFY_THEME_ACCESS_TOKEN_{0}', matrix.alias_secret)] || secrets.SHOPIFY_THEME_ACCESS_TOKEN }}
+      SHOP_CLIENT_ID: ${{ secrets.SHOP_CLIENT_ID }}
+      SHOP_CLIENT_SECRET: ${{ secrets.SHOP_CLIENT_SECRET }}
+      SHOP_ACCESS_TOKEN: ${{ secrets.SHOP_ACCESS_TOKEN }}
 
   comment-on-pr:
-    needs: [prepare, publish-preview-store]
-    if: needs.prepare.outputs.allowed == 'true'
+    needs: [gate, prepare, check-store, publish]
+    # Also after a failure: the comment then says so and has no link.
+    if: >-
+      !cancelled() && needs.gate.outputs.allowed == 'true'
+      && needs.check-store.outputs.superseded != 'true' && needs.publish.outputs.superseded != 'true'
+    permissions:
+      pull-requests: write
     uses: ./.github/workflows/reusable-comment-on-pr.yml
     with:
-      theme_id: ${{ needs.publish-preview-store.outputs.theme_id }}
-      share_output: ${{ needs.publish-preview-store.outputs.share_output }}
-      pr_number: ${{ needs.prepare.outputs.pr_number }}
+      theme_id: ${{ needs.publish.outputs.theme_id }}
+      pr_number: ${{ needs.gate.outputs.pr_number }}
       store_alias: ${{ needs.prepare.outputs.store_alias }}
-      store_alias_secret: ${{ needs.prepare.outputs.store_alias_secret }}
       use_preview_fragments: 'true'
       # issue_comment payload has no pull_request.head; pass the published PR head.
-      head_ref: ${{ needs.prepare.outputs.head_ref }}
-      head_sha: ${{ needs.prepare.outputs.head_sha }}
-    secrets: inherit
+      head_ref: ${{ needs.gate.outputs.head_ref }}
+      head_sha: ${{ needs.gate.outputs.head_sha }}
+      failure_reason: >-
+        ${{ needs.prepare.result != 'success' && needs.prepare.outputs.prepared == 'true' && 'The theme build failed (npm ci or climaybe build). Nothing was published.'
+        || needs.prepare.result != 'success' && 'The theme copy could not be prepared or built. Nothing was published.'
+        || needs.prepare.outputs.theme != 'true' && 'The base branch has no climaybe.config.json.'
+        || needs.check-store.result != 'success' && 'The check before the push failed: the secrets of a store are not set, or the PR could not be read.'
+        || needs.publish.result != 'success' && needs.check-store.outputs.attempt != github.run_attempt && 'An old run was started again. Nothing was published.'
+        || needs.publish.result != 'success' && 'The theme could not be published.'
+        || '' }}
 
   acknowledge:
-    needs: [prepare, comment-on-pr]
-    if: needs.prepare.outputs.allowed == 'true' && always()
+    needs: [gate, prepare, check-store, publish, comment-on-pr]
+    if: "!cancelled() && needs.gate.outputs.allowed == 'true'"
     runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      pull-requests: write
     steps:
       - name: React to /redeploy comment
         uses: actions/github-script@v7
+        env:
+          SUPERSEDED: ${{ needs.check-store.outputs.superseded == 'true' || needs.publish.outputs.superseded == 'true' || needs.comment-on-pr.outputs.superseded == 'true' }}
+          PR_NUMBER: ${{ needs.gate.outputs.pr_number }}
+          HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
         with:
           script: |
-            const ok = '${{ needs.comment-on-pr.result }}' === 'success';
+            if (process.env.SUPERSEDED === 'true') {
+              const { data: pr } = await github.rest.pulls.get({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: Number(process.env.PR_NUMBER),
+              });
+              // Closed, or the same commit: the cleanup or a newer run has taken over.
+              if (pr.state !== 'open' || pr.head.sha === process.env.HEAD_SHA) return;
+              // A draft or skip-preview PR gets no preview from its new commit, so say it here.
+              await github.rest.reactions.createForIssueComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: context.payload.comment.id,
+                content: 'confused',
+              });
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: Number(process.env.PR_NUMBER),
+                body: `⚠️ The PR got a newer commit while \`/redeploy\` was running for ${process.env.HEAD_SHA}. If no preview of the newer commit follows, comment \`/redeploy\` again.`,
+              });
+              return;
+            }
+            const ok = '${{ needs.publish.result }}' === 'success' && '${{ needs.comment-on-pr.result }}' === 'success';
             await github.rest.reactions.createForIssueComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
               comment_id: context.payload.comment.id,
               content: ok ? 'rocket' : 'confused',
             });
-
-# Voldt Euro variant
-#| name: Deliver or retry Voldt Euro preview
-#| on:
-#|   workflow_call:
-#|     secrets:
-#|       store: { required: true }
-#|       token: { required: true }
-#|       client: { required: true }
-#|       secret: { required: true }
-#|
-#| permissions:
-#|   contents: read
-#|   pull-requests: write
-#|
-#| jobs:
-#|   deliver:
-#|     if: >-
-#|       github.repository == 'electricmaybe/voldt' && github.event_name == 'repository_dispatch' &&
-#|       github.event.action == 'voldt-build-delivered' && github.event.sender.login == 'boilerroom-em[bot]'
-#|     concurrency: voldt-euro-${{ github.event.client_payload.pr }}
-#|     runs-on: ubuntu-latest
-#|     steps:
-#|       - name: Validate delivery before fetching any PR data
-#|         id: gate
-#|         uses: actions/github-script@v7
-#|         with:
-#|           script: |
-#|             // VOLDT_GATE
-#|
-#|       - if: steps.gate.outputs.sha
-#|         run: npm install --global --ignore-scripts @shopify/cli@5.2.1
-#|       - if: steps.gate.outputs.sha
-#|         uses: actions/checkout@v4
-#|         with:
-#|           ref: ${{ steps.gate.outputs.sha }}
-#|           path: source
-#|           persist-credentials: false
-#|
-#|       - if: steps.gate.outputs.sha
-#|         uses: actions/github-script@v7
-#|         env:
-#|           STORE: ${{ secrets.store }}
-#|           THEME_TOKEN: ${{ secrets.token }}
-#|           CLIENT: ${{ secrets.client }}
-#|           SECRET: ${{ secrets.secret }}
-#|         with:
-#|           script: |
-#|             // VOLDT_DELIVER
+            if (!ok) core.setFailed('The preview was not published; see the preview comment and the failed job.');

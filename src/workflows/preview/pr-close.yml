@@ -23,8 +23,11 @@ jobs:
       store_alias_secret: ${{ steps.resolve.outputs.store_alias_secret }}
       preview_targets_json: ${{ steps.resolve.outputs.preview_targets_json }}
     steps:
-      - name: Checkout code
+      # The config of the base commit, like reusable-prepare-pr-preview.yml: the stores that were published.
+      - name: Check out the base commit
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
 
       - name: Resolve preview store targets from source branch
         id: resolve
@@ -34,6 +37,12 @@ jobs:
         run: |
           node <<'NODE' >>"$GITHUB_OUTPUT"
           const fs = require('fs');
+          if (!fs.existsSync('climaybe.config.json')) {
+            // prepare publishes nothing then, so there is nothing to clean.
+            console.error('::notice::The base branch has no climaybe.config.json; no preview themes to clean.');
+            console.log('preview_targets_json=[]');
+            process.exit(0);
+          }
           const cfg = JSON.parse(fs.readFileSync('climaybe.config.json', 'utf8'));
           const stores = cfg?.stores || {};
           const keys = Object.keys(stores);
@@ -41,8 +50,10 @@ jobs:
           const headRef = process.env.HEAD_REF || '';
           const branchRef = headRef || baseRef;
           const isMulti = keys.length > 1;
-          const isStagingLive =
-            branchRef && (/^staging-/.test(branchRef) || /^live-/.test(branchRef));
+          // Same rule as reusable-prepare-pr-preview.yml: staging-<alias> / live-<alias> select one
+          // store only when <alias> is in the config.
+          const suffix = /^(?:staging|live)-/.test(branchRef) ? branchRef.replace(/^(?:staging|live)-/, '') : '';
+          const branchAlias = keys.includes(suffix) ? suffix : '';
 
           const aliasToSecret = (a) => String(a).toUpperCase().replace(/-/g, '_');
           const normalizeDomain = (v) =>
@@ -52,11 +63,10 @@ jobs:
               .replace(/\/.*$/, '');
 
           let targets = [];
-          if (isMulti && !isStagingLive) {
+          if (branchAlias) {
+            targets = [{ alias: branchAlias, alias_secret: aliasToSecret(branchAlias) }];
+          } else if (isMulti) {
             targets = keys.map((alias) => ({ alias, alias_secret: aliasToSecret(alias) }));
-          } else if (isStagingLive) {
-            let a = branchRef.replace(/^staging-/, '').replace(/^live-/, '');
-            targets = [{ alias: a, alias_secret: aliasToSecret(a) }];
           } else {
             const defaultStoreNorm = normalizeDomain(cfg?.default_store);
             let alias = '';
@@ -81,6 +91,10 @@ jobs:
             console.error('Could not resolve store targets from climaybe.config.json');
             process.exit(1);
           }
+          if (targets.some((t) => !/^[a-z0-9-]+$/.test(t.alias))) {
+            console.error('::error::A store alias may only have a-z, 0-9 and "-".');
+            process.exit(1);
+          }
 
           console.log('preview_targets_json<<PT_JSON');
           console.log(JSON.stringify(targets));
@@ -91,6 +105,12 @@ jobs:
 
   cleanup-theme:
     needs: [extract-pr-number, resolve-store]
+    if: needs.resolve-store.outputs.preview_targets_json != '[]'
+    # Same group as publish in pr-update.yml and pr-preview-redeploy.yml: a push that is running ends
+    # first, and its theme is then deleted here.
+    concurrency:
+      group: pr-preview-theme-${{ github.event.pull_request.number }}-${{ matrix.alias }}
+      cancel-in-progress: false
     # Reusable cleanup job requests actions: write (artifact upload); the caller must
     # grant at least that or the run fails with startup_failure.
     permissions:
@@ -108,7 +128,13 @@ jobs:
       store_alias_secret: ${{ matrix.alias_secret }}
       store_alias: ${{ matrix.alias }}
       result_artifact_prefix: pr-close-cleanup
-    secrets: inherit
+    # The values of this one store only, looked up by name (see pr-update.yml).
+    secrets:
+      SHOPIFY_STORE_URL: ${{ secrets[format('SHOPIFY_STORE_URL_{0}', matrix.alias_secret)] || secrets.SHOPIFY_STORE_URL }}
+      SHOPIFY_THEME_ACCESS_TOKEN: ${{ secrets[format('SHOPIFY_THEME_ACCESS_TOKEN_{0}', matrix.alias_secret)] || secrets.SHOPIFY_THEME_ACCESS_TOKEN }}
+      SHOP_CLIENT_ID: ${{ secrets.SHOP_CLIENT_ID }}
+      SHOP_CLIENT_SECRET: ${{ secrets.SHOP_CLIENT_SECRET }}
+      SHOP_ACCESS_TOKEN: ${{ secrets.SHOP_ACCESS_TOKEN }}
 
   cleanup-totals:
     needs: [cleanup-theme]
@@ -150,11 +176,14 @@ jobs:
     steps:
       - name: Comment on PR about cleanup
         uses: actions/github-script@v7
+        env:
+          STORE_ALIAS: ${{ needs.resolve-store.outputs.store_alias }}
+          DELETED_COUNT: ${{ needs.cleanup-totals.outputs.deleted_count }}
         with:
           script: |
             const prNumber = context.payload.pull_request.number;
-            const storeAlias = '${{ needs.resolve-store.outputs.store_alias }}' || '';
-            const deletedCount = parseInt('${{ needs.cleanup-totals.outputs.deleted_count }}') || 0;
+            const storeAlias = process.env.STORE_ALIAS || '';
+            const deletedCount = parseInt(process.env.DELETED_COUNT, 10) || 0;
 
             const lines = [
               '## 🧹 Theme Cleanup Complete',
@@ -175,31 +204,3 @@ jobs:
               repo: context.repo.repo,
               body: lines.join('\n')
             });
-
-# Voldt Euro variant
-#| name: Clean up Voldt Euro preview
-#| on:
-#|   pull_request_target:
-#|     types: [closed]
-#|     branches: [staging]
-#|
-#| permissions:
-#|   contents: read
-#|   pull-requests: write
-#|
-#| jobs:
-#|   cleanup:
-#|     if: >-
-#|       github.repository == 'electricmaybe/voldt' && github.event.pull_request.merged &&
-#|       github.event.pull_request.head.repo.full_name == github.repository
-#|     concurrency: voldt-euro-${{ github.event.pull_request.number }}
-#|     runs-on: ubuntu-latest
-#|     steps:
-#|       - run: npm install --global --ignore-scripts @shopify/cli@5.2.1
-#|       - uses: actions/github-script@v7
-#|         env:
-#|           STORE: ${{ secrets.SHOPIFY_STORE_URL_EURO }}
-#|           THEME_TOKEN: ${{ secrets.SHOPIFY_THEME_ACCESS_TOKEN_EURO }}
-#|         with:
-#|           script: |
-#|             // VOLDT_CLEANUP
