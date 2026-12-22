@@ -73,7 +73,7 @@ describe('multistore-hotfix-to-main merge step', () => {
    * Build origin with main + source branch diverged from a common base,
    * run the step in a fresh clone, return { status, output, origin }.
    */
-  function scenario({ source, isDefault, base, mainChanges, sourceChanges }) {
+  function scenario({ source, isDefault, base, mainChanges, sourceChanges, latest }) {
     const root = join(tmp, `case-${n++}`);
     const seed = join(root, 'seed');
     const origin = join(root, 'origin.git');
@@ -88,6 +88,10 @@ describe('multistore-hotfix-to-main merge step', () => {
     write(seed, sourceChanges);
     git(seed, 'add', '-A');
     git(seed, 'commit', '-q', '-m', 'fix: hotfix on store branch');
+    if (latest) {
+      write(seed, latest);
+      git(seed, 'commit', '-qam', 'fix: newer live edit');
+    }
     git(seed, 'checkout', '-q', 'main');
     write(seed, mainChanges);
     git(seed, 'add', '-A');
@@ -103,7 +107,7 @@ describe('multistore-hotfix-to-main merge step', () => {
     };
     const before = git(origin, 'rev-parse', 'main');
     const r = spawnSync('bash', ['-e', '-c', script], { cwd: work, env, encoding: 'utf-8' });
-    return { status: r.status, output: r.stdout + r.stderr, origin, before, env, work };
+    return { status: r.status, output: r.stdout + r.stderr, origin, before, env, work, seed };
   }
 
   const show = (origin, path) => git(origin, 'show', `main:${path}`);
@@ -208,7 +212,7 @@ describe('multistore-hotfix-to-main merge step', () => {
     });
     assert.equal(r.status, 0, r.output);
     assert.match(r.output, /Non-default store: kept main's templates\/index\.json/);
-    assert.match(r.output, /Non-default store: kept main's config\/settings_schema\.json/);
+    assert.match(r.output, /Resolved version-only conflict in config\/settings_schema\.json/);
     assert.equal(show(r.origin, 'templates/index.json'), '{ "sections": { "a": 2 } }');
     assert.match(show(r.origin, 'config/settings_schema.json'), /"theme_version": "2\.46\.0"/);
     assert.match(show(r.origin, 'package.json'), /"version": "2\.46\.0"/);
@@ -271,6 +275,114 @@ describe('multistore-hotfix-to-main merge step', () => {
     assert.equal(show(r.origin, root), theme(3, 2).trim());
     assert.equal(show(r.origin, settings), show(r.origin, root));
   });
+
+  function advance(r, changes, message) {
+    git(r.seed, 'checkout', '-q', r.env.SOURCE);
+    write(r.seed, changes);
+    git(r.seed, 'add', '-A');
+    git(r.seed, 'commit', '-qm', message);
+    git(r.seed, 'push', '-q', 'origin', 'HEAD');
+    git(r.work, 'fetch', 'origin');
+  }
+
+  function checkBackport(r) {
+    const script = extractStep(workflow, 'Check if backport is needed')
+      .replace('${{ steps.default_store.outputs.alias }}', 'alpha');
+    writeFileSync(r.env.GITHUB_OUTPUT, '');
+    const check = spawnSync('bash', ['-e', '-c', script], { cwd: r.work, env: r.env, encoding: 'utf8' });
+    assert.equal(check.status, 0, check.stderr);
+    return readFileSync(r.env.GITHUB_OUTPUT, 'utf8').includes('needs_backport=true');
+  }
+
+  it('keeps the newest live root before and after the store catches up', () => {
+    const root = 'config/settings_data.json';
+    const r = scenario({
+      source: 'live-alpha', isDefault: true,
+      base: { [root]: theme(1, 1), [settings]: theme(1, 1) },
+      mainChanges: { [root]: theme(1, 1), [settings]: theme(2, 2) },
+      sourceChanges: { [root]: theme(3, 1), [settings]: theme(3, 1) },
+      latest: { [root]: theme(4, 1) },
+    });
+    assert.equal(r.status, 0, r.output);
+    const pair = () => [show(r.origin, root), show(r.origin, settings)];
+    const first = pair();
+    advance(r, { [settings]: theme(4, 1) }, 'chore: copy root [root-to-stores]');
+    assert.equal(checkBackport(r), true);
+    const second = spawnSync('bash', ['-e', '-c', extractStep(workflow, 'Merge into main and push')],
+      { cwd: r.work, env: r.env, encoding: 'utf8' });
+    assert.equal(second.status, 0, second.stderr);
+    assert.deepEqual([...first, ...pair()], Array(4).fill(theme(4, 2).trim()));
+  });
+
+  it('stops when both live copies changed differently without a known synchronized revision', () => {
+    const root = 'config/settings_data.json';
+    const r = scenario({
+      source: 'live-alpha', isDefault: true,
+      base: { [root]: theme(1, 1), [settings]: theme(1, 1) },
+      mainChanges: { [settings]: theme(2, 1) },
+      sourceChanges: { [root]: theme(4, 1), [settings]: theme(3, 1) },
+    });
+    assert.notEqual(r.status, 0);
+    assert.equal(git(r.origin, 'rev-parse', 'main'), r.before);
+    assert.match(r.output, /Ambiguous/);
+  });
+
+  it('refuses to choose between competing independent edits on main', () => {
+    const root = 'config/settings_data.json';
+    const r = scenario({
+      source: 'live-alpha', isDefault: true,
+      base: { [root]: theme(1, 1), [settings]: theme(1, 1) },
+      mainChanges: { [root]: theme(1, 2), [settings]: theme(1, 3) },
+      sourceChanges: { [root]: theme(4, 1), [settings]: theme(4, 1) },
+    });
+    assert.notEqual(r.status, 0);
+    assert.equal(git(r.origin, 'rev-parse', 'main'), r.before);
+    assert.match(r.output, /Ambiguous/);
+  });
+
+  it('keeps shared Liquid and schema edits through a later main to live merge', () => {
+    const edited = 'sections/header.liquid';
+    const added = 'sections/banner.liquid';
+    const shared = 'config/settings_schema.json';
+    const sharedSchema = (version, label) =>
+      schema(version, ',\n    "stable": true,\n    "label": "' + label + '"');
+    const r = scenario({
+      source: 'live-alpha', isDefault: false,
+      base: { ...base, [shared]: sharedSchema('2.45.0', 'old'), [settings]: '1', [edited]: 'old' },
+      mainChanges: { [shared]: sharedSchema('2.46.0', 'old') },
+      sourceChanges: {
+        [settings]: '2', [edited]: 'new', [added]: 'banner',
+        [shared]: sharedSchema('2.45.1', 'new'),
+        'sections/group.json': '{}', 'stores/beta/x.json': '{}',
+      },
+    });
+    assert.equal(r.status, 0, r.output);
+    git(r.seed, 'fetch', 'origin');
+    git(r.seed, 'merge', '--ff-only', 'origin/main');
+    write(r.seed, { 'package.json': pkg('2.47.0') });
+    git(r.seed, 'commit', '-qam', 'chore: simulate subsequent release');
+    git(r.seed, 'checkout', 'live-alpha');
+    git(r.seed, 'merge', '--no-ff', '--no-edit', 'main');
+    for (const [path, value] of [[edited, 'new'], [added, 'banner'], [shared, sharedSchema('2.46.0', 'new').trim()]]) {
+      assert.equal(show(r.origin, path), value);
+      assert.equal(git(r.seed, 'show', 'HEAD:' + path), value);
+    }
+    assert.equal(show(r.origin, settings), '2');
+    assert.doesNotMatch(git(r.origin, 'ls-tree', '-r', '--name-only', 'main'), /group.json|beta/);
+  });
+
+  for (const path of ['sections/header.liquid', 'config/settings_schema.json']) {
+    it(`blocks non-default shared conflicts in ${path}`, () => {
+      const r = scenario({
+        source: 'live-alpha', isDefault: false,
+        base: { [settings]: '1', [path]: '"base"' },
+        mainChanges: { [path]: '"main"' },
+        sourceChanges: { [settings]: '2', [path]: '"live"' },
+      });
+      assert.notEqual(r.status, 0);
+      assert.equal(git(r.origin, 'rev-parse', 'main'), r.before);
+    });
+  }
 
   function liquidFailure() {
     const copies = value => ({ 'sections/a.liquid': value, 'stores/alpha/sections/b.liquid': value });
@@ -344,16 +456,31 @@ if [ "$2" = create ]; then echo "$6" > "$RUNNER_TEMP/title"; fi
     chmodSync(join(root, 'gh'), 0o755);
     const script = extractStep(workflow, 'Track backport failures');
     const sha = git(r.origin, 'rev-parse', 'live-alpha');
-    for (const [i, result] of ['failure', 'failure', 'success'].entries()) {
+    function track(i, result, outcome) {
       const run = spawnSync('bash', ['-e', '-c', script], {
         cwd: r.work, encoding: 'utf8',
         env: {
-          ...r.env, PATH: root + ':' + process.env.PATH, COMMIT: sha, RESULT: result,
+          ...r.env, PATH: root + ':' + process.env.PATH, COMMIT: sha, RESULT: result, BACKPORT_RESULT: outcome,
           GITHUB_REPOSITORY: 'example/theme', GITHUB_SERVER_URL: 'https://github.com', GITHUB_RUN_ID: String(i),
         },
       });
       assert.equal(run.status, 0, run.stderr);
     }
+    track(0, 'failure', 'failure');
+    track(1, 'failure', 'failure');
+    git(r.seed, 'checkout', 'live-alpha');
+    git(r.seed, 'merge', '--no-edit', '-Xours', 'main');
+    git(r.seed, 'push', 'origin', 'HEAD');
+    git(r.work, 'fetch', 'origin');
+    assert.equal(checkBackport(r), false);
+    track(2, 'success', 'skipped');
+    assert.doesNotMatch(readFileSync(join(root, 'calls'), 'utf8'), /issue close/);
+    git(r.seed, 'checkout', 'main');
+    git(r.seed, 'merge', '--ff-only', 'live-alpha');
+    git(r.seed, 'push', 'origin', 'HEAD');
+    git(r.work, 'fetch', 'origin');
+    assert.equal(checkBackport(r), false);
+    track(3, 'success', 'skipped');
     const calls = readFileSync(join(root, 'calls'), 'utf8');
     assert.deepEqual(calls.match(/^issue (create|edit \d+|close \d+)/gm), ['issue create', 'issue edit 42', 'issue close 42']);
     assert.ok(calls.includes('Branch: live-alpha\nCommit: ' + sha));

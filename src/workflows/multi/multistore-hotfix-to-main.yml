@@ -153,7 +153,8 @@ jobs:
             case "$f" in
               stores/"$alias"/*) continue ;;
               stores/*) ;;
-              config/*|templates/*|sections/*)
+              config/settings_schema.json) continue ;;
+              config/*.json|templates/*.json|sections/*.json)
                 if [ "$IS_DEFAULT" = true ]; then continue; fi
                 echo "Non-default store: kept main's $f." ;;
               *) continue ;;
@@ -209,11 +210,17 @@ jobs:
             exit 1
           fi
 
-          # A push can arrive before Root to Stores copies the live edit.
-          # Reconcile existing pairs once, keeping independent edits in either copy.
+          # A live push and its later Root to Stores copy can both merge cleanly.
+          # Inspect source changes, not just conflicts or the staged diff.
           if [[ "$IS_DEFAULT" == true && "$SOURCE" == live-* ]]; then
             common=$(git merge-base HEAD "$source_sha")
+            git diff --no-renames --name-only -z "$common" "$source_sha" -- '*.json' > "$scratch/changed"
             declare -A synced=()
+            ambiguous() {
+              printf '%s\n' "$root" "$store" > "$report"
+              echo "::error::Ambiguous live JSON pair: $root and $store"
+              exit 1
+            }
             while IFS= read -r -d '' f; do
               root=${f#stores/"$alias"/}
               case "$root" in
@@ -224,17 +231,38 @@ jobs:
               store="stores/$alias/$root"
               if [[ -n "${synced[$root]:-}" || ! -f "$root" || ! -f "$store" ]]; then continue; fi
               synced[$root]=1
+              if [[ -L "$root" || -L "$store" ]]; then ambiguous; fi
               if cmp -s "$root" "$store"; then continue; fi
-              other="$store"
-              if [ "$f" = "$store" ]; then other="$root"; fi
-              git show "$common:$f" > "$scratch/base" 2>/dev/null || : > "$scratch/base"
-              git merge-file -p --ours "$f" "$scratch/base" "$other" > "$scratch/result"
+
+              # A store-only edit is valid. When both changed differently, require
+              # proof that the store matched the root before a later root edit.
+              git show "$source_sha:$root" > "$scratch/live" || ambiguous
+              git show "$source_sha:$store" > "$scratch/copy" || ambiguous
+              if ! cmp -s "$scratch/live" "$scratch/copy"; then
+                if git diff --quiet "$common" "$source_sha" -- "$root"; then
+                  cp "$scratch/copy" "$scratch/live"
+                elif ! git diff --quiet "$common" "$source_sha" -- "$store"; then
+                  last=$(git log -1 --format=%H "$source_sha" -- "$store")
+                  git show "$last:$root" > "$scratch/previous" || ambiguous
+                  cmp -s "$scratch/previous" "$scratch/copy" || ambiguous
+                fi
+              fi
+
+              # Replay the same live value against each copy's own base. Combine
+              # independent main edits without favoring either copy on disagreement.
+              merge_copy() {
+                git show "$common:$1" > "$scratch/base" || ambiguous
+                git show "HEAD:$1" > "$scratch/main" || ambiguous
+                git merge-file -p --theirs "$scratch/main" "$scratch/base" "$scratch/live" > "$2" || ambiguous
+              }
+              merge_copy "$root" "$scratch/root"
+              merge_copy "$store" "$scratch/store"
+              git merge-file -p "$scratch/root" "$scratch/live" "$scratch/store" > "$scratch/result" || ambiguous
               for copy in "$root" "$store"; do
-                test ! -L "$copy"
                 cat "$scratch/result" > "$copy"
                 git --literal-pathspecs add -- "$copy"
               done
-            done < "$scratch/conflicts"
+            done < "$scratch/changed"
           fi
 
           # Check the actual blobs that would be pushed, including clean merges.
@@ -269,6 +297,7 @@ jobs:
         if: success() || failure()
         env:
           RESULT: ${{ job.status }}
+          BACKPORT_RESULT: ${{ steps.backport.outcome }}
           COMMIT: ${{ steps.backport.outputs.sha || github.event.workflow_run.head_sha || github.sha }}
         run: |
           set -eo pipefail
@@ -286,5 +315,12 @@ jobs:
               gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
             fi
           elif [ -n "$number" ]; then
-            gh issue close "$number" --repo "$GITHUB_REPOSITORY"
+            # A loop guard can skip a merge from main that retained live edits.
+            git fetch origin
+            if [[ "$BACKPORT_RESULT" == success && "$(git rev-parse "origin/$SOURCE")" == "$COMMIT" ]] ||
+               git diff --quiet origin/main "origin/$SOURCE"; then
+              gh issue close "$number" --repo "$GITHUB_REPOSITORY"
+            else
+              echo "Backport recovery unverified. Keeping issue #$number open."
+            fi
           fi
