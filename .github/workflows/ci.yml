@@ -72,7 +72,17 @@ jobs:
         run: npm ci
 
       - name: Validate commits (branch)
-        run: npx commitlint --from ${{ github.event.pull_request.base.sha }} --to HEAD
+        # Only commits this PR adds. A branch cut from main also carries main's own commits
+        # that staging does not have yet; those were already checked in their own PR.
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          commits=$(git rev-list --reverse HEAD --not "$BASE_SHA" origin/main)
+          failed=0
+          for commit in $commits; do
+            git log -1 --format=%B "$commit" | npx --no-install commitlint || { echo "::error::Commit $commit does not follow the commit message rules."; failed=1; }
+          done
+          exit "$failed"
         if: github.event_name == 'pull_request'
 
       - name: Validate PR title
