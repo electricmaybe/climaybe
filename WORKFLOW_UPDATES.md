@@ -41,6 +41,64 @@ New optional workflow `staging-theme-sync-check.yml` for repositories whose stor
 
 Covered by `tests/lib/staging-theme-sync-check.test.js`.
 
+## Release tagging and Create Release are safe to re-run (EM-4370)
+
+- `version-bump.yml` pushes the version commit and its tag with one `git push --atomic` (up to 3 attempts). If the tag is refused, main does not get the version commit either. Before, these were two pushes, so a refused tag left a version commit without a tag.
+- A re-run starts from the current tip of the branch. If this run's version commit is already on main without its tag, only the tag is added (no second bump). If the release is already complete, nothing changes. A new release never goes below a version commit made after the current release tag whose own tag is missing. Older or merged-in version commits (e.g. inherited from another theme) are ignored.
+- Each of the 3 attempts fetches and decides again, so a commit that reaches main meanwhile no longer makes every attempt fail.
+- The nightly hotfix run releases only the commit it started on. If main has moved, it makes no patch and shows a warning: a staging merge is released as a minor by Post-Merge Tag, other commits by the next hotfix run (or one started by hand).
+- If the version commit exists but its tag points to another commit, the job fails and names both commits. Before, it ended green.
+- The bump always makes a version commit, even when the files already contain the version, because a re-run uses that commit to see what was released. If the version tag already exists somewhere else, the job fails before it pushes.
+- `create-release.yml` and `version-bump.yml` fetch tags with `--force`. On a tag event, `actions/checkout@v4` replaces an annotated tag locally with the commit, and a plain `git fetch --tags` then stops with `would clobber existing tag`.
+- `create-release.yml` no longer stops without a message when no commit subject is conventional, or when every commit is filtered out as noise. "Changes since" now uses the previous tag contained in the release, never a newer one.
+- After a tagging workflow, `create-release.yml` releases the tag of exactly that run, found from the commit the run started on, not the highest tag. So a v3.2.0 completed after v3.3.0 gets its release, and v3.3.0 stays marked as latest. The archive is built from the tag, not from the tip of main.
+- No new secret or permission. A repository gets this with `climaybe update`. GitHub re-runs a workflow with the files of its original commit, so runs from before the update keep the old behaviour.
+- Covered by `tests/workflows/release-automation.test.js` (runs the real steps against throwaway git repositories).
+
+## Theme code uses tokens first; a check stops new arbitrary values (EM-4771)
+
+- **Rule:** `tailwindcss-rules.mdc` §2 now sets the order for any style value: the theme's own token class → the default Tailwind class → an arbitrary value only with `arbitrary-ok: <reason>`. `figma-design-system.mdc`, `project-overview.mdc`, `00-rule-index.mdc` and the harness `AGENTS.md` point there. The old "good" example (`w-32` for `w-[123px]`) is corrected: a close class is not the same value.
+- **New build workflow `style-values.yml`** and managed helper **`.github/climaybe/style-values.mjs`** (plain Node, no dependencies), installed, updated and removed with the build workflows. Runs on `pull_request` `opened`, `synchronize`, `reopened` only (not `ready_for_review` / `edited`), when `*.liquid`, `_scripts/**` or `_styles/**` changed.
+- Fails only when a PR raises the count of an arbitrary value in a file (added lines between merge base and head; `@apply` in `_styles/`; never `assets/`). Message: file, line, value and the matching class (own token first, then Tailwind's `canonicalizeCandidates`), or "No token or default class has this value. Check the design first. If it is right, add a reason."
+- `permissions: contents: read`, no secrets, no write token, no PR comment; `npm ci --ignore-scripts`; refs only through `env`. Not a required check.
+- Same command locally: `node .github/climaybe/style-values.mjs --base origin/staging`.
+- Covered by `tests/workflows/style-values.test.js`.
+
+## One managed preview comment for drafts and ready PRs (EM-4730)
+
+- Every same-repository PR update builds the current revision, including drafts. Becoming ready alone does not repeat the upload. The existing `skip-preview` opt-out and manual `/redeploy` remain available.
+- Optional `preview_stores` selects aliases from the base config. Missing keeps branch selection, while invalid or empty lists stop uploads. Close checks all stores.
+- Only a uniquely named unpublished theme can be reused. Its ID stays stable. A separate signed-out job checks the theme and commit using the configured storefront domains.
+- Linear reads the storefront links from the managed PR comment. Only those labels end in `preview`. Build or upload failures retain previous links and show per-store warnings. Store QA refuses stale results.
+
+Follow the [one-time theme repository steps](docs/CI_CD_REFERENCE.md#pr-preview-jobs) after release.
+
+## Compiled files: no commits on PR branches, built for every preview (EM-4430)
+
+**Cause.** `reusable-build.yml` committed `assets/style.css`, `assets/critical.css` and `assets/*.js` on every branch. After one merge, the other open PRs conflicted in these files. That commit was also a newer head commit without a preview run, so the preview stayed on the commit before the build.
+
+**Branch build.** It commits on `main`, `staging`, `develop`, `staging-*` and `live-*` only. On any other branch it is a check. After a merge the target branch has its compiled files 1 to 2 minutes later, from the build on that branch. `main-to-staging-stores.yml` also runs after the build on `main`, so `staging-<alias>` gets them too.
+
+**Preview build.** `reusable-prepare-pr-preview.yml` has a second job `build`, for PR updates and `/redeploy`. It builds the exact head commit with a read-only token, without a secret, a cache or outputs. The publish job takes only the compiled files from it, checks them, and publishes nothing when they are missing. A failed build gives a red run and a status in the preview comment.
+
+**Old runs, closed PRs and newer commits**
+
+- "Re-run failed jobs" of an old run publishes nothing: it fails with "comment /redeploy again" or, for a PR update, "re-run all jobs".
+- Right before the push the publish job checks that the PR is open and has no newer commit. It now has `pull-requests: read` for that.
+- The cleanup of a closed PR waits for a push to the same theme, and the comment of a closed PR is left as it is.
+- `/redeploy` answers with a confused reaction and a short note when the PR got a newer commit meanwhile.
+- The check for the named store secrets is skipped only when the repository clearly has one store.
+
+**No change** for repositories without the build package, without `package-lock.json` or without theme source files.
+
+**Existing repositories, once per repository**
+
+- Run `npx climaybe@latest update-workflows` and merge the result.
+- An open PR that already has compiled files from CI: take the version of the target branch once (`git checkout origin/<target> -- assets/style.css assets/critical.css` and the bundles in `assets/`) and push.
+- Own workflows that call `reusable-publish-pr-preview-store.yml` pass its new required inputs (see `pr-update.yml`).
+
+Covered by `tests/workflows/preview-build.test.js` and `pr-preview-redeploy.test.js`.
+
 ## PR previews: a prepare job, then one publish job per store (EM-4677)
 
 **Jobs.** `pr-update.yml` and `/redeploy` (`pr-preview-redeploy.yml`) now run the same three parts:
@@ -51,7 +109,7 @@ Covered by `tests/lib/staging-theme-sync-check.test.js`.
 
 **From the base branch.** The store list, `preview_links` (domains, samples) and the helper `.github/climaybe/look-here.mjs` are read from the base commit of the PR; `/redeploy` takes the helper from the default branch. If the base has no helper yet, the preview goes out without "Look here" lines and highlight. If the base has no `climaybe.config.json` yet, there is no preview and the run stays green.
 
-**Store alias.** Letters `a-z`, digits and `-` only, and it must be in `stores` of the base config. A `staging-<alias>` / `live-<alias>` branch selects that one store when `<alias>` is in the config; any other name after the dash (`staging-header-fix`) is a normal branch. `pr-close.yml` follows the same rule.
+**Store alias.** Letters `a-z`, digits and `-` only, and it must be in `stores` of the base config. A `staging-<alias>` / `live-<alias>` branch selects that one store when `<alias>` is in the config; any other name after the dash (`staging-header-fix`) is a normal branch. Close cleanup now covers all stores.
 
 **Theme copy.** Regular files from the theme folders, `.shopifyignore`, `AGENTS.md` and `DESIGN.md` (what `shopify theme push` uploads). A symbolic link in a theme folder stops the preparation; one in `stores/<alias>/` leaves out that store only, and the other stores are published. `shopify.theme.toml` is not part of the copy.
 
@@ -59,11 +117,15 @@ Covered by `tests/lib/staging-theme-sync-check.test.js`.
 
 **Secrets.** `pr-close.yml` passes the five named values of one store to the cleanup job, like the publish jobs. Tokens made at run time are masked in the line after they are made.
 
-**`/redeploy`.** The commenter needs write permission on the repository, in addition to the author association.
+**`/redeploy`.** The commenter needs write permission on the repository, in addition to the author association. It works for open PRs, one at a time per PR, and publishes one fixed commit. In a multi-store repository each store needs `SHOPIFY_STORE_URL_<ALIAS>`, plus `SHOPIFY_THEME_ACCESS_TOKEN_<ALIAS>` or the app credentials; the unscoped names are not used instead. A failure is written into the preview comment and the run fails.
+
+**Preview comment and theme.** An older run never replaces the comment of a newer one. The theme list is checked before a push, and id, name and role of the theme after it.
+
+**PR close.** The stores come from the config of the PR's base commit, so the cleanup covers the stores that were published.
 
 **Share.** `reusable-share-theme.yml` uses an artifact name of its own per call (`unique_artifact` and the output `artifact_name` of the prepare workflow), so it can be called more than once in a run.
 
-**Permissions.** Every preview and Store QA job names its own permissions. `actions: write` is gone from the preview jobs; the publish jobs have no GitHub permission at all.
+**Permissions.** Every preview and Store QA job names its own permissions. `actions: write` is gone from the preview jobs.
 
 **Store QA** (`store-qa.yml`) has four jobs: `resolve`, `qa-auto` (installs the packages and runs the tests; read-only token, no secret, no Actions cache), `report` (comments and checks) and `autofix` (the only job with `CURSOR_API_KEY`; no checkout, no npm). Check names, comments and the one-round rule are the same.
 
@@ -156,10 +218,10 @@ Covered by `tests/workflows/preview-jobs.test.js`, `look-here.test.js` and `look
 
 Covered end to end by `tests/lib/multistore-hotfix-merge.test.js`, which runs the generated step against throwaway git repos.
 
-## Cut Actions minutes: Lighthouse release gate, draft-aware previews, opt-in nightly
+## Lighthouse release gate and opt-in nightly
 
 - **Lighthouse** moved out of `build-pipeline.yml` into `build/lighthouse.yml`. Runs **only** on pull requests `staging` → `main` (not drafts), with concurrency cancel-in-progress. Previously ran on every push to `staging`.
-- **`pr-update.yml`**: adds `ready_for_review`, skips draft PRs (`github.event.pull_request.draft == false` on `filter`, so every downstream job skips), and `concurrency: pr-update-<n>` with cancel-in-progress. Policy: PRs stay draft until Bugbot / cursor-review finish; the first preview is built on *Ready for review*.
+- **`pr-update.yml`** cancels superseded runs. Drafts now use the same preview path as ready PRs.
 - **`pr-update.yml` single job**: filter, store-target resolution, credential checks and the dev-theme push for every store (e.g. euro + norway) now run sequentially in one `preview` job, each store in an isolated copy so `stores/<alias>/` overlays don't leak. Previously it was ~5 + 2N jobs, each billed at least 1 minute. Scoped secrets (`SHOPIFY_STORE_URL_<ALIAS>`, …) are read by name at runtime. A failing store does not stop the others, but it still fails the run. `comment-on-pr` is unchanged (one comment from all fragments). `pr-preview-redeploy.yml` still uses `reusable-publish-pr-preview-store.yml`.
 - **`nightly-hotfix.yml`** is now **opt-in** (`"nightly_hotfix": true` in `climaybe.config.json`). `climaybe update` removes it from repos that do not opt in.
 - **`pr-close.yml`**: the `cleanup-theme` job grants `contents: read`, `pull-requests: read`, `actions: write` (required by `reusable-cleanup-themes.yml`; without it every PR Close run was `startup_failure`).
@@ -187,7 +249,7 @@ Optional `linear-status-sync.yml` (scaffolded when `linear_workflows` is true) u
 
 ## Path filters (reduce Actions minutes)
 
-Scaffolded **build** and **preview** workflows use `dorny/paths-filter` (and `build-pipeline.yml` uses `paths-ignore`) so script/Tailwind builds, Lighthouse, and PR preview deploys skip when changes are limited to docs, tooling, or paths outside the theme. Script builds also match `assets/**/*.js`; Tailwind does not use a blanket `**/*.js` so compiled asset edits trigger `build-scripts` only. **`github-actions[bot]`** pushes with the standard `chore(assets): …` message skip the build job. On **`live-*`** branches, pushes where **`github.actor`** contains **`[bot]`** skip the whole build job so automated commits do not compile JS/CSS. **Lighthouse** runs only on the **`staging`** branch (not `staging-*`). The **climaybe** repo’s own **CI** workflow runs tests only when `src/`, `tests/`, `scripts/`, lockfile, or `ci.yml` change; **commitlint** still runs on every PR. See [docs/CI_CD_REFERENCE.md](docs/CI_CD_REFERENCE.md) for the exact globs.
+Scaffolded **build** workflows use `dorny/paths-filter` (and `build-pipeline.yml` uses `paths-ignore`) so script/Tailwind builds skip when changes are limited to docs, tooling, or paths outside the theme. Script builds also match `assets/**/*.js`; Tailwind does not use a blanket `**/*.js` so compiled asset edits trigger `build-scripts` only. **`github-actions[bot]`** pushes with the standard `chore(assets): …` message skip the build job. On **`live-*`** branches, pushes where **`github.actor`** contains **`[bot]`** skip the whole build job so automated commits do not compile JS/CSS. **Lighthouse** runs only on the **`staging`** branch (not `staging-*`). The **climaybe** repo’s own **CI** workflow runs tests only when `src/`, `tests/`, `scripts/`, lockfile, or `ci.yml` change; **commitlint** still runs on every PR. See [docs/CI_CD_REFERENCE.md](docs/CI_CD_REFERENCE.md) for the exact globs.
 
 ## Latest tag = max semver merged into HEAD (not `git describe`)
 

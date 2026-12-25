@@ -1,4 +1,3 @@
-import '../clear-git-env.js';
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert';
 import { spawnSync } from 'node:child_process';
@@ -50,10 +49,11 @@ function extractGateScript(yml) {
 const FETCH_MOCK = `
 const { readFileSync, appendFileSync } = require('node:fs');
 const scenario = JSON.parse(readFileSync(process.env.MOCK_SCENARIO, 'utf8'));
+Date.now = () => scenario.now;
 const json = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
 globalThis.fetch = async (url, init = {}) => {
   const body = typeof init.body === 'string' ? init.body : '';
-  appendFileSync(process.env.MOCK_LOG, JSON.stringify({ url: String(url), method: init.method, headers: init.headers || {}, body }) + '\\n');
+  appendFileSync(process.env.MOCK_LOG, JSON.stringify({ at: Date.now(), url: String(url), method: init.method, headers: init.headers || {}, body }) + '\\n');
   if (String(url) === 'https://api.linear.app/oauth/token') {
     return json(scenario.mintStatus || 200, scenario.mintStatus ? { error: 'invalid_client', echo: body } : { access_token: scenario.token, expires_in: 3600 });
   }
@@ -73,6 +73,9 @@ globalThis.fetch = async (url, init = {}) => {
         { id: 's-done', name: 'Done' },
       ] } },
     } } });
+  }
+  if (String(url).startsWith('https://api.github.com/') && scenario.pulls) {
+    return json(200, scenario.pulls);
   }
   throw new Error('unexpected fetch ' + url);
 };
@@ -102,11 +105,11 @@ let runCount = 0;
  * Run the sync script with the given secrets, commits and Linear state.
  * @returns {{ status: number, stdout: string, requests: object[] }}
  */
-function runSync({ env = {}, commits = 'feat: thing EM-1\n', issues = { 'EM-1': { state: 'In Review' } }, viewer = APP_VIEWER, mintStatus = 0 } = {}) {
+function runSync({ now = Date.UTC(2026, 0, 1), env = {}, commits = 'feat: thing EM-1\n', issues = { 'EM-1': { state: 'In Review' } }, viewer = APP_VIEWER, mintStatus = 0, pulls = null } = {}) {
   runCount += 1;
   const scenarioPath = join(dir, `scenario-${runCount}.json`);
   const logPath = join(dir, `requests-${runCount}.log`);
-  writeFileSync(scenarioPath, JSON.stringify({ issues, viewer, mintStatus, token: APP_TOKEN }));
+  writeFileSync(scenarioPath, JSON.stringify({ now, issues, viewer, mintStatus, token: APP_TOKEN, pulls }));
   writeFileSync(join(dir, 'commits.txt'), commits);
   writeFileSync(logPath, '');
   const res = spawnSync(process.execPath, ['--require', mockPath, scriptPath], {
@@ -195,18 +198,66 @@ describe('linear-status-sync.yml sync script', () => {
     });
   }
 
-  it('mint failure: no write, no fallback to the personal key, one warning, success', () => {
-    const { status, requests, stdout } = runSync({
-      env: { ...APP_ENV, LINEAR_API_KEY: PERSONAL_KEY },
-      mintStatus: 401,
+  it('maps the mentions flag from repository variables into the sync job', () => {
+    const sync = WORKFLOW.split('\n  sync:')[1].split('\n    steps:')[0];
+    assert.ok(sync.includes('LINEAR_OPENBOT_MENTIONS: ${{ vars.LINEAR_OPENBOT_MENTIONS }}'));
+  });
+
+  for (const [flag, scope] of [
+    [undefined, 'read,write'],
+    ['', 'read,write'],
+    ['0', 'read,write'],
+    ['1', 'read,write,app:mentionable'],
+  ]) {
+    const env = { ...APP_ENV, LINEAR_API_KEY: PERSONAL_KEY };
+    if (flag !== undefined) env.LINEAR_OPENBOT_MENTIONS = flag;
+
+    it(`mentions=${JSON.stringify(flag)} requests exactly ${scope} in each fresh job`, () => {
+      const start = Date.UTC(2026, 0, 1);
+      for (const now of [start, start + 3_601_000]) {
+        const { status, requests, stdout } = runSync({ env, now });
+        assert.strictEqual(status, 0);
+        const [mint, ...graphql] = requests;
+        assert.strictEqual(mint.at, now);
+        assert.strictEqual(mint.url, 'https://api.linear.app/oauth/token');
+        assert.deepStrictEqual(new URLSearchParams(mint.body).getAll('scope'), [scope]);
+        assert.strictEqual(updates(graphql).length, 1);
+        for (const r of graphql) assert.strictEqual(r.headers.Authorization, `Bearer ${APP_TOKEN}`);
+        const mask = `::add-mask::${APP_TOKEN}`;
+        assert.ok(stdout.includes(mask));
+        const visible = stdout.replace(mask, '');
+        for (const secret of [CLIENT_ID, CLIENT_SECRET, PERSONAL_KEY, APP_TOKEN]) {
+          assert.ok(!visible.includes(secret));
+        }
+      }
     });
-    assert.strictEqual(status, 0);
-    assert.strictEqual(requests.length, 1, 'only the mint request');
-    assert.strictEqual(requests[0].url, 'https://api.linear.app/oauth/token');
-    const w = warnings(stdout);
-    assert.strictEqual(w.length, 1);
-    assert.match(w[0], /HTTP 401/);
-    assert.ok(!stdout.includes(CLIENT_SECRET), 'response body (which echoes the secret) is not logged');
+
+    it(`denied mint with mentions=${JSON.stringify(flag)} never retries or switches identity`, () => {
+      const { status, requests, stdout } = runSync({ env, mintStatus: 401 });
+      assert.strictEqual(status, 0);
+      assert.strictEqual(requests.length, 1);
+      assert.strictEqual(requests[0].url, 'https://api.linear.app/oauth/token');
+      assert.deepStrictEqual(new URLSearchParams(requests[0].body).getAll('scope'), [scope]);
+      assert.strictEqual(warnings(stdout).length, 1);
+      assert.match(warnings(stdout)[0], /HTTP 401/);
+      assert.ok(!stdout.includes(CLIENT_SECRET));
+      assert.ok(!stdout.includes(PERSONAL_KEY));
+    });
+  }
+
+  it('rejects malformed mentions settings before any HTTP request without echoing them', () => {
+    for (const flag of ['true', '2', ' 1', '0 ', 'read,write,admin']) {
+      const { status, requests, stdout } = runSync({
+        env: {
+          ...APP_ENV, LINEAR_API_KEY: PERSONAL_KEY, LINEAR_OPENBOT_MENTIONS: flag,
+          GH_TOKEN: 'gh-test-token', GITHUB_REPOSITORY: 'owner/repo',
+        },
+      });
+      assert.strictEqual(status, 0);
+      assert.deepStrictEqual(requests, []);
+      assert.match(stdout, /Invalid LINEAR_OPENBOT_MENTIONS/);
+      assert.strictEqual(stdout.trim(), '::warning title=Linear status sync::Invalid LINEAR_OPENBOT_MENTIONS. Expected 0, 1 or unset. Skipping Linear sync.');
+    }
   });
 
   for (const [label, viewer] of [
@@ -260,6 +311,40 @@ describe('linear-status-sync.yml sync script', () => {
   it('keeps never-backward: Done is not moved back to staging', () => {
     const { requests } = runSync({ env: APP_ENV, issues: { 'EM-1': { state: 'Done' } } });
     assert.strictEqual(updates(requests).length, 0);
+  });
+});
+
+describe('linear-status-sync.yml PR titles of the pushed commit', () => {
+  const GH_ENV = { ...APP_ENV, GH_TOKEN: 'gh-test-token', GITHUB_REPOSITORY: 'owner/repo' };
+  const OPEN_PR = { number: 1, title: 'feat: still open EM-1', state: 'open', merged_at: null };
+  const MERGED_PR = { number: 2, title: 'feat: merged EM-2', state: 'closed', merged_at: '2026-12-13T10:00:00Z' };
+  const ISSUES = { 'EM-1': { state: 'Todo' }, 'EM-2': { state: 'Todo' } };
+  const moved = (requests) => updates(requests).map((r) => JSON.parse(r.body).variables.id);
+
+  function runWithPulls(pulls) {
+    const res = runSync({ env: GH_ENV, commits: 'chore: no issue id here\n', issues: ISSUES, pulls });
+    const gh = res.requests.filter((r) => r.url.startsWith('https://api.github.com/'));
+    assert.deepStrictEqual(gh.map((r) => r.url), ['https://api.github.com/repos/owner/repo/commits/abc123/pulls']);
+    assert.strictEqual(res.status, 0);
+    return res;
+  }
+
+  it('an open PR on the commit gives no issue id', () => {
+    const { requests, stdout } = runWithPulls([OPEN_PR]);
+    assert.deepStrictEqual(moved(requests), []);
+    assert.ok(!requests.some((r) => r.url === 'https://api.linear.app/graphql'), 'Linear is not contacted');
+    assert.match(stdout, /No Linear issue IDs found/);
+  });
+
+  it('a merged PR on the commit gives its issue id', () => {
+    const { requests } = runWithPulls([MERGED_PR]);
+    assert.deepStrictEqual(moved(requests), ['uuid-EM-2']);
+  });
+
+  it('open and merged PR together: only the merged one counts', () => {
+    const { requests } = runWithPulls([OPEN_PR, MERGED_PR]);
+    assert.deepStrictEqual(moved(requests), ['uuid-EM-2']);
+    assert.ok(!requests.some((r) => r.body.includes('"EM-1"')), 'the open PR issue is never looked up');
   });
 });
 

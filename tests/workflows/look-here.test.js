@@ -619,7 +619,7 @@ describe('look-here: workflow files', () => {
   it('reusable-comment-on-pr.yml renders the block without a checkout', () => {
     const yml = readFileSync(join(PREVIEW_DIR, 'reusable-comment-on-pr.yml'), 'utf8');
     assert.ok(!/actions\/checkout/.test(yml));
-    assert.ok(yml.indexOf('renderLookHere(byAlias)') < yml.indexOf("'### Preview links (per store)');"));
+    assert.match(yml, /renderLookHere\(current\)[\s\S]*### Preview links/);
   });
 
   it('scaffold installs the helper with the preview workflows and removes it without them', () => {

@@ -1,6 +1,6 @@
 # climaybe — PR Update (Optional Preview Package)
 # Pushes a Shopify unpublished theme named climaybe-pr-<n>[-<alias>] on PR update (one per
-# PR and store, updated in place), and posts preview / editor preview links back to the PR.
+# PR and store, updated in place), and posts storefront and editor links back to the PR.
 # Unpublished themes show in Online Store → Themes and count against the store's theme limit;
 # pr-close.yml deletes them.
 #
@@ -16,12 +16,10 @@ name: PR Update
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
     branches: [main, staging, develop, 'staging-*', 'live-*']
 
-# Draft PRs never build previews (PRs stay draft until Bugbot / cursor-review finish;
-# `ready_for_review` then triggers the first preview). A newer push to the same PR
-# cancels the in-flight preview run.
+# Drafts follow the same build path. Becoming ready alone never republishes.
 concurrency:
   group: pr-update-${{ github.event.pull_request.number }}
   cancel-in-progress: true
@@ -31,9 +29,9 @@ permissions: {}
 jobs:
   prepare:
     # Filter, stores, theme copies: one job for all stores, without any store secret.
-    # Skip drafts entirely; ignore unrelated label churn.
+    # Ignore forks and unrelated label churn.
     if: >
-      github.event.pull_request.draft == false && (
+      github.event.pull_request.head.repo.full_name == github.repository && (
       (github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
       github.event.label.name == 'skip-preview')
     permissions:
@@ -48,20 +46,30 @@ jobs:
       base_ref: ${{ github.event.pull_request.base.ref }}
       config_sha: ${{ github.event.pull_request.base.sha }}
       helper_sha: ${{ github.event.pull_request.base.sha }}
-      check_changes: 'true'
+      check_changes: true
 
   publish:
     needs: [prepare]
     if: needs.prepare.outputs.theme == 'true'
+    # Same group in pr-preview-redeploy.yml and pr-close.yml: one job at a time for the theme of this
+    # PR and store.
+    concurrency:
+      group: pr-preview-theme-${{ github.event.pull_request.number }}-${{ matrix.alias }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJson(needs.prepare.outputs.preview_targets_json) }}
-    permissions: {}
+    permissions:
+      pull-requests: read
     uses: ./.github/workflows/reusable-publish-pr-preview-store.yml
     with:
       pr_number: ${{ format('{0}', github.event.pull_request.number) }}
       store_alias: ${{ matrix.alias }}
+      theme_build: ${{ needs.prepare.outputs.theme_build }}
+      head_sha: ${{ github.event.pull_request.head.sha }}
+      checked_attempt: ${{ needs.prepare.outputs.attempt }}
+      how_to_repeat: re-run all jobs
     # One job per store. The lookup by name happens here, so that job receives the values of its
     # own store and no other secret. SHOPIFY_*_<ALIAS> first, then the unscoped name.
     secrets:
@@ -73,13 +81,20 @@ jobs:
 
   comment-on-pr:
     needs: [prepare, publish]
-    # Also when one store failed: the comment lists the stores that were published.
-    if: always() && needs.prepare.outputs.theme == 'true' && needs.publish.outputs.theme_id != ''
+    # Also when one store failed: the comment lists the stores that were published. After a failed
+    # prepare or build job there is no new preview at all, and the comment says so.
+    if: >-
+      !cancelled() && (needs.prepare.result == 'failure' || needs.prepare.result == 'cancelled'
+      || needs.prepare.outputs.theme == 'true' && needs.publish.outputs.superseded != 'true')
     permissions:
       pull-requests: write
     uses: ./.github/workflows/reusable-comment-on-pr.yml
     with:
-      theme_id: ${{ needs.publish.outputs.theme_id }}
       pr_number: ${{ format('{0}', github.event.pull_request.number) }}
       store_alias: ${{ needs.prepare.outputs.store_alias }}
-      use_preview_fragments: 'true'
+      use_preview_fragments: ${{ needs.prepare.outputs.attempt == github.run_attempt && needs.publish.result != 'skipped' }}
+      preview_sites: ${{ needs.prepare.outputs.preview_sites }}
+      failure_reason: >-
+        ${{ needs.prepare.result != 'success' && needs.prepare.outputs.prepared == 'true' && 'The theme build failed (npm ci or climaybe build). Nothing was published.'
+        || needs.prepare.result != 'success' && 'The theme copy could not be prepared or built. Nothing was published.'
+        || '' }}

@@ -213,6 +213,20 @@ describe('store QA config + autofix helpers', () => {
     assert.equal(pickPreviewUrlFromComment(body, { headSha: 'nope' }), null);
   });
 
+  it('never selects a stale hidden URL by matching a failed SHA in the comment', () => {
+    const headSha = 'a'.repeat(40);
+    const previous = 'b'.repeat(40);
+    const link = 'https://store.example/?preview_theme_id=42';
+    const body = `<!-- climaybe-preview-sha:${previous} -->
+<!-- climaybe-preview-url: ${link} -->
+Failed commit: ${headSha}
+- [store-a preview](${link})`;
+    assert.equal(pickPreviewUrlFromComment(body, { headSha }), null);
+    assert.equal(pickPreviewUrlFromComment(body, { headSha, storeAlias: 'store-a' }), null);
+    assert.equal(pickPreviewUrlFromComment(body, { headSha: previous, storeAlias: 'store-b' }), null);
+    assert.equal(pickPreviewUrlFromComment(body.replace(previous, headSha), { headSha }), link);
+  });
+
   it('resolves store alias from live/staging branch', () => {
     assert.equal(
       resolveQaStoreAlias({ stores: [{ alias: 'euro' }, { alias: 'norway' }] }, { baseBranch: 'live-norway' }),

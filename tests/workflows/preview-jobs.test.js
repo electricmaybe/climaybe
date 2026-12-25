@@ -151,7 +151,7 @@ function publish(ctx, alias, { themes = [], keys: given, curl } = {}) {
   mkdirSync(job.workspace);
   mkdirSync(job.runnerTemp);
   cpSync(join(ctx.dir, 'artifact'), join(job.runnerTemp, 'preview-in'), { recursive: true });
-  const unpack = runStep(stepOf(PUBLISH, 'Unpack the theme copy'), job, { STORE_ALIAS: alias });
+  const unpack = runStep(stepOf(PUBLISH, 'Unpack the theme copy'), job, { STORE_ALIAS: alias, THEME_BUILD: 'false' });
   if (unpack.status !== 0) return { ok: false, log: unpack.log };
   const bin = join(dir, 'bin');
   mkdirSync(bin);
@@ -232,7 +232,7 @@ describe('preview jobs: normal previews', () => {
     const body = c.created[0];
     assert.match(body, /\*\*Look here \(store-a\)\*\*/);
     assert.match(body, /https:\/\/store-a\.example\.com\/products\/sample\?preview_theme_id=4242#climaybe-look/);
-    assert.ok(body.includes('- [store-a preview](https://store-a.myshopify.com?preview_theme_id=4242) · [store-a editor preview](https://store-a.myshopify.com/admin/themes/4242/editor)'));
+    assert.ok(body.includes('- [store-a preview](https://store-a.myshopify.com?preview_theme_id=4242) · [open in theme editor](https://store-a.myshopify.com/admin/themes/4242/editor)'));
   });
 
   it('an existing theme with the same name is updated in place', () => {
@@ -259,6 +259,19 @@ describe('preview jobs: normal previews', () => {
     const c = await comment([a.fragment, b.fragment], [{ id: 1, ...bot }, { id: 2, ...bot }]);
     assert.deepStrictEqual([c.created.length, c.updated.map((u) => u[0]), c.deleted], [0, [2], [1]], 'one comment, updated');
     assert.ok(c.updated[0][1].includes('[store-a preview]') && c.updated[0][1].includes('[store-b preview]'));
+  });
+
+  it('uses only preview_stores from the base, rejecting empty and unknown selections before publish', () => {
+    const run = preview_stores => prepare(setup({
+      base: base(json({ ...JSON.parse(CONFIG('store-a', 'store-b')), preview_stores })),
+      pr: { 'climaybe.config.json': CONFIG('store-b') },
+    }));
+    assert.deepEqual(run(['store-a']).targets.map(t => t.alias), ['store-a']);
+    for (const value of [[], ['missing'], 'store-a']) {
+      const result = run(value);
+      assert.equal(result.ok, false);
+      assert.match(result.log, /preview_stores/);
+    }
   });
 
   it('staging-<alias> and live-<alias> branches preview that store only', () => {
@@ -551,14 +564,15 @@ describe('preview jobs: generated workflows', () => {
     it(`${mode}: every preview and QA job names its permissions, at most what it needs`, () => {
       const max = {
         'pr-update.yml / prepare': { contents: 'read', 'pull-requests': 'read' },
-        'pr-update.yml / publish': {},
+        'pr-update.yml / publish': { 'pull-requests': 'read' },
         'pr-update.yml / comment-on-pr': { 'pull-requests': 'write' },
         'pr-preview-redeploy.yml / gate': { 'pull-requests': 'write' },
         'pr-preview-redeploy.yml / prepare': { contents: 'read', 'pull-requests': 'read' },
-        'pr-preview-redeploy.yml / publish': {},
+        'pr-preview-redeploy.yml / publish': { 'pull-requests': 'read' },
         'pr-preview-redeploy.yml / comment-on-pr': { 'pull-requests': 'write' },
         'pr-preview-redeploy.yml / acknowledge': { 'pull-requests': 'write' },
-        'reusable-publish-pr-preview-store.yml / publish': {},
+        'reusable-prepare-pr-preview.yml / build': { contents: 'read' },
+        'reusable-publish-pr-preview-store.yml / publish': { 'pull-requests': 'read' },
         'reusable-comment-on-pr.yml / comment': { 'pull-requests': 'write' },
         'reusable-share-theme.yml / prepare': { contents: 'read' },
         'reusable-share-theme.yml / share': {},
@@ -593,6 +607,37 @@ describe('preview jobs: generated workflows', () => {
         if (job.secrets && job.secrets !== 'inherit') assert.deepStrictEqual(Object.keys(job.secrets).sort(), Object.keys(call.secrets || {}).sort(), `${f} / ${id}`);
       }
     }
+  });
+
+  it('every output that a job reads from another one is there at each level', () => {
+    const all = generated('multi');
+    const seen = new Set();
+    for (const f of PREVIEW_AND_QA.concat('pr-close.yml')) {
+      for (const [id, job] of Object.entries(all[f].jobs)) {
+        for (const [, dep, key] of json(job).matchAll(/needs\.([\w-]+)\.outputs\.(\w+)/g)) {
+          const at = `${f} / ${id}: needs.${dep}.outputs.${key}`;
+          let wf = all[f];
+          let source = dep;
+          let name = key;
+          assert.ok([job.needs].flat().includes(dep), at);
+          while (wf.jobs[source].uses) {
+            wf = all[wf.jobs[source].uses.split('/').pop()];
+            const out = (wf.on || wf[true]).workflow_call.outputs?.[name];
+            assert.ok(out, `${at}: no workflow output`);
+            [, source, name] = /jobs\.([\w-]+)\.outputs\.(\w+)/.exec(out.value);
+          }
+          const value = wf.jobs[source].outputs?.[name];
+          assert.ok(value, `${at}: no job output`);
+          for (const [, stepId, out] of value.matchAll(/steps\.([\w-]+)\.outputs\.(\w+)/g)) {
+            const s = wf.jobs[source].steps.find((x) => x.id === stepId);
+            assert.ok(s, `${at}: no step ${stepId}`);
+            assert.ok(new RegExp(`\\b${out}=|setOutput\\('${out}'`).test(`${s.run || ''}${s.with?.script || ''}`), `${at}: step ${stepId} does not set ${out}`);
+          }
+          seen.add(`${f}:${dep}.${key}`);
+        }
+      }
+    }
+    for (const want of ['pr-preview-redeploy.yml:prepare.multi_store', 'pr-preview-redeploy.yml:comment-on-pr.superseded', 'pr-preview-redeploy.yml:publish.superseded', 'pr-preview-redeploy.yml:check-store.attempt', 'pr-update.yml:prepare.attempt']) assert.ok(seen.has(want), want);
   });
 
   it('the helper steps have a short time limit', () => {
@@ -730,11 +775,11 @@ describe('PR close', () => {
     return { ...r, aliases: list?.map((t) => t.alias) };
   };
 
-  it('cleans the same stores that prepare publishes to', () => {
+  it('cleans every store regardless of branch or preview_stores', () => {
     for (const config of [CONFIG('store-a'), CONFIG('store-a', 'store-b')]) {
       for (const headRef of ['feature', 'staging-store-a', 'live-store-a', 'staging-header-fix', 'live-chat', "staging-'+x+'", 'staging-constructor']) {
-        const p = prepare(setup({ base: base(config), pr: {}, headRef }));
-        assert.deepStrictEqual(resolve(config, headRef).aliases, p.targets.map((t) => t.alias), headRef);
+        const cfg = JSON.parse(config);
+        assert.deepStrictEqual(resolve(json({ ...cfg, preview_stores: ['store-a'] }), headRef).aliases, Object.keys(cfg.stores), headRef);
       }
     }
   });
@@ -834,7 +879,7 @@ describe('artifact name of the theme copies', () => {
   };
 
   it('share asks for a name of its own; every call gets another one', () => {
-    assert.strictEqual(share.prepare.with.unique_artifact, 'true');
+    assert.strictEqual(share.prepare.with.unique_artifact, true);
     const names = [nameFor('true'), nameFor('true')];
     for (const n of names) assert.match(n, /^preview-themes-[0-9a-f-]{36}$/);
     assert.notStrictEqual(names[0], names[1]);

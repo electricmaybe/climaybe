@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import pc from 'picocolors';
 import { HARNESS_MIN_NODE } from './harness.js';
 
@@ -21,36 +22,130 @@ export function parseNodeVersion(version = process.versions.node) {
 }
 
 /**
+ * Path of a Theme Check offense, relative to the theme folder with forward slashes.
+ * Accepts `file://` URIs and absolute paths. A path outside the theme folder (or a
+ * relative path) is kept as it is, apart from using forward slashes.
+ * @param {unknown} file
+ * @param {string} [cwd] - theme folder
+ * @returns {string}
+ */
+export function themeRelativePath(file, cwd = process.cwd()) {
+  let path = String(file ?? '').trim();
+  if (!path) return '';
+  if (path.startsWith('file://')) {
+    try {
+      path = fileURLToPath(path);
+    } catch {
+      path = path.replace(/^file:\/\//, '');
+    }
+  }
+  if (isAbsolute(path)) {
+    const rel = relative(cwd, path);
+    if (rel && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
+      path = rel;
+    }
+  }
+  return path.replace(/\\/g, '/');
+}
+
+function rawOffensePath(o) {
+  return o.filePath ?? o.file_path ?? o.path ?? o.Path ?? o.uri ?? o.Uri ?? '';
+}
+
+function rawOffenseRow(o) {
+  return o.start_row ?? o.startRow ?? o.line ?? o.Line ?? null;
+}
+
+function rawOffenseCol(o) {
+  return o.start_col ?? o.start_column ?? o.startCol ?? o.startColumn ?? o.column ?? o.Column ?? null;
+}
+
+/**
  * Stable fingerprint for a Theme Check offense.
  * @param {object} offense
+ * @param {{ cwd?: string }} [options] - theme folder used to relativize absolute paths
  */
-export function offenseKey(offense) {
+export function offenseKey(offense, { cwd = process.cwd() } = {}) {
   const check = String(offense.check || offense.Check || '');
   const severity = String(offense.severity || offense.Severity || '').toLowerCase();
   const message = String(offense.message || offense.Message || '');
-  let path = String(offense.path || offense.Path || offense.uri || offense.Uri || '');
-  path = path.replace(/^file:\/\//, '');
-  // Drop absolute prefix noise; keep trailing theme-relative segment when possible.
-  const row = offense.start_row ?? offense.startRow ?? offense.line ?? offense.Line ?? '';
-  const col = offense.start_col ?? offense.startCol ?? offense.column ?? offense.Column ?? '';
+  const path = themeRelativePath(rawOffensePath(offense), cwd);
+  const row = rawOffenseRow(offense) ?? '';
+  const col = rawOffenseCol(offense) ?? '';
   return [check, severity, path, String(row), String(col), message].join('\u0001');
+}
+
+/**
+ * Shopify CLI 4.x `--output json` prints one entry per file:
+ * `{ path, offenses: [...], errorCount, warningCount, infoCount }`.
+ * @param {unknown} item
+ */
+function isPerFileEntry(item) {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+  const o = /** @type {Record<string, unknown>} */ (item);
+  return Array.isArray(o.offenses) && o.check == null && o.severity == null;
+}
+
+/**
+ * Flatten per-file entries into plain offenses (each with its file's path).
+ * Also sums per-file `errorCount` when every entry has one.
+ * @param {unknown[]} list
+ * @returns {{ offenses: object[], errorCount: number | undefined }}
+ */
+function flattenOffenseList(list) {
+  const offenses = [];
+  let errorCount = 0;
+  let countsComplete = list.length > 0;
+  for (const item of list) {
+    if (isPerFileEntry(item)) {
+      const entry = /** @type {Record<string, any>} */ (item);
+      for (const offense of entry.offenses) {
+        if (offense && typeof offense === 'object' && rawOffensePath(offense) === '') {
+          offenses.push({ ...offense, path: entry.path ?? '' });
+        } else {
+          offenses.push(offense);
+        }
+      }
+      if (typeof entry.errorCount === 'number') errorCount += entry.errorCount;
+      else countsComplete = false;
+    } else {
+      offenses.push(item);
+      countsComplete = false;
+    }
+  }
+  return { offenses, errorCount: countsComplete ? errorCount : undefined };
 }
 
 /**
  * Extract a recognized Theme Check offense list from parsed JSON.
  * Rejects unknown object shapes so we never treat garbage as "0 errors".
+ *
+ * Known shapes:
+ * - Shopify CLI 5.x: `{ valid, issues: [{ filePath, check, severity, startRow, startColumn, message }], errorCount, ... }`
+ * - Shopify CLI 4.x: `[{ path, offenses: [{ check, severity, start_row, start_column, message }], errorCount, ... }]`
+ * - A plain offense array, or `Offenses` / `offenses` / `results` / `Errors` wrappers.
+ *
+ * `errorCount` is the error total the CLI reported, when it reported one.
  * @param {unknown} raw
- * @returns {{ recognized: true, offenses: object[] } | { recognized: false }}
+ * @returns {{ recognized: true, offenses: object[], errorCount?: number } | { recognized: false }}
  */
 export function extractThemeCheckOffenses(raw) {
+  /** @param {unknown[]} list @param {unknown} [topCount] */
+  const fromList = (list, topCount) => {
+    const flat = flattenOffenseList(list);
+    const errorCount = typeof topCount === 'number' ? topCount : flat.errorCount;
+    return errorCount === undefined
+      ? { recognized: /** @type {const} */ (true), offenses: flat.offenses }
+      : { recognized: /** @type {const} */ (true), offenses: flat.offenses, errorCount };
+  };
   if (Array.isArray(raw)) {
-    return { recognized: true, offenses: raw };
+    return fromList(raw);
   }
   if (raw && typeof raw === 'object') {
     const obj = /** @type {Record<string, unknown>} */ (raw);
-    for (const key of ['Offenses', 'offenses', 'results', 'Errors']) {
+    for (const key of ['issues', 'Offenses', 'offenses', 'results', 'Errors']) {
       if (Array.isArray(obj[key])) {
-        return { recognized: true, offenses: /** @type {object[]} */ (obj[key]) };
+        return fromList(/** @type {unknown[]} */ (obj[key]), obj.errorCount);
       }
     }
   }
@@ -61,10 +156,12 @@ export function extractThemeCheckOffenses(raw) {
  * Normalize a recognized offense list into a sorted list of error-level offenses.
  * Prefer `extractThemeCheckOffenses` first when parsing CLI output; this helper also
  * accepts a bare offense array (e.g. baseline `errors`) or a recognized wrapper object.
+ * Paths are stored relative to the theme folder (`cwd`) with forward slashes.
  * @param {unknown} raw
+ * @param {{ cwd?: string }} [options]
  * @returns {object[]}
  */
-export function normalizeThemeCheckErrors(raw) {
+export function normalizeThemeCheckErrors(raw, { cwd = process.cwd() } = {}) {
   const extracted = extractThemeCheckOffenses(raw);
   const offenses = extracted.recognized ? extracted.offenses : [];
 
@@ -78,10 +175,9 @@ export function normalizeThemeCheckErrors(raw) {
     const check = String(o.check || o.Check || '');
     const severity = String(o.severity || o.Severity || 'error').toLowerCase() || 'error';
     const message = String(o.message || o.Message || '');
-    let path = String(o.path || o.Path || o.uri || o.Uri || '');
-    path = path.replace(/^file:\/\//, '');
-    const start_row = o.start_row ?? o.startRow ?? o.line ?? o.Line ?? null;
-    const start_col = o.start_col ?? o.startCol ?? o.column ?? o.Column ?? null;
+    const path = themeRelativePath(rawOffensePath(o), cwd);
+    const start_row = rawOffenseRow(o);
+    const start_col = rawOffenseCol(o);
     return {
       check,
       severity,
@@ -92,7 +188,7 @@ export function normalizeThemeCheckErrors(raw) {
     };
   });
 
-  normalized.sort((a, b) => offenseKey(a).localeCompare(offenseKey(b)));
+  normalized.sort((a, b) => offenseKey(a, { cwd }).localeCompare(offenseKey(b, { cwd })));
   return normalized;
 }
 
@@ -106,18 +202,19 @@ export function readBaseline(cwd = process.cwd()) {
   try {
     const raw = JSON.parse(readFileSync(path, 'utf-8'));
     const list = Array.isArray(raw) ? raw : raw?.errors;
-    return { errors: normalizeThemeCheckErrors(list || []), missing: false };
+    return { errors: normalizeThemeCheckErrors(list || [], { cwd }), missing: false };
   } catch (err) {
     throw new Error(`Failed to parse ${THEME_CHECK_BASELINE_PATH}: ${err.message}`);
   }
 }
 
 /**
- * Deterministic baseline document.
+ * Deterministic baseline document (paths relative to the theme folder).
  * @param {object[]} errors
+ * @param {{ cwd?: string }} [options]
  */
-export function formatBaseline(errors) {
-  const sorted = normalizeThemeCheckErrors(errors);
+export function formatBaseline(errors, { cwd = process.cwd() } = {}) {
+  const sorted = normalizeThemeCheckErrors(errors, { cwd });
   return `${JSON.stringify({ version: 1, errors: sorted }, null, 2)}\n`;
 }
 
@@ -126,16 +223,16 @@ export function formatBaseline(errors) {
  * @param {object[]} baseline
  * @returns {object[]}
  */
-export function findNewErrors(current, baseline) {
-  const known = new Set(baseline.map((e) => offenseKey(e)));
-  return current.filter((e) => !known.has(offenseKey(e)));
+export function findNewErrors(current, baseline, { cwd = process.cwd() } = {}) {
+  const known = new Set(baseline.map((e) => offenseKey(e, { cwd })));
+  return current.filter((e) => !known.has(offenseKey(e, { cwd })));
 }
 
 /**
  * @param {unknown} parsed
  * @param {{ stdout: string, stderr: string, status: number|null|undefined }} meta
  */
-function successFromParsed(parsed, meta) {
+function successFromParsed(parsed, meta, cwd) {
   const extracted = extractThemeCheckOffenses(parsed);
   if (!extracted.recognized) {
     return {
@@ -149,9 +246,24 @@ function successFromParsed(parsed, meta) {
       status: meta.status ?? null,
     };
   }
+  const errors = normalizeThemeCheckErrors(extracted.offenses, { cwd });
+  if (typeof extracted.errorCount === 'number' && extracted.errorCount !== errors.length) {
+    return {
+      ok: false,
+      errors: [],
+      stdout: meta.stdout,
+      stderr: `Theme Check reported errorCount ${extracted.errorCount}, but ${errors.length} error(s) were read from its JSON.`,
+      missingCli: false,
+      emptyOutput: false,
+      errorCountMismatch: true,
+      reportedErrorCount: extracted.errorCount,
+      readErrorCount: errors.length,
+      status: meta.status ?? null,
+    };
+  }
   return {
     ok: true,
-    errors: normalizeThemeCheckErrors(extracted.offenses),
+    errors,
     stdout: meta.stdout,
     stderr: meta.stderr,
     missingCli: false,
@@ -173,7 +285,7 @@ function successFromParsed(parsed, meta) {
  * @param {object} [options]
  * @param {string} [options.cwd]
  * @param {(args: string[], opts: {cwd: string}) => {status: number|null, stdout: string, stderr: string, error?: NodeJS.ErrnoException}} [options.runner]
- * @returns {{ ok: boolean, errors: object[], stdout: string, stderr: string, missingCli: boolean, emptyOutput?: boolean, parseError?: boolean, unrecognizedShape?: boolean, executionError?: boolean, status?: number|null }}
+ * @returns {{ ok: boolean, errors: object[], stdout: string, stderr: string, missingCli: boolean, emptyOutput?: boolean, parseError?: boolean, unrecognizedShape?: boolean, errorCountMismatch?: boolean, reportedErrorCount?: number, readErrorCount?: number, executionError?: boolean, status?: number|null }}
  */
 export function runThemeCheckJson({ cwd = process.cwd(), runner = defaultThemeCheckRunner } = {}) {
   const args = ['theme', 'check', '--fail-level', 'error', '--output', 'json'];
@@ -236,14 +348,14 @@ export function runThemeCheckJson({ cwd = process.cwd(), runner = defaultThemeCh
 
   try {
     const parsed = JSON.parse(trimmed);
-    return successFromParsed(parsed, { stdout, stderr, status });
+    return successFromParsed(parsed, { stdout, stderr, status }, cwd);
   } catch {
     // Some CLI versions wrap JSON among log lines — try last JSON object/array.
     const match = trimmed.match(/(\{[\s\S]*\}|\[[\s\S]*\])\s*$/);
     if (match) {
       try {
         const parsed = JSON.parse(match[1]);
-        return successFromParsed(parsed, { stdout, stderr, status });
+        return successFromParsed(parsed, { stdout, stderr, status }, cwd);
       } catch {
         // fall through
       }
@@ -350,10 +462,19 @@ export function runThemeCheckGate({
     say(
       quiet
         ? 'theme check: FAILED (unrecognized Theme Check JSON shape)'
-        : '  Theme Check JSON was not a recognized offense payload (expected Offenses/offenses/results/Errors or an array).',
+        : '  Theme Check JSON was not a recognized offense payload (expected issues/Offenses/offenses/results/Errors or an array).',
       quiet ? null : pc.red
     );
     if (!quiet && check.stderr) console.log(pc.dim(check.stderr));
+    return 1;
+  }
+  if (check.errorCountMismatch) {
+    say(
+      quiet
+        ? `theme check: FAILED (Theme Check reported ${check.reportedErrorCount} errors, read ${check.readErrorCount})`
+        : `  Theme Check reported errorCount ${check.reportedErrorCount}, but ${check.readErrorCount} error(s) were read from its JSON. The output format may have changed; not trusting it.`,
+      quiet ? null : pc.red
+    );
     return 1;
   }
   if (check.executionError || !check.ok) {
@@ -369,7 +490,7 @@ export function runThemeCheckGate({
 
   // Only write a baseline after a recognized successful parse — never on failure.
   if (writeBaseline) {
-    const body = formatBaseline(check.errors);
+    const body = formatBaseline(check.errors, { cwd });
     const outPath = join(cwd, THEME_CHECK_BASELINE_PATH);
     mkdirSync(dirname(outPath), { recursive: true });
     writeFileSync(outPath, body, 'utf-8');
@@ -410,7 +531,7 @@ export function runThemeCheckGate({
     return 1;
   }
 
-  const neu = findNewErrors(check.errors, baseline.errors);
+  const neu = findNewErrors(check.errors, baseline.errors, { cwd });
   if (neu.length === 0) {
     say(
       quiet
