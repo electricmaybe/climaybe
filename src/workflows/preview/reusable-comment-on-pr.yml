@@ -182,6 +182,8 @@ jobs:
     if: "!cancelled()"
     runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     permissions:
+      # Only to read the newest commits of the PR.
+      contents: read
       pull-requests: write
     outputs:
       superseded: ${{ steps.head.outputs.superseded == 'true' || steps.comment.outputs.superseded == 'true' }}
@@ -207,21 +209,23 @@ jobs:
             if (!process.env.HEAD_SHA) return;
             // newest-head:start
             // The same text is in pr-preview-redeploy.yml, reusable-publish-pr-preview-store.yml and
-            // reusable-comment-on-pr.yml. True when the PR is open and sha is its newest commit. On a PR
-            // from a long-lived branch the build adds commits with compiled files only. No PR run follows
-            // them and the preview has these files already, so they do not count as newer.
+            // reusable-comment-on-pr.yml. True when the PR is open and sha is its newest commit. The build
+            // adds commits with compiled files only to long-lived branches and to PRs into main. No PR run
+            // follows them and the preview has these files already, so they do not count as newer. Read
+            // from the head down: the commit list of a PR ends at 250 commits.
             const isNewest = async (pr, sha) => {
               if (pr.state !== 'open') return false;
-              if (pr.head.sha === sha) return true;
-              const commits = await github.paginate(github.rest.pulls.listCommits, {
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                pull_number: pr.number,
-                per_page: 100,
-              });
-              const at = commits.findIndex((c) => c.sha === sha);
-              return at >= 0 && commits[commits.length - 1].sha === pr.head.sha
-                && commits.slice(at + 1).every((c) => c.commit.message.trim() === 'chore(assets): update compiled javascript and css');
+              let at = pr.head.sha;
+              while (at !== sha) {
+                const { data: commit } = await github.rest.git.getCommit({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  commit_sha: at,
+                });
+                if (commit.message.trim() !== 'chore(assets): update compiled javascript and css' || commit.parents.length !== 1) return false;
+                at = commit.parents[0].sha;
+              }
+              return true;
             };
             // newest-head:end
             const { data: pr } = await github.rest.pulls.get({

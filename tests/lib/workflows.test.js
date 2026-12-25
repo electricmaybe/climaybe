@@ -520,7 +520,7 @@ describe('workflows', () => {
         assert.match(reusableBuild, /dorny\/paths-filter/);
         assert.match(reusableBuild, /Decide which build steps to run/);
         assert.match(reusableBuild, /Finalize success/);
-        assert.match(reusableBuild, /git add -f assets\/\*\.js/);
+        assert.match(reusableBuild, /for FILE in assets\/\*\.js assets\/style\.css assets\/critical\.css/);
         const buildPipeline = readFileSync(join(workflowsDir, 'build-pipeline.yml'), 'utf-8');
         assert.match(buildPipeline, /startsWith\(github\.ref_name, 'live-'\)/);
         assert.match(buildPipeline, /contains\(github\.actor, '\[bot\]'\)/);

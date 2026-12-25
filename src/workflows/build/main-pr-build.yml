@@ -1,0 +1,34 @@
+# climaybe — Main PR Build (Optional Build Package)
+# A pull request into main carries its compiled files (assets/*.js, style.css, critical.css) before it is
+# merged. In single-store mode main is protected and refuses the push that Build Pipeline makes after the
+# merge. This run builds the newest commit of the PR and commits the files on the PR branch, also when the
+# PR is opened, or moved to main, after the last push. PRs into other branches stay without them.
+#
+# A PR from a fork is not built here: this repository cannot push to its branch.
+
+name: Main PR Build
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+    branches: [main]
+
+# A newer commit cancels the build of the older one. An edited title or description gets a group of its
+# own: it starts no build and must not cancel one.
+concurrency:
+  group: >-
+    main-pr-build-${{ github.event.pull_request.number }}${{
+    github.event.action == 'edited' && !github.event.changes.base && github.run_id || '' }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  build:
+    if: >
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.action != 'edited' || github.event.changes.base)
+    permissions:
+      # Commits the compiled files on the PR branch.
+      contents: write
+    uses: ./.github/workflows/reusable-build.yml

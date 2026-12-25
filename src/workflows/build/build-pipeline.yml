@@ -25,9 +25,10 @@ on:
       - 'CONTRIBUTING*'
 
 # A newer push to the same branch cancels the in-flight build (saves minutes).
+# Not a bot push to live-<alias>: the job below skips it, so nothing would build after the cancel.
 concurrency:
   group: build-pipeline-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !(startsWith(github.ref_name, 'live-') && contains(github.actor, '[bot]')) }}
 
 jobs:
   build:

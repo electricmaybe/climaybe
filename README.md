@@ -487,9 +487,30 @@ Build workflows install deps with `npm ci` and run `npx --no-install climaybe bu
 | Workflow | Trigger | What it does |
 |----------|---------|-------------|
 | `build-pipeline.yml` | Push to any branch (ignores docs-only/tooling-only paths; see CI/CD reference) | Runs reusable build; skips entirely on **`live-*`** when the pusher is a GitHub **`[bot]`** user; Lighthouse only on branch **`staging`**, when a build ran, and secrets allow |
-| `reusable-build.yml` | workflow_call | Path-filtered `build-scripts` / Tailwind (`climaybe build`). Commits changed compiled assets on `main`, `staging`, `develop`, `staging-*` and `live-*` only; on any other branch it is a build check. PR previews build these files themselves |
+| `reusable-build.yml` | workflow_call | Path-filtered `build-scripts` / Tailwind (`climaybe build`). Commits changed compiled assets on `main`, `staging`, `develop`, `staging-*` and `live-*` only; on any other branch it is a build check. On those branches, and on PRs into `main`, every step that has source files runs, whatever changed. PR previews build these files themselves |
+| `main-pr-build.yml` | Pull request into `main` opened, updated, reopened or moved to `main` | Commits the compiled assets on the PR branch, so a protected `main` gets them with the merge. Not for PRs from forks. See [Compiled files on a protected `main`](#compiled-files-on-a-protected-main) |
 | `create-release.yml` | Push tag `v*`, or **workflow_run** after Post-Merge Tag / Nightly Hotfix Tag succeed on `main` | Builds the release archive from the tag (the one that run made or completed) and creates GitHub Release notes from commits since the previous tag. It filters repetitive automation subjects (main→staging syncs, store/root sync chores, bot merge noise) before generating notes. If remaining subjects are low-signal and `GEMINI_API_KEY` exists, it uses Gemini to generate cleaner merchant-facing notes. Also covers tags created by workflows with `GITHUB_TOKEN`, which may not trigger tag-push workflows. An API-only `gate` job skips everything when the tag already has a release. |
 | `style-values.yml` | Pull request opened / synchronize / reopened, when `*.liquid`, `_scripts/**` or `_styles/**` changed | Fails when the PR adds a new arbitrary Tailwind value (`gap-y-[8px]`) without `arbitrary-ok: <reason>`, and names the matching class: the theme's own token first, then the default Tailwind class. Read-only, no secrets, no PR comment; result in the job log and summary. See [Style values check](#style-values-check) |
+
+#### Compiled files on a protected `main`
+
+In single-store mode `main` needs a pull request, so GitHub can refuse the push that the build makes after a merge. The pull request therefore carries the compiled files itself:
+
+- `main-pr-build.yml` (check **Main PR Build**) builds every PR into `main` and commits `assets/*.js`, `assets/style.css` and `assets/critical.css` on its branch when they changed. Merge when this check is green, and pull before you push to that branch again.
+- PRs into other branches get no compiled files.
+- When `main` moved on, update the PR branch before the merge. The files are built from the PR branch only.
+- The commit is made with the workflow token, so GitHub starts no new PR checks for it. If a check is required on the newest commit (for example `qa-auto` of Store QA) and is missing there, push one more commit to the PR; an empty one is enough.
+
+**If the build on `main` stops with "Compiled files not pushed to main"**, `main` still has the old CSS and JS. This happens for example after a merge before the check was done, or after a PR from a fork. Keep the protection as it is and bring the files in with a pull request:
+
+```bash
+git fetch origin
+git switch -c rebuild-compiled-files origin/main
+git commit --allow-empty -m "chore: rebuild compiled files"
+git push -u origin rebuild-compiled-files
+```
+
+Open a pull request from this branch into `main`, wait until **Main PR Build** is green, and merge it.
 
 #### Style values check
 
