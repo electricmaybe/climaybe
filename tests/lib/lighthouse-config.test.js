@@ -104,7 +104,7 @@ describe('Lighthouse config: dev kit and generated workflow', () => {
 
   /** Run the cleanup step exactly as the generated workflow has it. */
   function runCleanupStep() {
-    const step = lighthouseYml().match(/- name: Remove repository Lighthouse configs\n\s+run: (.+)\n/);
+    const step = lighthouseYml().match(/- name: Remove local Lighthouse CI config\n\s+run: (.+)\n/);
     assert.ok(step, 'cleanup step not found in lighthouse.yml');
     execFileSync('bash', ['-e', '-c', step[1]], { cwd: dir });
   }
@@ -130,7 +130,7 @@ describe('Lighthouse config: dev kit and generated workflow', () => {
   it('removes the configs after checkout and before the action, with unchanged thresholds', () => {
     scaffoldWorkflows('single', { includeBuild: true }, dir);
     const job = lighthouseYml().split('\n  lighthouse-ci:\n')[1];
-    const order = ['uses: actions/checkout@', 'Remove repository Lighthouse configs', 'uses: shopify/lighthouse-ci-action@v1'];
+    const order = ['uses: actions/checkout@', 'Remove local Lighthouse CI config', 'uses: shopify/lighthouse-ci-action@v1'];
     const positions = order.map((text) => job.indexOf(text));
     assert.ok(positions.every((p) => p >= 0));
     assert.deepStrictEqual(positions, [...positions].sort((a, b) => a - b));

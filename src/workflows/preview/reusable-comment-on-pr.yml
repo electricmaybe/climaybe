@@ -3,26 +3,20 @@ name: Comment on PR
 on:
   workflow_call:
     inputs:
-      theme_id:
-        required: false
+      preview_sites:
         type: string
-      share_output:
         required: false
-        type: string
+        default: '{}'
       pr_number:
         required: true
         type: string
       store_alias:
         required: false
         type: string
-      store_alias_secret:
-        required: false
-        type: string
-        description: "Upper snake-case alias for scoped secret (e.g. VOLDT_STAGING). If set, uses SHOPIFY_STORE_URL_<this>; else uses SHOPIFY_STORE_URL."
       use_preview_fragments:
         required: false
-        type: string
-        default: 'false'
+        type: boolean
+        default: false
         description: "When 'true', download preview-fragment-* artifacts (from publish matrix) and post one comment with all preview URLs."
       head_ref:
         required: false
@@ -34,35 +28,228 @@ on:
         type: string
         default: ''
         description: "PR head commit that was published (see head_ref)."
+      failure_reason:
+        required: false
+        type: string
+        default: ''
+        description: "One short sentence. When set, explain the failure alongside the last known links."
+    outputs:
+      superseded:
+        description: "'true' when the PR was closed, or a newer commit or run has taken over; the comment was left as it is"
+        value: ${{ jobs.comment.outputs.superseded }}
 
 jobs:
+  verify:
+    if: inputs.use_preview_fragments
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
+    permissions: {}
+    outputs:
+      checks: ${{ steps.verify.outputs.checks }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: preview-fragment-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/preview-fragments
+      - name: Check signed-out storefronts
+        id: verify
+        env:
+          SHA: ${{ inputs.head_sha || github.event.pull_request.head.sha }}
+          SITES: ${{ inputs.preview_sites }}
+        run: |
+          cd "$RUNNER_TEMP"
+          node <<'NODE'
+          const fs = require('node:fs');
+          async function verifyPreview(fetch, start, sha, id, domains, attempt) {
+            const hosts = new Set(domains.map(host => String(host).toLowerCase().replace(/^https?:\/\//, '').replace(/\/$/, '')));
+            hosts.add(new URL(start).hostname);
+            const visited = new Set();
+            const jar = new Map();
+
+            function remember(url, header) {
+              const [pair, ...fields] = header.split(';');
+              // Accept only RFC 6265 cookie octets in the anonymous cookie allowlist.
+              const match = /^(preview_theme|preview_theme_id|_shopify_essential)=([\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*)$/.exec(pair.trim());
+              if (!match) return;
+              const [, name, value] = match;
+              // The jar is local to this store and this check. Cookies never cross origins.
+              const attrs = new Map();
+              for (const field of fields) {
+                const [key, ...parts] = field.trim().split('=');
+                attrs.set(key.toLowerCase(), parts.join('='));
+              }
+              // Even domain cookies are restricted to the exact issuing host.
+              if (attrs.has('domain') && attrs.get('domain').toLowerCase().replace(/^\./, '') !== url.hostname) return;
+              const path = attrs.get('path') ?? (url.pathname.slice(0, url.pathname.lastIndexOf('/')) || '/');
+              if (!path.startsWith('/')) return;
+              let expires = Infinity;
+              if (attrs.has('max-age')) {
+                if (!/^-?\d+$/.test(attrs.get('max-age'))) return;
+                expires = Date.now() + Number(attrs.get('max-age')) * 1000;
+              } else if (attrs.has('expires')) {
+                expires = Date.parse(attrs.get('expires'));
+              }
+              const key = [url.origin, path, name].join('\n');
+              if (!value || !(expires > Date.now())) jar.delete(key);
+              else jar.set(key, { origin: url.origin, path, expires, pair: name + '=' + value });
+            }
+
+            try {
+              let url = new URL(start);
+              for (let hop = 0; hop <= 5; hop++) {
+                url.hash = '';
+                if (url.protocol !== 'https:' || !hosts.has(url.hostname) || url.port || url.username || url.password ||
+                    visited.has(url.href) ||
+                    url.searchParams.getAll('preview_theme_id').some(value => value !== id)) break;
+                if (/(^|\/)password(\/|$)/i.test(decodeURIComponent(url.pathname))) return 'password';
+                visited.add(url.href);
+                const cookie = [...jar.values()]
+                  .filter(c => c.origin === url.origin && c.expires > Date.now() &&
+                    (url.pathname === c.path || url.pathname.startsWith(c.path.endsWith('/') ? c.path : c.path + '/')))
+                  .sort((a, b) => b.path.length - a.path.length)
+                  .map(c => c.pair).join('; ');
+                const remaining = Math.floor(attempt.deadline - performance.now());
+                if (remaining <= 0) break;
+                attempt.status = 'none';
+                const response = await fetch(url.href, {
+                  credentials: 'omit', redirect: 'manual', headers: cookie ? { cookie } : {},
+                  signal: AbortSignal.timeout(Math.min(15000, remaining)),
+                });
+                attempt.status = response.status;
+                if (response.url !== url.href) break;
+                if ([301, 302, 303, 307, 308].includes(response.status)) {
+                  await response.body?.cancel();
+                  const location = response.headers.get('location');
+                  if (!location) break;
+                  for (const header of response.headers.getSetCookie()) remember(url, header);
+                  url = new URL(location, url);
+                  continue;
+                }
+                if (response.status !== 200) break;
+                const html = await response.text();
+                const passwordWall = /shopify-section-password|storefront_password|action\s*=\s*["']?(?:https?:\/\/[^/]+)?\/password|template-password/i;
+                if (passwordWall.test(html)) return 'password';
+                const proof = [...html.matchAll(/<!-- climaybe-revision:([^: ]+):([^ ]+) -->/g)];
+                if (proof.length !== 1) return 'proof';
+                if (proof[0][2] !== id) return 'theme';
+                if (proof[0][1] !== sha) return 'revision';
+                return 'verified';
+              }
+            } catch {
+              // Network and parsing errors can contain private redirect URLs or cookie values.
+            }
+            return 'unreachable';
+          }
+
+          async function checkStore(alias, start, id, domains) {
+            const deadline = performance.now() + 90000;
+            const interval = 10000;
+            let result = 'unreachable';
+            for (let number = 1; performance.now() < deadline; number++) {
+              const attempt = { deadline, status: 'none' };
+              result = await verifyPreview(fetch, start, process.env.SHA, id, domains, attempt);
+              console.log(`store=${alias} attempt=${number} result=${result} status=${attempt.status}`);
+              if (!['proof', 'revision', 'theme', 'unreachable'].includes(result)) break;
+              // Skip the wait if there is no time for another request.
+              if (performance.now() + interval >= deadline) break;
+              await new Promise(resolve => setTimeout(resolve, interval));
+            }
+            return result;
+          }
+
+          async function checkStores() {
+            const sites = JSON.parse(process.env.SITES || '{}');
+            const results = Object.create(null);
+            const dir = process.env.RUNNER_TEMP + '/preview-fragments';
+            await Promise.all(Object.keys(sites).map(async alias => {
+              if (!/^[a-z0-9-]+$/.test(alias)) return;
+              const file = dir + '/fragment-' + alias + '.json';
+              if (!fs.existsSync(file)) return;
+              const { store_host, theme_id } = JSON.parse(fs.readFileSync(file, 'utf8'));
+              if (!/^[a-z0-9.-]+$/i.test(store_host) || !/^\d+$/.test(theme_id)) return;
+              const start = 'https://' + store_host + '/?preview_theme_id=' + theme_id;
+              results[alias] = await checkStore(alias, start, String(theme_id), sites[alias]);
+            }));
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'checks=' + JSON.stringify(results) + '\n');
+          }
+          checkStores().catch(() => { process.exitCode = 1; });
+          NODE
+
   comment:
+    # Automatic and manual previews must not both create the first comment.
+    concurrency: pr-preview-comment-${{ inputs.pr_number }}
+    needs: [verify]
+    if: "!cancelled()"
     runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     permissions:
-      contents: read
-      actions: read
       pull-requests: write
+    outputs:
+      superseded: ${{ steps.head.outputs.superseded == 'true' || steps.comment.outputs.superseded == 'true' }}
     steps:
       - name: Download preview fragments (multi-store / matrix publish)
-        if: inputs.use_preview_fragments == 'true'
+        if: inputs.use_preview_fragments
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           pattern: preview-fragment-*
           merge-multiple: true
-          path: preview-fragments
+          # runner.temp is emptied for every job; a work folder can keep files of older runs.
+          path: ${{ runner.temp }}/preview-fragments
 
-      - name: Post preview comment
+      - name: Read the current head of the PR
+        id: head
         uses: actions/github-script@v7
         env:
-          SHOPIFY_STORE_URL: ${{ inputs.store_alias_secret && secrets[format('SHOPIFY_STORE_URL_{0}', inputs.store_alias_secret)] || secrets.SHOPIFY_STORE_URL }}
-          THEME_ID: ${{ inputs.theme_id }}
-          SHARE_OUTPUT: ${{ inputs.share_output }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          HEAD_SHA: ${{ inputs.head_sha || github.event.pull_request.head.sha }}
+        with:
+          script: |
+            if (!process.env.HEAD_SHA) return;
+            // newest-head:start
+            // The same text is in pr-preview-redeploy.yml, reusable-publish-pr-preview-store.yml and
+            // reusable-comment-on-pr.yml. True when the PR is open and sha is its newest commit. On a PR
+            // from a long-lived branch the build adds commits with compiled files only. No PR run follows
+            // them and the preview has these files already, so they do not count as newer.
+            const isNewest = async (pr, sha) => {
+              if (pr.state !== 'open') return false;
+              if (pr.head.sha === sha) return true;
+              const commits = await github.paginate(github.rest.pulls.listCommits, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: pr.number,
+                per_page: 100,
+              });
+              const at = commits.findIndex((c) => c.sha === sha);
+              return at >= 0 && commits[commits.length - 1].sha === pr.head.sha
+                && commits.slice(at + 1).every((c) => c.commit.message.trim() === 'chore(assets): update compiled javascript and css');
+            };
+            // newest-head:end
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: Number(process.env.PR_NUMBER),
+            });
+            if (!(await isNewest(pr, process.env.HEAD_SHA))) {
+              core.notice('The PR was closed or has a newer commit; the preview comment is left as it is.');
+              core.setOutput('superseded', 'true');
+            }
+
+      - name: Post preview comment
+        id: comment
+        if: steps.head.outputs.superseded != 'true'
+        uses: actions/github-script@v7
+        env:
+          SITES: ${{ inputs.preview_sites }}
+          CHECKS: ${{ needs.verify.outputs.checks }}
           HEAD_REF_INPUT: ${{ inputs.head_ref }}
           HEAD_SHA_INPUT: ${{ inputs.head_sha }}
           PR_NUMBER: ${{ inputs.pr_number }}
           STORE_ALIAS: ${{ inputs.store_alias }}
           USE_PREVIEW_FRAGMENTS: ${{ inputs.use_preview_fragments }}
+          FAILURE_REASON: ${{ inputs.failure_reason }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         with:
           script: |
             const fs = require('fs');
@@ -80,8 +267,9 @@ jobs:
                 for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
                   const p = path.join(d, ent.name);
                   if (ent.isDirectory()) stack.push(p);
-                  else if (ent.name === 'fragment.json' || ent.name.endsWith('.json')) {
+                  else if (ent.isFile() && ent.name.endsWith('.json')) {
                     try {
+                      if (fs.statSync(p).size > 131072) continue;
                       out.push(JSON.parse(fs.readFileSync(p, 'utf8')));
                     } catch {
                       // ignore
@@ -94,79 +282,131 @@ jobs:
 
             let fragments = [];
             if (useFragments) {
-              fragments = walkJsonFiles('preview-fragments');
+              fragments = walkJsonFiles(path.join(process.env.RUNNER_TEMP || '.', 'preview-fragments'));
             }
 
-            const fullSha = process.env.HEAD_SHA_INPUT || context.payload.pull_request?.head?.sha || context.sha || '';
-            const parts = [
-              marker,
-              fullSha ? `<!-- climaybe-preview-sha:${fullSha} -->` : '',
-              '## 🎨 Theme Preview Generated',
-              '',
-              `**Branch:** ${process.env.HEAD_REF_INPUT || context.payload.pull_request?.head?.ref || context.ref.replace('refs/heads/', '')}`,
-              // Full SHA so Store QA can pin the preview to this exact head (fail closed on mismatch).
-              `**Commit:** ${fullSha}`
-            ].filter(Boolean);
-
-            if (fragments.length > 0) {
-              parts.push('', '### Preview links (per store)');
-              const uniqueByAlias = new Map();
-              for (const f of fragments) {
-                const alias = String(f.alias || '').trim() || 'store';
-                uniqueByAlias.set(alias, f);
-              }
-              const byAlias = [...uniqueByAlias.values()].sort((a, b) => String(a.alias).localeCompare(String(b.alias)));
-              for (const f of byAlias) {
-                const host = (f.store_host || '').replace(/\/$/, '');
-                const tid = f.theme_id || '';
-                const alias = f.alias || 'store';
-                if (host && tid) {
-                  const previewUrl = `https://${host}?preview_theme_id=${tid}`;
-                  const editorUrl = `https://${host}/admin/themes/${tid}/editor`;
-                  parts.push('', `- [${alias} preview](${previewUrl}) · [${alias} editor preview](${editorUrl})`);
+            // look-here-render:start
+            // "Look here" lines: the pages this PR changed, per store (data from the publish job's
+            // fragment-*.json, written by .github/climaybe/look-here.mjs). That data comes from PR
+            // text, so every value is checked again here: path rules, host, plain text only.
+            const LOOK_HERE_MAX_LINKS = 3;
+            const LOOK_HERE_MAX_RAW = 2000;
+            // path-rules:start
+            // The same text is in look-here.mjs and in reusable-comment-on-pr.yml (a job without a checkout).
+            // A test compares the two.
+            // Locale folder in front of a storefront path: /en/, /en-us/, /zh-hant-tw/, /en-europe/, /fil/.
+            const PATH_LOCALE = /^\/[a-z]{2,3}(?:[-_][a-z0-9]+)*(?=\/)/i;
+            // "/cart/" covers every page below the cart: add, clear, change, update and cart permalinks.
+            const PATH_REFUSED = ['/admin', '/account/logout', '/cart/', '/checkout', '/customer_authentication'];
+            // The rule that refuses a page, or ''. pathname: decoded and in lower case; query: URLSearchParams.
+            const refusedPath = (pathname, query) => {
+              for (const p of [pathname, pathname.replace(PATH_LOCALE, '')]) {
+                // "/cart/" alone is the cart page itself.
+                const hit = p !== '/cart/' && PATH_REFUSED.find((r) => p.startsWith(r));
+                if (hit) return hit;
+                // A discount link may not lead on to another page.
+                if (p.startsWith('/discount/') && [...query.keys()].some((k) => /^\s*(?:redirect|return)/i.test(k))) {
+                  return '/discount/ with a redirect';
                 }
               }
-            } else if (useFragments) {
-              parts.push(
-                '',
-                '*(Could not load per-store preview fragments from workflow artifacts; see the publish job logs.)*'
-              );
-            } else {
-              const storeDomain = (process.env.SHOPIFY_STORE_URL || '')
-                .replace(/^https?:\/\//, '')
-                .replace(/\/$/, '');
-              const themeId = process.env.THEME_ID || '';
-              const shareOutput = process.env.SHARE_OUTPUT || '';
-              const alias = String(process.env.STORE_ALIAS || '').trim();
-              const previewLabel = alias ? `${alias} preview` : 'theme preview';
-              const editorLabel = alias ? `${alias} editor preview` : 'editor preview';
-              parts.push('', `**Store:** ${process.env.SHOPIFY_STORE_URL || 'N/A'}`);
-              let previewUrl = '';
-              let editorUrl = '';
-              if (storeDomain && themeId) {
-                previewUrl = `https://${storeDomain}?preview_theme_id=${themeId}`;
-                editorUrl = `https://${storeDomain}/admin/themes/${themeId}/editor`;
+              return '';
+            };
+            // path-rules:end
+            // A plain host name only; anything else (path, @, port, spaces) is refused, not repaired.
+            const lhHost = (raw) => {
+              const v = String(raw || '').slice(0, LOOK_HERE_MAX_RAW).trim().toLowerCase();
+              if (v.length > 253) return '';
+              return /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(v) ? v : '';
+            };
+            const lhPath = (raw) => {
+              if (typeof raw !== 'string') return '';
+              const p = raw.trim();
+              if (!p || p.length > 200 || !p.startsWith('/') || p.startsWith('//')) return '';
+              if (!/^[A-Za-z0-9/_\-.=&?%]+$/.test(p)) return '';
+              let d;
+              try { d = decodeURIComponent(p); } catch { return ''; }
+              for (const x of [p, d]) {
+                if (x.includes('..') || x.includes('\\') || /[\u0000-\u001f\u007f]/.test(x)) return '';
+                if (x.includes('//') || /preview_theme_id/i.test(x)) return '';
               }
-              if (previewUrl) {
-                const links = [`[${previewLabel}](${previewUrl})`];
-                if (editorUrl) links.push(`[${editorLabel}](${editorUrl})`);
-                parts.push('', links.join(' · '));
+              // Same rules as validatePath in look-here.mjs, on the address the browser will open.
+              let u;
+              try { u = new URL(p, 'https://look-here.invalid'); } catch { return ''; }
+              if (u.host !== 'look-here.invalid' || u.protocol !== 'https:') return '';
+              if (u.pathname !== p.split('?')[0]) return '';
+              const pathname = decodeURIComponent(u.pathname).toLowerCase();
+              if (/%[0-9a-f]{2}/.test(pathname) || /[?#:]/.test(pathname)) return '';
+              if (pathname.split('/').some((part) => part === '.' || part === '..')) return '';
+              return refusedPath(pathname, u.searchParams) ? '' : p;
+            };
+            const lhText = (raw, max) => {
+              let t = String(raw ?? '').slice(0, LOOK_HERE_MAX_RAW);
+              t = t.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g, ' ');
+              t = t.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+              if (t.length > max) t = `${t.slice(0, max - 1).trimEnd()}\u2026`;
+              // Plain text: escape Markdown/HTML. GitHub still turns escaped text into links and
+              // math, so @mentions, web addresses, #64, GH-12 and commit ids get an invisible
+              // break (&#8203;), and a dollar sign gets its own <span> (GitHub's way to show one).
+              const gap = '&#8203;';
+              return t
+                .replace(/[0-9a-f]{7,}/gi, (m) => m.replace(/.{6}(?=.)/g, '$&\u200b'))
+                .replace(/\b(?:ghsa-|[a-z][a-z0-9]*-(?=[0-9]))/gi, (m) => `${m}\u200b`)
+                .replace(/[\\`*_{}\[\]()<>#!|~&]/g, (c) => `\\${c}`)
+                .replace(/\\#/g, `\\#${gap}`)
+                .replace(/\u200b/g, gap)
+                .replace(/\$/g, '<span>$</span>')
+                .replace(/@/g, `@${gap}`)
+                .replace(/:\/\//g, `:${gap}//`)
+                .replace(/www\./gi, (m) => `${m.slice(0, 3)}${gap}.`);
+            };
+            const lhSentence = (raw) => {
+              const t = lhText(raw, 140);
+              return t && !/[.!?\u2026]$/.test(t) ? `${t}.` : t;
+            };
+            const renderLookHere = (frags) => {
+              const out = [];
+              const list = [...frags].sort((a, b) => String(a?.alias).localeCompare(String(b?.alias)));
+              for (const f of list) {
+                const lh = f && f.look_here;
+                if (!lh || typeof lh !== 'object' || !Array.isArray(lh.links)) continue;
+                const tid = String(f.theme_id || '');
+                if (!/^\d+$/.test(tid)) continue;
+                const defaultHost = lhHost(lh.domain) || lhHost(String(f.store_host || '').replace(/^https?:\/\//, '').replace(/\/$/, ''));
+                const items = [];
+                for (const link of lh.links) {
+                  if (items.length >= LOOK_HERE_MAX_LINKS) break;
+                  if (!link || typeof link !== 'object') continue;
+                  const host = lhHost(link.domain) || defaultHost;
+                  const path = lhPath(link.path);
+                  if (!host || !path) continue;
+                  let url;
+                  try { url = new URL(path, `https://${host}`); } catch { continue; }
+                  if (url.protocol !== 'https:' || url.host !== host) continue;
+                  url.searchParams.set('preview_theme_id', tid);
+                  // Turns on the changed-section highlight on the preview page (off without it).
+                  url.hash = 'climaybe-look';
+                  items.push({ link, host, url });
+                }
+                // Links to more than one domain: the domain goes into the link text, so two
+                // links with the same label can be told apart. (host is a checked plain host name.)
+                const manyHosts = new Set(items.map((x) => x.host)).size > 1;
+                const lines = items.map(({ link, host, url }) => {
+                  const label = `${lhText(link.label, 60) || 'Page'}${manyHosts ? ` (${host})` : ''}`;
+                  const what = lhSentence(link.what);
+                  const needs = lhSentence(link.needs);
+                  const safeLabel = /preview$/i.test(label) ? label + ' page' : label;
+                  return `- [${safeLabel}](${url.toString()})${what ? ` : ${what}` : ''}${needs ? ` ${needs}` : ''}`;
+                });
+                if (lines.length) out.push('', `**Look here (${lhText(f.alias || 'store', 64)})**`, '', ...lines);
               }
-              if (shareOutput.trim()) {
-                parts.push('', '### Share Output', '```', shareOutput, '```');
-              }
-            }
+              if (!out.length) return [];
+              // Markers let Store QA skip these links (pickPreviewUrlFromComment).
+              return ['', '<!-- climaybe-look-here:start -->', ...out, '', '<!-- climaybe-look-here:end -->'];
+            };
+            // look-here-render:end
 
-            const updatedAt = new Date().toISOString().replace('T', ' ').replace('Z', ' UTC');
-            parts.push(
-              '',
-              '---',
-              `*Unpublished theme \`climaybe-pr-${issueNumber}\` (listed in Online Store → Themes; counts against the store's theme limit). Deleted when this PR closes.*`,
-              'Comment `/redeploy` on this PR to push the preview again.',
-              `*Updated: ${updatedAt}*`
-            );
-            const body = parts.join('\n');
-
+            const fullSha = process.env.HEAD_SHA_INPUT || context.payload.pull_request?.head?.sha || context.sha || '';
+            const hasLink = (f) => Boolean(lhHost(f.store_host)) && /^\d+$/.test(String(f.theme_id || ''));
             const comments = await github.paginate(github.rest.issues.listComments, {
               owner: context.repo.owner,
               repo: context.repo.repo,
@@ -181,6 +421,96 @@ jobs:
                 return botLike && previewLike;
               })
               .sort((a, b) => a.id - b.id);
+
+            // Recover only known store links and their last complete revisions from the
+            // managed comment. Older comments use a single revision for every store.
+            const previous = managed.at(-1)?.body || '';
+            const oldSha = /<!-- climaybe-preview-sha:([a-f0-9]{40}) -->/.exec(previous)?.[1];
+            const revisions = new Map([...previous.matchAll(/<!-- climaybe-store:([a-z0-9-]+):([a-f0-9]{20} [a-f0-9]{20}) -->/g)]
+              .map(([, alias, sha]) => [alias, sha.replace(' ', '')]));
+            const old = new Map();
+            for (const [, alias, host, id] of previous.matchAll(/^- \[([a-z0-9-]+) preview\]\(https:\/\/([a-z0-9.-]+)\/?\?preview_theme_id=(\d+)\)/gim)) {
+              if (lhHost(host)) old.set(alias, { store_host: host, theme_id: id, sha: revisions.get(alias) || oldSha });
+            }
+
+            const sites = JSON.parse(process.env.SITES || '{}');
+            const checks = JSON.parse(process.env.CHECKS || '{}');
+            const reason = process.env.FAILURE_REASON;
+            const results = new Map(fragments.map(f => [f.alias, f]));
+            const aliases = Object.keys(sites);
+            if (!aliases.length) aliases.push(...new Set([...results.keys(), ...old.keys()]));
+            if (!aliases.length) aliases.push(process.env.STORE_ALIAS || 'store');
+            const notes = {
+              verified: 'Signed-out check passed.',
+              password: 'The store asks for a password.',
+              proof: 'Signed-out check failed (missing or ambiguous revision marker).',
+              revision: 'Signed-out check failed (wrong commit).',
+              theme: 'Signed-out check failed (wrong theme).',
+              unreachable: 'Signed-out check failed (page unavailable or redirect refused).',
+            };
+            const problems = {
+              role: 'The preview name is already in use by another role or multiple themes.',
+              limit: 'The store has no free theme slot.',
+              upload: 'The upload stopped and the theme may be incomplete.',
+            };
+            const warnings = [];
+            const links = [];
+            const current = [];
+            const pins = [];
+            const run = process.env.RUN_URL ? ` [Open the run](${process.env.RUN_URL})` : '';
+            for (const alias of aliases.sort()) {
+              if (!/^[a-z0-9-]+$/.test(alias)) continue;
+              const result = results.get(alias);
+              const fresh = result && hasLink(result) && !result.problem;
+              const shown = fresh ? { ...result, sha: fullSha } : old.get(alias);
+              if (!fresh) {
+                const why = problems[result?.problem] || reason || 'The upload failed and the theme may be incomplete.';
+                const last = shown ? `Last complete preview: ${shown.sha?.slice(0, 12) || 'unknown commit'}.` : 'No preview has been published yet.';
+                warnings.push(`- **${alias}** — ${last} Failed commit: ${fullSha.slice(0, 12)}. ${why}${run}`);
+              } else current.push(result);
+              if (!shown) continue;
+              // Split per-store revisions so legacy readers cannot match a failed head by substring.
+              if (shown.sha) pins.push(`<!-- climaybe-store:${alias}:${shown.sha.slice(0,20)} ${shown.sha.slice(20)} -->`);
+              const host = lhHost(shown.store_host);
+              const url = `https://${host}?preview_theme_id=${shown.theme_id}`;
+              const note = fresh
+                ? `${fullSha.slice(0, 12)} · ${notes[checks[alias]] || 'Signed-out check unavailable.'}`
+                : 'Out of date.';
+              links.push(`- [${alias} preview](${url}) · [open in theme editor](https://${host}/admin/themes/${shown.theme_id}/editor) · ${note}`);
+            }
+            const failure = warnings.length > 0;
+            const parts = [marker];
+            if (failure) {
+              parts.push('<!-- climaybe-preview-stale -->', '## ⚠️ Preview out of date', '', ...warnings);
+              // A partial upload has no reliable single revision. Never expose a
+              // failed head or a stale fallback URL to legacy Store QA readers.
+              const last = new Set(aliases.map(a => old.get(a)?.sha));
+              if (!current.length && last.size === 1 && old.get(aliases[0])?.sha && old.get(aliases[0]).sha !== fullSha) {
+                parts.push(`<!-- climaybe-preview-sha:${old.get(aliases[0]).sha} -->`);
+              }
+            } else {
+              const first = current[0];
+              parts.push(`<!-- climaybe-preview-sha:${fullSha} -->`,
+                `<!-- climaybe-preview-url: https://${lhHost(first.store_host)}?preview_theme_id=${first.theme_id} -->`,
+                '## 🎨 Theme Preview Generated', '', `**Commit:** ${fullSha}`);
+            }
+            if (failure) parts.push(...pins);
+            try { parts.push(...renderLookHere(current)); } catch { core.info('Could not render changed pages.'); }
+            if (links.length) parts.push('', '### Preview links (per store)', '', ...links, '',
+              "*Unpublished theme per store. Each counts against the store's theme limit until the PR closes.*");
+            parts.push('', 'Comment `/redeploy` on this PR to try again.');
+            const runId = Number(process.env.RUN_ID) || 0;
+            if (runId) parts.push(`<!-- climaybe-preview-run:${runId} -->`);
+            const body = parts.join('\n');
+
+            // Run ids only go up. A run that somebody starts again keeps its id, so it may write a result.
+            // A failure pushed nothing, so it never replaces the result of a newer run.
+            const writtenBy = Math.max(0, ...managed.map((c) => Number(/<!-- climaybe-preview-run:(\d+) -->/.exec(c.body)?.[1]) || 0));
+            if (runId && writtenBy > runId && (process.env.RUN_ATTEMPT === '1' || failure || reason)) {
+              core.notice('A newer run wrote the preview comment; it is left as it is.');
+              core.setOutput('superseded', 'true');
+              return;
+            }
 
             if (managed.length > 0) {
               const keep = managed[managed.length - 1];
@@ -205,3 +535,4 @@ jobs:
                 body
               });
             }
+            if (failure) core.setFailed('One or more previews are out of date.');

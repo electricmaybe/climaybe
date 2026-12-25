@@ -95,9 +95,7 @@ Build: `climaybe build` or `climaybe serve` (compiles `_styles/critical.css` and
 - **Preload at most 2 files** — default body 400 + display/heading 400 (LCP text weights)
 - Remaining weights load on demand when CSS requests them
 
-**Example (Voldt):** `nhtr.woff2` (body 400), `nhdr.woff2` (display 400); `nhtm`, `nhtb`, `nhdm` without preload.
-
-**Example (II):** `grosa-medium.woff2`, `ivypresto-headline-light.woff2` preloaded.
+**Example:** preload `text-regular.woff2` (body 400) and `display-regular.woff2` (display 400); `text-medium`, `text-bold`, `display-medium` load without preload.
 
 ### Font blocking
 
@@ -235,7 +233,7 @@ Pass `sm_cols`, `md_cols`, `lg_cols` from product cards and heroes. **Do not inv
 - `three_x_retina_mobile: false` on full-bleed heroes (cap mobile at 2x)
 - Native `src` / `srcset` — no `width=20` placeholder + `data-srcset`
 
-### Collection grid (Voldt pattern)
+### Collection grid (example pattern)
 
 - All cards: `lg_cols: 4` → 420/840
 - First item only: `col-span-2` landscape hero; row 1 = 3 products on desktop
@@ -361,24 +359,15 @@ Inject `cart.js` when cart drawer opens — not on every page upfront (if theme 
 
 ---
 
-## 12. Per-store annex (examples)
+## 12. Per-store annex
 
-### Voldt (`voldt.no`)
-
-| Topic | Implementation |
-|-------|----------------|
-| Fonts | `nht*.woff2` — display-roman + text-roman |
-| GTM | `GTM-TJQ9XSG6` theme + `GTM-WKTHL9SP` Customer Events — see `docs/gtm-audit-voldt.md` (from `climaybe/docs/gtm-audit-template.md`) |
-| Model collections | `auto-template-v3` → `model--hero`, preload `collection.image` |
-| Deferred | Trusted Shops, find-your-car idle, related-products |
-| Elevar | **Not used** on Voldt |
-
-### II-v3 (reference)
+Keep store-specific notes in the theme repo (for example `docs/performance.md`), not in this shared rule. Use this table as the template:
 
 | Topic | Implementation |
 |-------|----------------|
-| Fonts | Grosa + Ivy Presto woff2 |
-| Integrations | Hotjar deferred, Klaviyo cart, Rebuy simplify, AddShoppers on load |
-| GTM / Elevar | Elevar + marketing stack — separate audit |
+| Fonts | Which woff2 files are preloaded |
+| GTM | Container IDs and where they load — see `climaybe/docs/gtm-audit-template.md` |
+| Collections / templates | LCP image and preload choices |
+| Deferred | Third-party scripts loaded on idle or interaction |
 
-When porting perf kit to a new store, copy head architecture + bundles + preloads, then fill §12 for that client.
+When porting perf kit to a new store, copy head architecture + bundles + preloads, then fill the §12 table for that store in the theme repo.

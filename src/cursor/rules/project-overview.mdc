@@ -49,6 +49,7 @@ Use `_scripts/electric-modal.js` as the gold standard for all web components.
 ## CSS/Tailwind Standards
 - Mobile-first responsive design
 - Utility-first with Tailwind classes
+- Style values: own token → default Tailwind class → arbitrary value with a reason (`tailwindcss-rules.mdc` §2)
 - Custom properties for theming
 - Performance-optimized animations
 - Print styles where appropriate

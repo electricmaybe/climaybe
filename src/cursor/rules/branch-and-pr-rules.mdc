@@ -4,7 +4,7 @@ globs:
   - "**/*"
 alwaysApply: true
 ---
-# Branch & PR Rules (mandatory for every agent, including Cursor cloud/background agents)
+# Branch & PR Rules (mandatory for every agent, local or cloud)
 
 ## PR base branch — read this before `gh pr create` or any "Create PR" action
 
@@ -29,5 +29,19 @@ Cloud/background agents: when the platform opens the PR for you, set the target/
 - Never open a PR whose base is `main` or `live-*`. `staging → main` release PRs and `staging-<alias> → live-<alias>` PRs are created by climaybe workflows, not by agents.
 - Never push, commit, force-push, or rebase onto `main`, `live-*`, or `staging-<alias>` branches directly.
 - Branch feature work off the resolved base branch (`git switch -c feat/... origin/staging`).
-- Open PRs as **draft**; keep them draft until the Bugbot / code review has finished and is clean. Do not merge your own PR without human approval.
+- Route: Linear issue → Build session → **one draft PR**. Keep it draft until a human has reviewed it. Do not merge your own PR.
 - Keep climaybe sync commit markers intact: `[hotfix-backport]`, `[stores-to-root]`, `[root-to-stores]`.
+
+## "Look here" block in theme PRs
+
+Every theme PR with a visible change has a `look-here` block in the PR description. The preview comment turns it into links to the exact pages to check.
+
+- One line per place: `store alias | path | what to look at | what is needed to see it` (last field may be empty). Add `@domain` to the alias only for a domain listed in `preview_links` in `climaybe.config.json`.
+- Max 3 lines per store. Use real paths (no guessed handles), a plain path starting with `/`, and plain words (no links, no Markdown).
+
+````markdown
+```look-here
+store-a | /pages/contact?view=quick-order | The heading is now translated | Only with a B2B login
+store-a | /products/sample | New stock line under the price |
+```
+````
