@@ -68,8 +68,17 @@ const envOf = (step, ctx) => Object.fromEntries(Object.entries(step.env || {}).m
 async function runScript(step, env, { pr, comments = [], commits = [], commentBody = '/redeploy' } = {}) {
   const r = { outputs: {}, failed: [], created: [], updated: [], reactions: [] };
   const github = {
-    paginate: async (method) => (method === github.rest.pulls.listCommits ? commits : comments),
+    // The API lists at most 250 commits of a PR, the oldest ones.
+    paginate: async (method) => (method === github.rest.pulls.listCommits ? commits.slice(0, 250) : comments),
     rest: {
+      git: {
+        getCommit: async ({ commit_sha }) => {
+          const i = commits.findIndex((c) => c.sha === commit_sha);
+          if (i < 0) return { data: { sha: commit_sha, message: 'work', parents: [] } };
+          const parents = commits[i].parents ?? (i ? [commits[i - 1].sha] : []);
+          return { data: { sha: commit_sha, message: commits[i].commit.message, parents: parents.map((sha) => ({ sha })) } };
+        },
+      },
       repos: { getCollaboratorPermissionLevel: async () => ({ data: { permission: 'write' } }) },
       pulls: { get: async () => ({ data: pr }), listCommits() {} },
       reactions: { createForIssueComment: async (a) => r.reactions.push(a.content) },
@@ -602,9 +611,23 @@ describe('right before the push: the PR is open and has no newer commit', () => 
     assert.strictEqual(await newest([commit(A, 'y'), commit(C, 'work'), commit(B, BUILT)]), false);
     assert.strictEqual(await newest([commit(A, 'y'), commit(B, `${BUILT} and more`)]), false);
     assert.strictEqual(await newest([commit(C, 'x'), commit(B, BUILT)]), false, 'the commit is no longer in the PR');
-    assert.strictEqual(await newest([commit(A, 'y'), commit(C, BUILT)]), false, 'a list that does not end at the head');
+    assert.strictEqual(await newest([commit(A, 'y'), commit(C, BUILT), commit(B, BUILT)]), true, 'two builds');
+    assert.strictEqual(await newest([commit(C, 'x'), commit(A, 'y'), { ...commit(B, BUILT), parents: [A, C] }]), false, 'a merge is not a build');
     const build = readFileSync(join(process.cwd(), 'src/workflows/build/reusable-build.yml'), 'utf8');
-    assert.ok(build.includes(`git commit -m "${BUILT}"`), 'the message of the branch build');
+    assert.ok(build.includes(`MESSAGE="${BUILT}"`) && build.includes('git commit -m "$MESSAGE"'), 'the message of the branch build');
+  });
+
+  it('works on a PR with more than 250 commits', async () => {
+    const old = Array.from({ length: 300 }, (_, i) => commit(String(i).padStart(40, '0'), 'work'));
+    const outputs = async (...last) => (await at({ state: 'open', head: { sha: B } }, [...old, ...last])).outputs;
+    assert.deepStrictEqual(await outputs(commit(A, 'y'), commit(B, BUILT)), { current: 'true' });
+    assert.deepStrictEqual(await outputs(commit(A, 'y'), commit(B, 'work')), { superseded: 'true' });
+  });
+
+  it('every job that asks may read a commit, also through its caller', () => {
+    const jobs = { publish: PUBLISH, comment: COMMENT, 'check-store': REDEPLOY.jobs['check-store'] };
+    for (const [name, job] of Object.entries(jobs)) assert.strictEqual(job.permissions.contents, 'read', name);
+    for (const wf of [UPDATE, REDEPLOY]) for (const name of ['publish', 'comment-on-pr']) assert.strictEqual(wf.jobs[name].permissions.contents, 'read', name);
   });
 
   it('the three places that ask have the same text', () => {

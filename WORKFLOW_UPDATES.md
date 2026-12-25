@@ -4,6 +4,17 @@
 
 ---
 
+## Compiled files on a protected main, and two preview fixes (EM-4690)
+
+- **New build workflow `main-pr-build.yml`:** a PR into `main` gets its compiled files committed on the PR branch, also when it is opened or moved to `main` after the last push. Before, only the build after the merge made them, and a protected `main` (single-store) can refuse that push. PRs into other branches stay without compiled files. PRs from forks are skipped.
+- **A refused push** ends the build with an error that says what to do. The protection stays as it is, and there is no new token or secret. See the README, "Compiled files on a protected `main`".
+- **The commit step** puts the files on top of the newest commit of the branch and tries again when somebody else pushed meanwhile. It does not push to a PR that has a newer commit and does not create a deleted branch again.
+- **All build steps on branches with compiled files:** `reusable-build.yml` no longer uses the path filter there. A script change whose build was cancelled by a quick Liquid-only merge left the old JS. A bot push to `live-<alias>`, which builds nothing, no longer cancels a running build. More pushes to these branches now run a full build.
+- **Newest commit of a PR:** `pr-preview-redeploy.yml`, `reusable-publish-pr-preview-store.yml` and `reusable-comment-on-pr.yml` read the head commit directly. The list of PR commits ends at 250. These jobs now have `contents: read`.
+- **Existing repositories:** run `npx climaybe@latest update-workflows` and merge the result. Own workflows that call `reusable-publish-pr-preview-store.yml` or `reusable-comment-on-pr.yml` must give that job `contents: read`; without it GitHub does not start the run.
+- **Known limit:** the commit with the compiled files starts no PR checks (GitHub rule for the workflow token). A required check such as `qa-auto` can be missing on it until the next push.
+- Covered by `tests/workflows/preview-build.test.js` and `pr-preview-redeploy.test.js`.
+
 ## Lighthouse: dev kit config is for local runs (EM-4369)
 
 - `shopify/lighthouse-ci-action@v1` writes `lighthouserc.yml` with the store preview URLs and runs a bare `lhci autorun`. lhci loads the first config name it finds, and the dev kit's `.lighthouserc.js` comes before `lighthouserc.yml`. `lighthouse.yml` already removes every local config from the runner workspace before the action; a test now runs that step and checks the result with lhci's own config lookup.

@@ -21,8 +21,39 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          # On a PR into main: its own newest commit, not the merge with main. The compiled files are
+          # committed on top of it. Empty: the default of actions/checkout.
+          ref: ${{ github.base_ref == 'main' && github.event.pull_request.head.sha || '' }}
 
+      # Compiled files are committed only on the branches that themes, releases and store syncs read:
+      # the same list as `branches` in pr-update.yml. On any other branch the build is only a check. A
+      # commit there would make open PRs conflict in compiled files, and no PR run follows it. The
+      # preview builds these files itself (reusable-prepare-pr-preview.yml).
+      # The one exception is a PR into main (main-pr-build.yml): a protected main refuses the push after
+      # the merge, so the PR carries the files.
+      - name: Decide whether to commit the compiled files
+        id: commit
+        env:
+          BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          COMMIT=false
+          case "$BRANCH_NAME" in
+            */*) ;; # like `branches`, where * does not match a slash
+            main|staging|develop|staging-*|live-*) COMMIT=true ;;
+          esac
+          if [ "$BASE_REF" = "main" ]; then COMMIT=true; fi
+          # The branch of a fork is not in this repository.
+          if [ -n "$HEAD_REPO" ] && [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then COMMIT=false; fi
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          if [ "$COMMIT" != "true" ]; then echo "Build check only: no compiled files are committed on this branch."; fi
+
+      # Only where nothing is committed. The filter compares one push, and a newer push cancels a running
+      # build: a branch with compiled files would keep the old JS of the cancelled build.
       - name: Detect changed paths
+        if: steps.commit.outputs.commit != 'true'
         uses: dorny/paths-filter@v3
         id: changes
         with:
@@ -53,11 +84,14 @@ jobs:
 
       - name: Decide which build steps to run
         id: run
+        env:
+          COMMIT: ${{ steps.commit.outputs.commit }}
+          SCRIPTS: ${{ steps.changes.outputs.scripts }}
+          TW: ${{ steps.changes.outputs.tailwind }}
+          HAS_SCR: ${{ steps.detect.outputs.has_scripts }}
+          HAS_STY: ${{ steps.detect.outputs.has_styles }}
         run: |
-          SCRIPTS="${{ steps.changes.outputs.scripts }}"
-          TW="${{ steps.changes.outputs.tailwind }}"
-          HAS_SCR="${{ steps.detect.outputs.has_scripts }}"
-          HAS_STY="${{ steps.detect.outputs.has_styles }}"
+          if [ "$COMMIT" = "true" ]; then SCRIPTS=true; TW=true; fi
           run_scripts=false
           run_tailwind=false
           if [ "$SCRIPTS" = "true" ] && [ "$HAS_SCR" = "true" ]; then run_scripts=true; fi
@@ -95,49 +129,64 @@ jobs:
         run: |
           NODE_ENV=production npx --no-install climaybe build
 
-      # Compiled files are committed only on the branches that themes, releases and store syncs read:
-      # the same list as `branches` in pr-update.yml. On any other branch the build above is only a
-      # check. A commit there would make open PRs conflict in compiled files, and no PR run follows
-      # it, so the preview would stay one commit behind. The preview builds these files itself
-      # (reusable-prepare-pr-preview.yml).
-      - name: Decide whether to commit the compiled files
-        id: commit
-        if: steps.run.outputs.build_ran == 'true'
-        env:
-          BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
-        run: |
-          COMMIT=false
-          case "$BRANCH_NAME" in
-            */*) ;; # like `branches`, where * does not match a slash
-            main|staging|develop|staging-*|live-*) COMMIT=true ;;
-          esac
-          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
-          if [ "$COMMIT" != "true" ]; then echo "Build check only: no compiled files are committed on this branch."; fi
-
+      # The branch may have moved since the checkout: a push without a build (docs), or the other one of
+      # the branch build and the PR build with the same files. So the files go on top of its newest commit.
       - name: Commit and push changes
         if: steps.run.outputs.build_ran == 'true' && steps.commit.outputs.commit == 'true'
         env:
           BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
+          MESSAGE="chore(assets): update compiled javascript and css"
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
-          git fetch origin "$BRANCH_NAME" || echo "Branch does not exist yet"
-          git checkout -B "$BRANCH_NAME" "origin/$BRANCH_NAME" 2>/dev/null || git checkout -B "$BRANCH_NAME"
-          if ls assets/*.js >/dev/null 2>&1; then
-            git add -f assets/*.js
-          fi
-          if [ -f "assets/style.css" ]; then
-            git add -f assets/style.css
-          fi
-          if [ -f "assets/critical.css" ]; then
-            git add -f assets/critical.css
-          fi
-          if git diff --staged --quiet; then
-            echo "No changes to commit"
+          BUILT_SHA="$(git rev-parse HEAD)"
+          FILES="$(mktemp -d)"
+          for FILE in assets/*.js assets/style.css assets/critical.css; do
+            if [ -f "$FILE" ]; then cp "$FILE" "$FILES/"; fi
+          done
+
+          for ATTEMPT in 1 2 3; do
+            FOUND=0
+            git ls-remote --exit-code origin "refs/heads/$BRANCH_NAME" >/dev/null || FOUND=$?
+            if [ "$FOUND" = "2" ]; then
+              echo "::notice::The branch no longer exists; nothing to commit."
+              exit 0
+            fi
+            git fetch origin "refs/heads/$BRANCH_NAME"
+            TIP_SHA="$(git rev-parse FETCH_HEAD)"
+            # A newer commit of a PR has a run of its own. Commits of the build itself do not count.
+            if [ -n "$BASE_REF" ]; then
+              if ! git merge-base --is-ancestor "$BUILT_SHA" "$TIP_SHA" \
+                || git log --format=%s "$BUILT_SHA..$TIP_SHA" | grep -qvxF "$MESSAGE"; then
+                echo "::notice::The pull request has a newer commit; its own run commits the compiled files."
+                exit 0
+              fi
+            fi
+            git checkout -q -f -B "$BRANCH_NAME" "$TIP_SHA"
+            mkdir -p assets
+            for FILE in "$FILES"/*; do
+              [ -f "$FILE" ] || continue
+              cp "$FILE" assets/
+              git add -f "assets/${FILE##*/}"
+            done
+            if git diff --staged --quiet; then
+              echo "No changes to commit"
+              exit 0
+            fi
+            git commit -m "$MESSAGE"
+            if git push origin "HEAD:refs/heads/$BRANCH_NAME"; then exit 0; fi
+            # Try again only when somebody else pushed meanwhile. Otherwise a rule refused the push.
+            NOW_SHA="$(git ls-remote origin "refs/heads/$BRANCH_NAME" | cut -f1)"
+            if [ "$NOW_SHA" = "$TIP_SHA" ]; then break; fi
+          done
+
+          if [ "$BRANCH_NAME" = "main" ] && [ -z "$BASE_REF" ]; then
+            echo "::error title=Compiled files not pushed to main::GitHub refused the push, so main still has the old CSS and JS. Keep the branch protection as it is. Create a branch from main, add an empty commit (git commit --allow-empty -m 'chore: rebuild compiled files'), open a pull request into main, wait until its check 'Main PR Build' is green, and merge it. See 'Compiled files on a protected main' in the climaybe README."
           else
-            git commit -m "chore(assets): update compiled javascript and css"
-            git push origin "$BRANCH_NAME"
+            echo "::error title=Compiled files not pushed::GitHub refused the push to $BRANCH_NAME, so this branch still has the old CSS and JS. Keep the branch protection as it is. Run 'npx climaybe build-scripts' and 'npx climaybe build', commit assets/*.js, assets/style.css and assets/critical.css (git add -f), and bring them to $BRANCH_NAME the way its rules allow, for example with a pull request."
           fi
+          exit 1
 
       - name: Finalize success
         id: build

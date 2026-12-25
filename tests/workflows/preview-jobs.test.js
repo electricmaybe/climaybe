@@ -564,16 +564,16 @@ describe('preview jobs: generated workflows', () => {
     it(`${mode}: every preview and QA job names its permissions, at most what it needs`, () => {
       const max = {
         'pr-update.yml / prepare': { contents: 'read', 'pull-requests': 'read' },
-        'pr-update.yml / publish': { 'pull-requests': 'read' },
-        'pr-update.yml / comment-on-pr': { 'pull-requests': 'write' },
+        'pr-update.yml / publish': { contents: 'read', 'pull-requests': 'read' },
+        'pr-update.yml / comment-on-pr': { contents: 'read', 'pull-requests': 'write' },
         'pr-preview-redeploy.yml / gate': { 'pull-requests': 'write' },
         'pr-preview-redeploy.yml / prepare': { contents: 'read', 'pull-requests': 'read' },
-        'pr-preview-redeploy.yml / publish': { 'pull-requests': 'read' },
-        'pr-preview-redeploy.yml / comment-on-pr': { 'pull-requests': 'write' },
+        'pr-preview-redeploy.yml / publish': { contents: 'read', 'pull-requests': 'read' },
+        'pr-preview-redeploy.yml / comment-on-pr': { contents: 'read', 'pull-requests': 'write' },
         'pr-preview-redeploy.yml / acknowledge': { 'pull-requests': 'write' },
         'reusable-prepare-pr-preview.yml / build': { contents: 'read' },
-        'reusable-publish-pr-preview-store.yml / publish': { 'pull-requests': 'read' },
-        'reusable-comment-on-pr.yml / comment': { 'pull-requests': 'write' },
+        'reusable-publish-pr-preview-store.yml / publish': { contents: 'read', 'pull-requests': 'read' },
+        'reusable-comment-on-pr.yml / comment': { contents: 'read', 'pull-requests': 'write' },
         'reusable-share-theme.yml / prepare': { contents: 'read' },
         'reusable-share-theme.yml / share': {},
         'store-qa.yml / resolve': { 'pull-requests': 'read', checks: 'write' },
@@ -920,7 +920,7 @@ describe('branch names reach the scripts through env', () => {
 
   it('build: the assets go to the branch of the PR', () => {
     const step = stepOf(load('build/reusable-build.yml').jobs.build, 'Commit and push changes');
-    assert.deepStrictEqual(step.env, { BRANCH_NAME: '${{ github.head_ref || github.ref_name }}' });
+    assert.strictEqual(step.env.BRANCH_NAME, '${{ github.head_ref || github.ref_name }}');
     for (const branch of ['feature/a', 'fix-$(touch${IFS}ran)']) {
       const dir = tempDir();
       const workspace = join(dir, 'work');
