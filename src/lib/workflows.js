@@ -3,7 +3,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pc from 'picocolors';
 import { ensureBuildWorkflowDefaults } from './build-workflows.js';
-import { isNightlyHotfixEnabled } from './config.js';
+import { isNightlyHotfixEnabled, isStagingThemeSyncCheckEnabled } from './config.js';
 import { PRESERVE_CUSTOM_JOBS_FILES, mergeCustomJobs } from './workflow-custom-jobs.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -74,7 +74,7 @@ function copyWorkflow(srcDir, fileName, destDir) {
  * but for simplicity we track known filenames instead.
  */
 function getKnownWorkflowFiles() {
-  const dirs = ['shared', 'single', 'multi', 'preview', 'build', 'profile', 'linear', 'qa'];
+  const dirs = ['shared', 'single', 'multi', 'preview', 'build', 'profile', 'linear', 'qa', 'sync'];
   const files = new Set();
   for (const dir of dirs) {
     const dirPath = join(TEMPLATES_DIR, dir);
@@ -128,6 +128,7 @@ export function scaffoldWorkflows(mode = 'single', options = {}, cwd = process.c
     includeLinear = false,
     includeStoreQa = false,
     includeNightlyHotfix = isNightlyHotfixEnabled(cwd),
+    includeStagingThemeSyncCheck = isStagingThemeSyncCheckEnabled(cwd),
   } = options;
   const dest = ghWorkflowsDir(cwd);
   mkdirSync(dest, { recursive: true });
@@ -202,6 +203,15 @@ export function scaffoldWorkflows(mode = 'single', options = {}, cwd = process.c
     }
   }
 
+  // Check of the theme that follows staging is opt-in (config: staging_theme_sync_check: true).
+  // It starts when the Build Pipeline has completed.
+  if (includeStagingThemeSyncCheck) {
+    copyWorkflow(join(TEMPLATES_DIR, 'sync'), 'staging-theme-sync-check.yml', dest);
+    if (!includeBuild) {
+      console.log(pc.yellow('  Staging theme sync check: without the build workflows it starts only by hand.'));
+    }
+  }
+
   // Re-attach repo-specific jobs (e.g. a custom unit-tests job) to regenerated workflows.
   for (const [f, old] of Object.entries(previous)) {
     const p = join(dest, f);
@@ -219,6 +229,7 @@ export function scaffoldWorkflows(mode = 'single', options = {}, cwd = process.c
   console.log(pc.dim(`  Build workflows: ${includeBuild ? 'enabled' : 'disabled'}`));
   console.log(pc.dim(`  Profile workflows: ${includeProfile ? 'enabled' : 'disabled'}`));
   console.log(pc.dim(`  Nightly hotfix tag: ${includeNightlyHotfix ? 'enabled' : 'disabled'}`));
+  console.log(pc.dim(`  Staging theme sync check: ${includeStagingThemeSyncCheck ? 'enabled' : 'disabled'}`));
   console.log(pc.dim(`  Linear workflows: ${includeLinear ? 'enabled' : 'disabled'}`));
   console.log(pc.dim(`  Store QA workflows: ${includeStoreQa ? 'enabled' : 'disabled'}`));
 }

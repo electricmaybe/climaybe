@@ -4,6 +4,43 @@
 
 ---
 
+## Staging theme sync check (opt-in)
+
+New optional workflow `staging-theme-sync-check.yml` for repositories whose store theme follows `staging` through Shopify's GitHub integration. It compares that theme with the branch and fails with a list of files when they differ.
+
+**Switch it on**
+
+1. Set `"staging_theme_sync_check": true` in `climaybe.config.json` and the repository variable `STAGING_THEME_ID` to the id of the connected theme. Secrets: `SHOPIFY_STORE_URL` and the same Shopify keys as the preview workflows.
+2. Run `npx climaybe@latest update-workflows` and merge the result to `staging` and to the default branch. GitHub starts the automatic check only when the file is on the default branch.
+3. Optional: the repository variable `STAGING_THEME_SYNC_REPAIR=true` lets the automatic runs repair.
+
+**When it runs**
+
+- After the **Build Pipeline** run of a push to `staging` has completed (`workflow_run`). No job waits for another workflow, so one runner is enough. GitHub runs the version of the default branch.
+- A newer push cancels an older check. For this the workflow also has a `push` trigger; that run has no job and is shown as skipped.
+- By hand (`workflow_dispatch`, input `repair`): the current `staging`. Without the build workflows this is the only way.
+- It compares the commit the build ran on, plus the asset commit the build pushed. When the theme differs, it is pulled again every 30 seconds for up to 2 minutes, because Shopify needs some time after a push.
+
+**Jobs.** `prepare` reads the files of that commit and has no store secret. `compare` has the store token and no checkout; it gets the files as data.
+
+**What is compared.** All theme files, so an earlier push that did not arrive is found too. `differs`, `missing` (not on the theme) and `extra` (only on the theme) all fail the run. The summary has the number of files compared and each count. JSON is compared by value.
+
+**Files that merchants edit** are not compared and never pushed: JSON templates, section groups (`sections/*.json`), `config/settings_data.json`, `config/markets.json`. The summary says how many there are. A missed sync that touches only these files is not found. Store texts (`locales/*.json` without `.schema.json`) are compared, but a repair does not overwrite them.
+
+**Results**
+
+| Case | Result |
+| --- | --- |
+| Compared and the same | green |
+| Different files | red, with the list |
+| Nothing compared: no theme id, missing secret, theme not readable, pull failed, no files, build failed, newer theme changes on `staging` | red, with the reason |
+| The workflow file is there, but `staging_theme_sync_check` is not `true` on the default branch | red, with the reason; `update-workflows` removes the file |
+| Build cancelled (a newer push replaced it) | the whole run is skipped |
+
+**Repair (opt-in).** Pushes only the differing and missing files to `STAGING_THEME_ID`, with `--nodelete`. Right before the push it checks that `staging` has no newer commit and reads the role of the theme: only an unpublished theme is repaired. Then it compares again. Extra files stay and keep the run red.
+
+Covered by `tests/lib/staging-theme-sync-check.test.js`.
+
 ## Lighthouse: dev kit config is for local runs (EM-4369)
 
 - `shopify/lighthouse-ci-action@v1` writes `lighthouserc.yml` with the store preview URLs and runs a bare `lhci autorun`. lhci loads the first config name it finds, and the dev kit's `.lighthouserc.js` comes before `lighthouserc.yml`. `lighthouse.yml` already removes every local config from the runner workspace before the action; a test now runs that step and checks the result with lhci's own config lookup.
