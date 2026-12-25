@@ -4,6 +4,13 @@
 
 ---
 
+## Lighthouse: dev kit config is for local runs (EM-4369)
+
+- `shopify/lighthouse-ci-action@v1` writes `lighthouserc.yml` with the store preview URLs and runs a bare `lhci autorun`. lhci loads the first config name it finds, and the dev kit's `.lighthouserc.js` comes before `lighthouserc.yml`. `lighthouse.yml` already removes every local config from the runner workspace before the action; a test now runs that step and checks the result with lhci's own config lookup.
+- The dev kit's `.lighthouserc.js` now starts `shopify theme dev` (was `shopify theme serve`, which no longer exists) and reads `port` and `default_store` from `climaybe.config.json`. Thresholds are unchanged.
+- `climaybe update` replaces an unchanged generated `.lighthouserc.js`; one changed by hand is kept and reported. `update` also no longer resets a custom `port` to 9295.
+- Covered by `tests/lib/lighthouse-config.test.js`.
+
 ## Release tagging and Create Release are safe to re-run (EM-4370)
 
 - `version-bump.yml` pushes the version commit and its tag with one `git push --atomic` (up to 3 attempts). If the tag is refused, main does not get the version commit either. Before, these were two pushes, so a refused tag left a version commit without a tag.

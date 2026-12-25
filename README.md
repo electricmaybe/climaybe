@@ -155,7 +155,7 @@ Also runs automatically from `init` / `reinit`, `update`, `add-store`, and `ensu
 
 Refresh all climaybe-managed project files from your installed CLI version:
 - GitHub workflows
-- root dev-kit files (`.theme-check.yml`, `.shopifyignore`, `.prettierrc`, `.lighthouserc.js`, `.gitignore`)
+- root dev-kit files (`.theme-check.yml`, `.shopifyignore`, `.prettierrc`, `.lighthouserc.js`, `.gitignore`); a `.lighthouserc.js` you changed by hand is kept and reported
 - `package.json` managed deps (`climaybe`, `tailwindcss`)
 - optional `.vscode/tasks.json` (if enabled)
 - optional commitlint + Husky files (if enabled)
@@ -513,7 +513,7 @@ Optional local-development bundle, enabled during `climaybe init` (default: yes)
 | `.theme-check.yml` | Theme Check defaults (`theme-check:recommended`); ignores `node_modules/` and generated `_styles/` output |
 | `.shopifyignore` | Keeps dev-only files out of theme uploads (`_scripts`, `_styles`, `stores`, editor/AI config, `init.sh`, `feature_list.json`, docs, package files, …) |
 | `.prettierrc` | Prettier with the Shopify Liquid plugin |
-| `.lighthouserc.js` | Lighthouse CI config: local URL, start command, and score thresholds |
+| `.lighthouserc.js` | Lighthouse config for **local** runs (`lhci autorun`): starts `shopify theme dev` on `port` from `climaybe.config.json` and warns below the score thresholds. CI does not use it: `lighthouse.yml` removes it in the runner so the Lighthouse action's own config is loaded. A copy you changed by hand is never replaced |
 | `.vscode/tasks.json` *(optional)* | One background task that runs `climaybe serve` (added only if you opt in) |
 | `.gitignore` | A managed block is merged in (editor dirs, `node_modules`, generated `assets/index.js` + `assets/style.css` + `assets/critical.css`, `.shopify`, `.vercel`) |
 | `package.json` | Ensures the `climaybe` dependency and `tailwindcss` devDependency exist; fills default name/description/author if missing |
