@@ -54,7 +54,7 @@ function run(step, dir, env = {}, path = process.env.PATH) {
   return { status: r.status, log: `${r.stdout}${r.stderr}`, outputs, summary: readFileSync(join(dir, 'summary'), 'utf8') };
 }
 
-describe('compiled files are committed on long-lived branches only', () => {
+describe('compiled files are committed on long-lived branches and on PRs into main only', () => {
   const decide = (branch) => run(stepOf(BRANCH_BUILD, 'Decide whether to commit'), tempDir(), { BRANCH_NAME: branch }).outputs.commit;
 
   it('the branches are the base branches of pr-update.yml', () => {
@@ -82,6 +82,186 @@ describe('compiled files are committed on long-lived branches only', () => {
     const sync = on(load('multi/main-to-staging-stores.yml')).workflow_run;
     assert.ok(sync.workflows.includes(load('build/build-pipeline.yml').name));
     assert.deepStrictEqual(sync.branches, ['main']);
+  });
+});
+
+describe('a branch that commits compiled files builds everything it has sources for', () => {
+  const plan = (env) => run(stepOf(BRANCH_BUILD, 'Decide which build steps'), tempDir(), { COMMIT: 'false', SCRIPTS: 'false', TW: 'false', HAS_SCR: 'true', HAS_STY: 'true', ...env }).outputs;
+
+  it('there, a push without a script change still builds the scripts', () => {
+    assert.deepStrictEqual(plan({ COMMIT: 'true' }), { build_ran: 'true', run_scripts: 'true', run_tailwind: 'true' });
+    assert.deepStrictEqual(plan({ COMMIT: 'true', TW: 'true' }), { build_ran: 'true', run_scripts: 'true', run_tailwind: 'true' });
+  });
+
+  it('a step without source files stays off', () => {
+    assert.deepStrictEqual(plan({ COMMIT: 'true', HAS_SCR: 'false' }), { build_ran: 'true', run_scripts: 'false', run_tailwind: 'true' });
+    assert.deepStrictEqual(plan({ COMMIT: 'true', HAS_SCR: 'false', HAS_STY: 'false' }), { build_ran: 'false', run_scripts: 'false', run_tailwind: 'false' });
+  });
+
+  it('on any other branch the changed files decide, as before', () => {
+    assert.deepStrictEqual(plan({ TW: 'true' }), { build_ran: 'true', run_scripts: 'false', run_tailwind: 'true' });
+    assert.deepStrictEqual(plan({}), { build_ran: 'false', run_scripts: 'false', run_tailwind: 'false' });
+  });
+
+  it('the decision to commit comes first, and always', () => {
+    const names = BRANCH_BUILD.steps.map((s) => s.name);
+    const commit = stepOf(BRANCH_BUILD, 'Decide whether to commit');
+    assert.ok(!commit.if);
+    for (const later of ['Detect changed paths', 'Decide which build steps to run']) assert.ok(names.indexOf(commit.name) < names.indexOf(later), later);
+    assert.strictEqual(stepOf(BRANCH_BUILD, 'Decide which build steps').env.COMMIT, '${{ steps.commit.outputs.commit }}');
+    // The filter asks the API on a PR and has no permission for that; it is not needed there.
+    assert.strictEqual(stepOf(BRANCH_BUILD, 'Detect changed paths').if, "steps.commit.outputs.commit != 'true'");
+  });
+
+  it('a bot push to live-*, which builds nothing, does not cancel a running build', () => {
+    const cancel = load('build/build-pipeline.yml').concurrency['cancel-in-progress'];
+    assert.strictEqual(cancel, "${{ !(startsWith(github.ref_name, 'live-') && contains(github.actor, '[bot]')) }}");
+    assert.ok(load('build/build-pipeline.yml').jobs.build.if.includes("!(startsWith(github.ref_name, 'live-') && contains(github.actor, '[bot]'))"), 'the same condition skips the build');
+  });
+});
+
+describe('a PR into main carries the compiled files', () => {
+  const MESSAGE = 'chore(assets): update compiled javascript and css';
+  const mainPr = () => load('build/main-pr-build.yml');
+
+  it('runs when such a PR is opened, updated or moved to main', () => {
+    const wf = mainPr();
+    assert.deepStrictEqual(Object.keys(on(wf)), ['pull_request']);
+    assert.deepStrictEqual(on(wf).pull_request, { types: ['opened', 'synchronize', 'reopened', 'edited'], branches: ['main'] });
+    const { build } = wf.jobs;
+    assert.strictEqual(build.uses, './.github/workflows/reusable-build.yml');
+    assert.deepStrictEqual(build.permissions, { contents: 'write' });
+    assert.deepStrictEqual(wf.permissions, {});
+    assert.ok(!build.secrets);
+    assert.match(build.if, /head\.repo\.full_name == github\.repository/);
+    // An edited title starts nothing and cancels nothing.
+    assert.match(build.if, /github\.event\.action != 'edited' \|\| github\.event\.changes\.base/);
+    assert.match(wf.concurrency.group, /github\.event\.action == 'edited' && !github\.event\.changes\.base && github\.run_id/);
+  });
+
+  it('only a PR of this repository into main gets a commit', () => {
+    const decide = (env) => run(stepOf(BRANCH_BUILD, 'Decide whether to commit'), tempDir(), { GITHUB_REPOSITORY: 'o/r', HEAD_REPO: 'o/r', BRANCH_NAME: 'hotfix/x', ...env }).outputs.commit;
+    assert.strictEqual(decide({ BASE_REF: 'main' }), 'true');
+    for (const base of ['staging', 'develop', 'live-a', 'staging-a', 'main-2', '']) assert.strictEqual(decide({ BASE_REF: base }), 'false', base);
+    for (const branch of ['hotfix/x', 'main']) assert.strictEqual(decide({ BASE_REF: 'main', HEAD_REPO: 'fork/r', BRANCH_NAME: branch }), 'false', `fork ${branch}`);
+    const { env } = stepOf(BRANCH_BUILD, 'Decide whether to commit');
+    assert.strictEqual(env.BASE_REF, '${{ github.base_ref }}');
+    assert.strictEqual(env.HEAD_REPO, '${{ github.event.pull_request.head.repo.full_name }}');
+  });
+
+  it('builds the PR commit, not the merge with main', () => {
+    assert.strictEqual(BRANCH_BUILD.steps[0].with.ref, "${{ github.base_ref == 'main' && github.event.pull_request.head.sha || '' }}");
+  });
+
+  /** A bare origin and a shallow clone at the built commit, with fresh compiled files. */
+  function repo(branch) {
+    const dir = tempDir();
+    const sh = (script, cwd = dir) => {
+      const r = spawnSync('bash', ['-ec', script], { cwd, encoding: 'utf8', env: { ...process.env, B: branch, GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'user.email', GIT_CONFIG_VALUE_0: 't@example.com', GIT_CONFIG_KEY_1: 'user.name', GIT_CONFIG_VALUE_1: 't' } });
+      assert.strictEqual(r.status, 0, r.stderr);
+      return r.stdout.trim();
+    };
+    sh(`git init -q --bare origin.git
+git init -q dev && cd dev && mkdir assets
+echo old > assets/style.css && echo old > assets/index.js && git add . && git commit -q -m base
+git commit -q --allow-empty -m work && cd ..
+git --git-dir origin.git fetch -q "$PWD/dev" "+HEAD:refs/heads/$B"
+git clone -q --depth 1 --branch "$B" "file://$PWD/origin.git" work
+echo new > work/assets/style.css && echo new > work/assets/index.js`);
+    const step = stepOf(BRANCH_BUILD, 'Commit and push changes');
+    return {
+      dir,
+      sh,
+      // Fetched, not pushed: a pre-push hook of the machine plays no part.
+      dev: (script) => sh(`${script}\ngit --git-dir ../origin.git fetch -q "$PWD" "+HEAD:refs/heads/$B"`, join(dir, 'dev')),
+      commit: (env = {}) => run(step, join(dir, 'work'), { BRANCH_NAME: branch, GITHUB_REPOSITORY: 'o/r', ...env }),
+      show: (what) => sh(`git --git-dir origin.git show "$B:${what}"`),
+      log: () => sh('git --git-dir origin.git log --format=%s "$B"').split('\n'),
+      refuse: () => {
+        const hook = join(dir, 'origin.git', 'hooks', 'pre-receive');
+        write(dir, { 'origin.git/hooks/pre-receive': '#!/bin/sh\necho "GH006: Protected branch update failed" >&2\nexit 1\n' });
+        chmodSync(hook, 0o755);
+      },
+    };
+  }
+  const PR = { BASE_REF: 'main' };
+
+  it('the files are committed on the PR branch', () => {
+    const r = repo('hotfix/x');
+    const out = r.commit(PR);
+    assert.strictEqual(out.status, 0, out.log);
+    assert.strictEqual(r.show('assets/style.css'), 'new');
+    assert.deepStrictEqual(r.log(), [MESSAGE, 'work', 'base']);
+  });
+
+  it('the branch build was faster with the same files: nothing to do', () => {
+    const r = repo('staging');
+    r.dev(`echo new > assets/style.css; echo new > assets/index.js; git commit -qam '${MESSAGE}'`);
+    for (const env of [PR, {}]) {
+      const out = r.commit(env);
+      assert.strictEqual(out.status, 0, out.log);
+      assert.deepStrictEqual(r.log(), [MESSAGE, 'work', 'base']);
+    }
+  });
+
+  it('the PR has a newer commit: its own run does it', () => {
+    const r = repo('hotfix/x');
+    r.dev('git commit -q --allow-empty -m newer');
+    const out = r.commit(PR);
+    assert.strictEqual(out.status, 0, out.log);
+    assert.deepStrictEqual(r.log(), ['newer', 'work', 'base']);
+  });
+
+  it('the PR branch was rewritten: nothing is pushed', () => {
+    const r = repo('hotfix/x');
+    r.dev('git commit -q --amend --allow-empty -m rewritten');
+    const out = r.commit(PR);
+    assert.strictEqual(out.status, 0, out.log);
+    assert.deepStrictEqual(r.log(), ['rewritten', 'base']);
+  });
+
+  it('a merged and deleted branch is not created again', () => {
+    const r = repo('hotfix/x');
+    r.sh('git --git-dir origin.git update-ref -d "refs/heads/$B"');
+    const out = r.commit(PR);
+    assert.strictEqual(out.status, 0, out.log);
+    assert.strictEqual(r.sh('git --git-dir origin.git for-each-ref'), '');
+  });
+
+  it('a push to a long-lived branch adds the files on top of a newer commit', () => {
+    const r = repo('staging');
+    r.dev('echo docs > README.md; echo other > assets/style.css; git add .; git commit -q -m docs');
+    const out = r.commit();
+    assert.strictEqual(out.status, 0, out.log);
+    assert.deepStrictEqual(r.log(), [MESSAGE, 'docs', 'work', 'base']);
+    assert.strictEqual(r.show('assets/style.css'), 'new');
+    assert.strictEqual(r.show('README.md'), 'docs');
+  });
+
+  it('main refuses the push: the job stops and says what to do', () => {
+    const r = repo('main');
+    r.refuse();
+    const out = r.commit();
+    assert.strictEqual(out.status, 1, out.log);
+    const error = out.log.split('\n').find((l) => l.startsWith('::error'));
+    assert.match(error, /main still has the old CSS and JS/);
+    assert.match(error, /pull request into main/);
+    assert.match(error, /--allow-empty/);
+    assert.match(error, /Keep the branch protection/);
+    assert.strictEqual((out.log.match(/GH006/g) || []).length, 1, 'no second try');
+    assert.deepStrictEqual(r.log(), ['work', 'base']);
+    const readme = readFileSync(join(process.cwd(), 'README.md'), 'utf8');
+    assert.match(readme, /^#+ Compiled files on a protected `main`$/m);
+  });
+
+  it('another branch refuses the push: the message names it', () => {
+    for (const [branch, env] of [['live-a', {}], ['hotfix/x', PR]]) {
+      const r = repo(branch);
+      r.refuse();
+      const out = r.commit(env);
+      assert.strictEqual(out.status, 1, out.log);
+      assert.ok(out.log.split('\n').some((l) => l.startsWith('::error') && l.includes(branch)), out.log);
+    }
   });
 });
 
@@ -222,8 +402,9 @@ describe('preview build: the steps', () => {
   });
 
   it('packs what the branch build commits', () => {
-    const commits = [...stepOf(BRANCH_BUILD, 'Commit and push changes').run.matchAll(/git add -f (\S+)/g)].map((m) => m[1]);
-    const packs = /for FILE in (assets\/.*); do/.exec(stepOf(BUILD, 'Pack the compiled files').run)[1].split(' ');
+    const files = (step) => /for FILE in (assets\/.*); do/.exec(step.run)[1].split(' ');
+    const commits = files(stepOf(BRANCH_BUILD, 'Commit and push changes'));
+    const packs = files(stepOf(BUILD, 'Pack the compiled files'));
     assert.deepStrictEqual(packs, commits);
   });
 });
