@@ -1,16 +1,19 @@
+import '../clear-git-env.js';
 import {
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readlinkSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
+import { isAbsolute, join, relative } from 'node:path';
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import { spawnSync } from 'node:child_process';
@@ -21,7 +24,13 @@ import {
   scaffoldHarness,
   HARNESS_FILES,
 } from '../../src/lib/harness.js';
-import { AI_RULES_ENTRY, createBridge, scaffoldAiConfig } from '../../src/lib/cursor-bundle.js';
+import {
+  AI_RULES_ENTRY,
+  AI_SKILLS_DIR,
+  HARNESS_SKILL_LINKS,
+  createBridge,
+  scaffoldAiConfig,
+} from '../../src/lib/cursor-bundle.js';
 
 function hashFile(path) {
   return createHash('sha256').update(readFileSync(path)).digest('hex');
@@ -404,6 +413,183 @@ describe('PR base branch rule', () => {
       assert.match(readFileSync(join(dir, '.config/ai/rules/00-rule-index.mdc'), 'utf-8'), /branch-and-pr-rules\.mdc/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('harness skill links + AGENTS.md (Codex)', () => {
+  let cwd;
+
+  function setup() {
+    cwd = mkdtempSync(join(tmpdir(), 'climaybe-harness-skills-'));
+    writeFileSync(join(cwd, 'package.json'), JSON.stringify({ name: 'theme' }), 'utf-8');
+    writeSingleStoreConfig(cwd);
+    return cwd;
+  }
+
+  function teardown() {
+    if (cwd && existsSync(cwd)) rmSync(cwd, { recursive: true, force: true });
+  }
+
+  function installSkills(dir) {
+    mkdirSync(join(dir, AI_SKILLS_DIR, 'commit'), { recursive: true });
+    writeFileSync(join(dir, AI_SKILLS_DIR, 'commit', 'SKILL.md'), 'commit skill\n', 'utf-8');
+  }
+
+  /** True when `link` resolves to `.config/ai/skills` (symlink) or holds a copy of it. */
+  function assertLinkedToSkills(dir, link) {
+    const full = join(dir, link);
+    const st = lstatSync(full);
+    if (st.isSymbolicLink()) {
+      assert.strictEqual(realpathSync(full), realpathSync(join(dir, AI_SKILLS_DIR)), `${link} target`);
+      assert.ok(!isAbsolute(readlinkSync(full)) || process.platform === 'win32', `${link} should be relative`);
+    }
+    assert.strictEqual(readFileSync(join(full, 'commit', 'SKILL.md'), 'utf-8'), 'commit skill\n');
+  }
+
+  it('creates AGENTS.md, CLAUDE.md and both skill links in a fresh theme', () => {
+    const dir = setup();
+    try {
+      installSkills(dir);
+      const result = scaffoldHarness({ cwd: dir, climaybeVersion: '0.0.0', date: '2026-01-01' });
+
+      assert.deepStrictEqual(HARNESS_SKILL_LINKS, ['.claude/skills', '.agents/skills']);
+      for (const link of HARNESS_SKILL_LINKS) {
+        assertLinkedToSkills(dir, link);
+        assert.ok(result.created.some((c) => c.startsWith(link)), `${link} reported as created`);
+      }
+      assert.ok(result.created.includes('AGENTS.md'));
+      assert.ok(result.created.includes('CLAUDE.md'));
+      assert.match(readFileSync(join(dir, 'CLAUDE.md'), 'utf-8'), /AGENTS\.md/);
+      assert.match(readFileSync(join(dir, 'AGENTS.md'), 'utf-8'), /Codex/);
+    } finally {
+      teardown();
+    }
+  });
+
+  it('never overwrites existing AGENTS.md, CLAUDE.md or skill folders/links', () => {
+    const dir = setup();
+    try {
+      installSkills(dir);
+      writeFileSync(join(dir, 'AGENTS.md'), 'my agents\n', 'utf-8');
+      writeFileSync(join(dir, 'CLAUDE.md'), 'my claude\n', 'utf-8');
+      // Real folder with the user's own skill.
+      mkdirSync(join(dir, '.claude', 'skills', 'mine'), { recursive: true });
+      writeFileSync(join(dir, '.claude', 'skills', 'mine', 'SKILL.md'), 'mine\n', 'utf-8');
+      // Foreign symlink pointing somewhere else.
+      mkdirSync(join(dir, 'other-skills'));
+      mkdirSync(join(dir, '.agents'));
+      symlinkSync(join('..', 'other-skills'), join(dir, '.agents', 'skills'));
+
+      const before = {
+        agents: hashFile(join(dir, 'AGENTS.md')),
+        claude: hashFile(join(dir, 'CLAUDE.md')),
+        mine: hashFile(join(dir, '.claude', 'skills', 'mine', 'SKILL.md')),
+      };
+      const result = scaffoldHarness({ cwd: dir, climaybeVersion: '0.0.0', date: '2026-01-01' });
+
+      for (const p of ['AGENTS.md', 'CLAUDE.md', '.claude/skills', '.agents/skills']) {
+        assert.ok(result.skipped.includes(p), `${p} should be skipped`);
+        assert.ok(!result.created.some((c) => c.startsWith(p)), `${p} must not be created`);
+      }
+      assert.strictEqual(hashFile(join(dir, 'AGENTS.md')), before.agents);
+      assert.strictEqual(hashFile(join(dir, 'CLAUDE.md')), before.claude);
+      assert.ok(!lstatSync(join(dir, '.claude', 'skills')).isSymbolicLink());
+      assert.strictEqual(hashFile(join(dir, '.claude', 'skills', 'mine', 'SKILL.md')), before.mine);
+      assert.ok(!existsSync(join(dir, '.claude', 'skills', 'commit')));
+      assert.strictEqual(readlinkSync(join(dir, '.agents', 'skills')), join('..', 'other-skills'));
+
+      // The AI-config pass must not touch them either.
+      scaffoldAiConfig(dir, { editors: ['claude', 'agents'], harness: true });
+      assert.ok(!lstatSync(join(dir, '.claude', 'skills')).isSymbolicLink());
+      assert.strictEqual(readlinkSync(join(dir, '.agents', 'skills')), join('..', 'other-skills'));
+      assert.strictEqual(hashFile(join(dir, 'AGENTS.md')), before.agents);
+    } finally {
+      teardown();
+    }
+  });
+
+  it('is idempotent: a second run keeps the links and reports them as skipped', () => {
+    const dir = setup();
+    try {
+      installSkills(dir);
+      scaffoldHarness({ cwd: dir, climaybeVersion: '0.0.0', date: '2026-01-01' });
+      const second = scaffoldHarness({ cwd: dir, climaybeVersion: '0.0.0', date: '2026-01-01' });
+      assert.strictEqual(second.created.length, 0);
+      for (const link of HARNESS_SKILL_LINKS) {
+        assert.ok(second.skipped.includes(link));
+        assertLinkedToSkills(dir, link);
+      }
+    } finally {
+      teardown();
+    }
+  });
+
+  it('waits for .config/ai/skills, then the AI-config pass creates the links (init order)', () => {
+    const dir = setup();
+    try {
+      const result = scaffoldHarness({ cwd: dir, climaybeVersion: '0.0.0', date: '2026-01-01' });
+      for (const link of HARNESS_SKILL_LINKS) {
+        assert.ok(!existsSync(join(dir, link)), `${link} must not dangle before skills exist`);
+        assert.ok(result.skillLinks.some((l) => l.link === link && l.mode === 'pending'));
+      }
+
+      const ai = scaffoldAiConfig(dir, { editors: ['claude', 'agents'], harness: true });
+      for (const link of HARNESS_SKILL_LINKS) {
+        assert.ok(lstatSync(join(dir, link)).isSymbolicLink() || lstatSync(join(dir, link)).isDirectory());
+        assert.ok(existsSync(join(dir, link, 'linear-create-task', 'SKILL.md')), `${link} exposes bundled skills`);
+        assert.ok(ai.bridges.some((b) => b.link === link));
+      }
+    } finally {
+      teardown();
+    }
+  });
+
+  it('AI-config pass without harness does not create skill links', () => {
+    const dir = setup();
+    try {
+      scaffoldAiConfig(dir, { editors: ['cursor'], harness: false });
+      for (const link of HARNESS_SKILL_LINKS) assert.ok(!existsSync(join(dir, link)));
+    } finally {
+      teardown();
+    }
+  });
+
+  it('--dry-run lists skill links but writes nothing', () => {
+    const dir = setup();
+    try {
+      installSkills(dir);
+      const result = scaffoldHarness({ cwd: dir, dryRun: true, markEnabled: false });
+      for (const link of HARNESS_SKILL_LINKS) {
+        assert.ok(result.created.includes(link));
+        assert.throws(() => lstatSync(join(dir, link)));
+      }
+    } finally {
+      teardown();
+    }
+  });
+
+  it('harness text: Linear → Build → one draft PR, no Bugbot / single-tool wording', () => {
+    const dir = setup();
+    try {
+      scaffoldHarness({ cwd: dir, climaybeVersion: '0.0.0', date: '2026-01-01' });
+      scaffoldAiConfig(dir, { editors: ['cursor'], harness: true });
+      const texts = {
+        'AGENTS.md': readFileSync(join(dir, 'AGENTS.md'), 'utf-8'),
+        'CLAUDE.md': readFileSync(join(dir, 'CLAUDE.md'), 'utf-8'),
+        'agent-harness.mdc': readFileSync(join(dir, '.config/ai/rules/agent-harness.mdc'), 'utf-8'),
+        'branch-and-pr-rules.mdc': readFileSync(join(dir, '.config/ai/rules/branch-and-pr-rules.mdc'), 'utf-8'),
+      };
+      for (const [name, body] of Object.entries(texts)) {
+        assert.doesNotMatch(body, /bugbot/i, `${name} must not mention Bugbot`);
+        assert.doesNotMatch(body, /Grok Bot/, `${name} must not list a fixed set of tools`);
+      }
+      assert.match(texts['AGENTS.md'], /Linear issue → Build session → one draft PR/);
+      assert.match(texts['AGENTS.md'], /Coding sessions do not write to Linear/);
+      assert.match(texts['AGENTS.md'], /`\.claude\/skills`, `\.agents\/skills`/);
+      assert.match(texts['branch-and-pr-rules.mdc'], /one draft PR/);
+    } finally {
+      teardown();
     }
   });
 });

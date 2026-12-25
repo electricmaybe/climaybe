@@ -26,6 +26,15 @@ export const AI_CONFIG_DIR = '.config/ai';
 /** Canonical entry doc that the flat editor files (AGENTS.md, CLAUDE.md, …) point at. */
 export const AI_RULES_ENTRY = `${AI_CONFIG_DIR}/rules.md`;
 
+/** Shared skills folder that agent skill links point at. */
+export const AI_SKILLS_DIR = `${AI_CONFIG_DIR}/skills`;
+
+/**
+ * Skill folders that coding agents look in (Claude Code, Codex and other AGENTS.md agents).
+ * The harness links each one to {@link AI_SKILLS_DIR}.
+ */
+export const HARNESS_SKILL_LINKS = ['.claude/skills', '.agents/skills'];
+
 /** When harness is enabled, Claude/AGENTS bridges point at the constitution file. */
 export const HARNESS_AGENTS_ENTRY = 'AGENTS.md';
 
@@ -85,7 +94,8 @@ file or symlink, so there is a single source of truth and nothing to duplicate.
 
 Edit files under \`${AI_CONFIG_DIR}/\` only. Bridges (\`.cursor\`, \`.windsurf\`,
 \`.clinerules\`, \`AGENTS.md\`, \`CLAUDE.md\`, \`.github/copilot-instructions.md\`) point back
-here, so a change is picked up by every editor at once.
+here, so a change is picked up by every editor at once. With the harness on,
+\`.claude/skills\` and \`.agents/skills\` link to \`${AI_CONFIG_DIR}/skills/\` too.
 `;
 
 const isWindows = process.platform === 'win32';
@@ -171,6 +181,32 @@ export function createBridge(cwd, { link, target, kind }) {
 }
 
 /**
+ * Link `.claude/skills` and `.agents/skills` to `.config/ai/skills`.
+ * Symlink first; copy where the platform blocks symlinks.
+ * Never touches a path that already exists (file, folder or any symlink).
+ *
+ * @param {string} [cwd]
+ * @param {{ dryRun?: boolean }} [opts]
+ * @returns {Array<{ link: string, mode: 'symlink' | 'copy' | 'would-create' | 'exists' | 'pending' }>}
+ *   `pending` = `.config/ai/skills` is not installed yet, so nothing was linked.
+ */
+export function linkHarnessSkills(cwd = process.cwd(), { dryRun = false } = {}) {
+  const targetExists = existsSync(join(cwd, AI_SKILLS_DIR));
+  return HARNESS_SKILL_LINKS.map((link) => {
+    try {
+      lstatSync(join(cwd, link));
+      return { link, mode: 'exists' };
+    } catch {
+      // absent — safe to create
+    }
+    if (!targetExists) return { link, mode: 'pending' };
+    if (dryRun) return { link, mode: 'would-create' };
+    const { mode } = createBridge(cwd, { link, target: AI_SKILLS_DIR, kind: 'dir' });
+    return { link, mode };
+  });
+}
+
+/**
  * Install the Electric Maybe AI bundle into `.config/ai/` (single source of truth) and
  * create bridge files/symlinks for the chosen editors.
  *
@@ -203,6 +239,11 @@ export function scaffoldAiConfig(cwd = process.cwd(), { editors = ['cursor'], ha
       const result = createBridge(cwd, { ...bridge, target });
       bridges.push(result);
       if (result.warning) warnings.push(result.warning);
+    }
+  }
+  if (harnessEnabled) {
+    for (const result of linkHarnessSkills(cwd)) {
+      if (result.mode === 'symlink' || result.mode === 'copy') bridges.push(result);
     }
   }
   return { ok: true, editors: selected, bridges, warnings };

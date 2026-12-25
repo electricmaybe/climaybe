@@ -61,7 +61,7 @@ When this theme has component tokens (`03.01` / `03.02` or equivalent), they map
 3. Set **tone** on the section root from the intersection of Figma modes and this theme’s `color-schema-*`.
 4. Children: semantic roles only. Buttons/inputs: atoms when present.
 
-Then read `figma-design-system.mdc` and `tailwindcss-rules.mdc`.
+Then follow the shared `design-to-theme` skill (pointer: `figma-design-system.mdc`) and read `tailwindcss-rules.mdc`.
 
 ## Forbidden
 

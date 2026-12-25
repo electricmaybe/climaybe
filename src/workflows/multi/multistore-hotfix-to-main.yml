@@ -26,18 +26,11 @@ jobs:
     runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: write
+      issues: write
     env:
+      SOURCE: ${{ github.event.workflow_run.head_branch || github.ref_name }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - name: Resolve source branch ref
-        id: ref
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_run" ]; then
-            echo "branch=${{ github.event.workflow_run.head_branch }}" >> $GITHUB_OUTPUT
-          else
-            echo "branch=${{ github.ref_name }}" >> $GITHUB_OUTPUT
-          fi
-
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -68,9 +61,7 @@ jobs:
       - name: Check if backport is needed
         id: check
         run: |
-          SOURCE="${{ steps.ref.outputs.branch }}"
-          SOURCE_ALIAS="${SOURCE#staging-}"
-          SOURCE_ALIAS="${SOURCE_ALIAS#live-}"
+          SOURCE_ALIAS="${SOURCE#*-}"
           DEFAULT_ALIAS="${{ steps.default_store.outputs.alias }}"
 
           # Do not backport when this push was a merge FROM main (staging-* or live-*; would loop)
@@ -129,76 +120,207 @@ jobs:
           fi
 
       - name: Merge into main and push
+        id: backport
         if: steps.check.outputs.needs_backport == 'true'
+        env:
+          IS_DEFAULT: ${{ steps.check.outputs.is_default_store }}
         run: |
-          SOURCE="${{ steps.ref.outputs.branch }}"
-          IS_DEFAULT="${{ steps.check.outputs.is_default_store }}"
+          set -eo pipefail
+          alias=${SOURCE#*-}
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          report="$RUNNER_TEMP/hotfix-files"
+          : > "$report"
 
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-
           git fetch origin
           git checkout main
-          # Version-only conflicts: live-* lags main's release version in
-          # package.json and config/settings_schema.json. Resolve ONLY those
-          # conflict hunks to main's side (git merge-file --ours keeps every
-          # non-conflicting change from $SOURCE). Any other conflict still fails.
-          VERSION_FILES="package.json config/settings_schema.json"
-          if ! git merge origin/$SOURCE --no-ff --no-commit; then
-            UNMERGED=$(git diff --name-only --diff-filter=U)
-            if [ -z "$UNMERGED" ]; then
-              echo "::error::git merge of $SOURCE failed without conflicts; resolve manually."
-              git merge --abort 2>/dev/null || true
+          source_sha=$(git rev-parse "origin/$SOURCE")
+          echo "sha=$source_sha" >> "$GITHUB_OUTPUT"
+          if ! git merge --no-ff --no-commit "$source_sha"; then
+            git diff --name-only --diff-filter=U > "$report"
+            if [ ! -s "$report" ]; then
+              echo "::error::git merge of $SOURCE failed without conflicts."
               exit 1
             fi
-            for f in $UNMERGED; do
-              # Non-default store: config/, templates/, sections/ are restored
-              # from main right after the merge (see below), so take main's side
-              # for conflicts there too. Code (snippets/, assets/, stores/<alias>/)
-              # still merges normally.
-              if [ "$IS_DEFAULT" != "true" ]; then
-                case "$f" in
-                  config/*|templates/*|sections/*)
-                    git checkout --ours -- "$f" && git add "$f"
-                    echo "Non-default store: kept main's $f."
-                    continue ;;
-                esac
-              fi
-              case " $VERSION_FILES " in
-                *" $f "*) ;;
-                *) echo "::error::Unexpected merge conflict in $f; resolve manually."; git merge --abort; exit 1 ;;
-              esac
-              git show ":1:$f" > /tmp/base 2>/dev/null || : > /tmp/base
-              git show ":2:$f" > /tmp/ours
-              git show ":3:$f" > /tmp/theirs
-              # Every conflicting line must be a version field.
-              BAD=$(git merge-file -p /tmp/ours /tmp/base /tmp/theirs | \
-                awk '/^<<<<<<< /{c=1;next} /^>>>>>>> /{c=0;next} /^=======$/{next} c' | \
-                grep -vE '^[[:space:]]*"(theme_)?version"[[:space:]]*:' || true)
-              if [ -n "$BAD" ]; then
-                echo "::error::Non-version conflict in $f; resolve manually:"; echo "$BAD"
-                git merge --abort; exit 1
-              fi
-              git merge-file -p --ours /tmp/ours /tmp/base /tmp/theirs > "$f"
-              git add "$f"
-              echo "Resolved version-only conflict in $f (kept main's version)."
-            done
           fi
+
+          # Restore the entire protected diff, including additions, deletions and
+          # unmerged paths. Disable rename detection to inspect both sides of moves.
+          git diff --cached HEAD --no-renames --name-only -z > "$scratch/paths"
+          while IFS= read -r -d '' f; do
+            case "$f" in
+              stores/"$alias"/*) continue ;;
+              stores/*) ;;
+              config/settings_schema.json) continue ;;
+              config/*.json|templates/*.json|sections/*.json)
+                if [ "$IS_DEFAULT" = true ]; then continue; fi
+                echo "Non-default store: kept main's $f." ;;
+              *) continue ;;
+            esac
+            git --literal-pathspecs restore --source=HEAD --staged --worktree -- "$f"
+          done < "$scratch/paths"
+
+          git diff --name-only --diff-filter=U -z > "$scratch/conflicts"
+          while IFS= read -r -d '' f; do
+            # Only resolve regular text content conflicts. Leave structural conflicts
+            # in the index so the final error reports every unresolved path.
+            if ! git show ":2:$f" > "$scratch/main" || ! git show ":3:$f" > "$scratch/source"; then
+              continue
+            fi
+            git show ":1:$f" > "$scratch/base" 2>/dev/null || : > "$scratch/base"
+            files=("$scratch/main" "$scratch/base" "$scratch/source")
+            choice=""
+            case "$f" in
+              package.json|config/settings_schema.json)
+                # Preserve main's release version while retaining unrelated edits.
+                git merge-file -p "${files[@]}" > "$scratch/marked" || true
+                if grep -q '^<<<<<<< ' "$scratch/marked" && awk '
+                  /^<<<<<<< / { conflict=1; next }
+                  /^>>>>>>> / { conflict=0; next }
+                  /^=======$/ { next }
+                  conflict && !/^[[:space:]]*"(theme_)?version"[[:space:]]*:/ { exit 1 }
+                ' "$scratch/marked"; then
+                  choice=--ours
+                  echo "Resolved version-only conflict in $f (kept main's version)."
+                else
+                  echo "Non-version conflict in $f"
+                fi ;;
+            esac
+            if [[ "$SOURCE" == live-* ]]; then
+              case "$f" in
+                config/settings_schema.json) ;;
+                stores/"$alias"/*.json|config/*.json|templates/*.json|sections/*.json)
+                  choice=--theirs ;;
+              esac
+            fi
+            if [[ -z "$choice" || -L "$f" ]] || ! git merge-file -p "$choice" "${files[@]}" > "$scratch/result"; then
+              echo "Unexpected merge conflict in $f"
+              continue
+            fi
+            cat "$scratch/result" > "$f"
+            git --literal-pathspecs add -- "$f"
+          done < "$scratch/conflicts"
+
+          if ! git diff --quiet --diff-filter=U; then
+            git diff --name-only --diff-filter=U > "$report"
+            echo "::error::Unresolved conflicts in $(paste -sd, "$report")"
+            git merge --abort
+            exit 1
+          fi
+
+          # A live push and its later Root to Stores copy can both merge cleanly.
+          # Inspect source changes, not just conflicts or the staged diff.
+          if [[ "$IS_DEFAULT" == true && "$SOURCE" == live-* ]]; then
+            common=$(git merge-base HEAD "$source_sha")
+            git diff --no-renames --name-only -z "$common" "$source_sha" -- '*.json' > "$scratch/changed"
+            declare -A synced=()
+            ambiguous() {
+              printf '%s\n' "$root" "$store" > "$report"
+              echo "::error::Ambiguous live JSON pair: $root and $store"
+              exit 1
+            }
+            while IFS= read -r -d '' f; do
+              root=${f#stores/"$alias"/}
+              case "$root" in
+                config/settings_schema.json) continue ;;
+                config/*.json|templates/*.json|sections/*.json) ;;
+                *) continue ;;
+              esac
+              store="stores/$alias/$root"
+              if [[ -n "${synced[$root]:-}" || ! -f "$root" || ! -f "$store" ]]; then continue; fi
+              synced[$root]=1
+              if [[ -L "$root" || -L "$store" ]]; then ambiguous; fi
+              if cmp -s "$root" "$store"; then continue; fi
+
+              # A store-only edit is valid. When both changed differently, require
+              # proof that the store matched the root before a later root edit.
+              git show "$source_sha:$root" > "$scratch/live" || ambiguous
+              git show "$source_sha:$store" > "$scratch/copy" || ambiguous
+              if ! cmp -s "$scratch/live" "$scratch/copy"; then
+                if git diff --quiet "$common" "$source_sha" -- "$root"; then
+                  cp "$scratch/copy" "$scratch/live"
+                elif ! git diff --quiet "$common" "$source_sha" -- "$store"; then
+                  last=$(git log -1 --format=%H "$source_sha" -- "$store")
+                  git show "$last:$root" > "$scratch/previous" || ambiguous
+                  cmp -s "$scratch/previous" "$scratch/copy" || ambiguous
+                fi
+              fi
+
+              # Replay the same live value against each copy's own base. Combine
+              # independent main edits without favoring either copy on disagreement.
+              merge_copy() {
+                git show "$common:$1" > "$scratch/base" || ambiguous
+                git show "HEAD:$1" > "$scratch/main" || ambiguous
+                git merge-file -p --theirs "$scratch/main" "$scratch/base" "$scratch/live" > "$2" || ambiguous
+              }
+              merge_copy "$root" "$scratch/root"
+              merge_copy "$store" "$scratch/store"
+              git merge-file -p "$scratch/root" "$scratch/live" "$scratch/store" > "$scratch/result" || ambiguous
+              for copy in "$root" "$store"; do
+                cat "$scratch/result" > "$copy"
+                git --literal-pathspecs add -- "$copy"
+              done
+            done < "$scratch/changed"
+          fi
+
+          # Check the actual blobs that would be pushed, including clean merges.
+          git diff --cached HEAD --no-renames --name-only > "$report"
+          git diff --cached HEAD --no-renames --name-only --diff-filter=ACMT -z -- '*.json' > "$scratch/json"
+          node - "$scratch/json" "$report" <<'NODE'
+          const fs = require('node:fs');
+          const { execFileSync } = require('node:child_process');
+          const invalid = [];
+          for (const path of fs.readFileSync(process.argv[2], 'utf8').split('\0').filter(Boolean)) {
+            const blob = execFileSync('git', ['show', ':' + path], { encoding: 'utf8', maxBuffer: Infinity });
+            try {
+              JSON.parse(blob.replace(/^\s*\/\*[\s\S]*?\*\//, ''));
+            } catch {
+              console.error('::error::Invalid JSON in ' + path);
+              invalid.push(path);
+            }
+          }
+          if (invalid.length) {
+            fs.writeFileSync(process.argv[3], invalid.join('\n'));
+            process.exit(1);
+          }
+          NODE
+
           if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
             git commit --no-edit -m "Merge $SOURCE into main [hotfix-backport]"
           fi
+          git push origin main
+          echo "Synced $SOURCE → main"
 
-          # Non-default store: do not bring root sync files to main (avoid conflicts).
-          # Keep only stores/<alias>/ and shared code; restore config/, templates/, sections/ from main.
-          if [ "$IS_DEFAULT" != "true" ]; then
-            git checkout origin/main -- config/ templates/ sections/ 2>/dev/null || true
-            git checkout HEAD -- config/settings_schema.json 2>/dev/null || true
-            if ! git diff --cached --quiet || ! git diff --quiet; then
-              git add config/ templates/ sections/
-              git commit -m "chore: keep root sync files from main for non-default store backport [hotfix-backport]"
+      - name: Track backport failures
+        if: success() || failure()
+        env:
+          RESULT: ${{ job.status }}
+          BACKPORT_RESULT: ${{ steps.backport.outcome }}
+          COMMIT: ${{ steps.backport.outputs.sha || github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          set -eo pipefail
+          title="Hotfix backport failed for $SOURCE"
+          number=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" |
+            jq -r --arg title "$title" '.[] | select(.pull_request == null and .title == $title) | .number' |
+            sed -n '1p')
+          if [ "$RESULT" = failure ]; then
+            files=$(cat "$RUNNER_TEMP/hotfix-files" 2>/dev/null || true)
+            body=$(printf 'Branch: %s\nCommit: %s\nRun: %s/%s/actions/runs/%s\n\nFiles:\n%s' \
+              "$SOURCE" "$COMMIT" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "${files:-Unavailable, see run log}")
+            if [ -n "$number" ]; then
+              gh issue edit "$number" --repo "$GITHUB_REPOSITORY" --body "$body"
+            else
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+            fi
+          elif [ -n "$number" ]; then
+            # A loop guard can skip a merge from main that retained live edits.
+            git fetch origin
+            if [[ "$BACKPORT_RESULT" == success && "$(git rev-parse "origin/$SOURCE")" == "$COMMIT" ]] ||
+               git diff --quiet origin/main "origin/$SOURCE"; then
+              gh issue close "$number" --repo "$GITHUB_REPOSITORY"
+            else
+              echo "Backport recovery unverified. Keeping issue #$number open."
             fi
           fi
-
-          git push origin main
-
-          echo "Synced $SOURCE → main"

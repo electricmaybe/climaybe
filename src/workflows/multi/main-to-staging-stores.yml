@@ -10,6 +10,8 @@
 #
 # Also runs when Post-Merge Tag or Nightly Hotfix Tag complete: version-bump pushes with GITHUB_TOKEN,
 # which does not trigger push-based workflows, so we explicitly run sync after those workflows finish.
+# Same for Build Pipeline: its commit with the compiled files comes 1 to 2 minutes after the merge, and
+# no build runs on staging-<alias> for a push by this workflow.
 
 name: Main to Staging Stores
 
@@ -17,7 +19,7 @@ on:
   push:
     branches: [main]
   workflow_run:
-    workflows: ['Post-Merge Tag', 'Nightly Hotfix Tag']
+    workflows: ['Post-Merge Tag', 'Nightly Hotfix Tag', 'Build Pipeline']
     types: [completed]
     branches: [main]
 

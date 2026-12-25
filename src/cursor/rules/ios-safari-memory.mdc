@@ -1,5 +1,5 @@
 ---
-description: iOS Safari pinch-zoom memory (jetsam) and no-visible-regression hard rule — learned on Voldt, Aisle, Interior Icons, Eisco (Oct 2026)
+description: iOS Safari pinch-zoom memory (jetsam) and no-visible-regression hard rule — learned on several production client themes (Oct 2026)
 globs:
   - "_scripts/**"
   - "snippets/a--image*.liquid"
@@ -11,7 +11,7 @@ alwaysApply: false
 ---
 # iOS Safari pinch-zoom / memory
 
-Learned on real client themes (Voldt, Aisle, Interior Icons, Eisco) in Oct 2026. Apply when fixing memory, zoom reloads, gallery image budgets, or any “perf” change that touches images, layers, or media.
+Learned on several production client themes in Oct 2026. Apply when fixing memory, zoom reloads, gallery image budgets, or any “perf” change that touches images, layers, or media.
 
 ## Symptom & cause
 

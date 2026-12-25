@@ -187,6 +187,7 @@ jobs:
 
           TOKEN_RC=0
           CLI_TOKEN="$(resolve_shopify_cli_token)" || TOKEN_RC=$?
+          [ -z "$CLI_TOKEN" ] || echo "::add-mask::$CLI_TOKEN"
           if [ "$TOKEN_RC" -ne 0 ]; then
             report_shopify_token_failure "$TOKEN_RC"
             exit 1
@@ -482,6 +483,7 @@ jobs:
 
           TOKEN_RC=0
           CLI_TOKEN="$(resolve_shopify_cli_token)" || TOKEN_RC=$?
+          [ -z "$CLI_TOKEN" ] || echo "::add-mask::$CLI_TOKEN"
           if [ "$TOKEN_RC" -eq 2 ]; then
             echo "Missing Shopify auth for cleanup; skipping."
             exit 0
