@@ -126,8 +126,8 @@ describe('prompts (interactive helpers)', () => {
 
   describe('promptLinearTeam', () => {
     it('uppercases a team key', async () => {
-      prompts.inject(['vol']);
-      assert.strictEqual(await promptLinearTeam(), 'VOL');
+      prompts.inject(['eng']);
+      assert.strictEqual(await promptLinearTeam(), 'ENG');
     });
 
     it('allows an empty team key', async () => {

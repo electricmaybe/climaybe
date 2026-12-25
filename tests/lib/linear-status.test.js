@@ -16,8 +16,8 @@ import {
 describe('linear-status mapping', () => {
   describe('normalizeLinearTeamKey', () => {
     it('uppercases a valid key', () => {
-      assert.strictEqual(normalizeLinearTeamKey('vol'), 'VOL');
-      assert.strictEqual(normalizeLinearTeamKey('  Eng '), 'ENG');
+      assert.strictEqual(normalizeLinearTeamKey('eng'), 'ENG');
+      assert.strictEqual(normalizeLinearTeamKey('  Ops '), 'OPS');
     });
 
     it('returns empty string when unset', () => {
@@ -26,9 +26,9 @@ describe('linear-status mapping', () => {
     });
 
     it('returns null for invalid keys', () => {
-      assert.strictEqual(normalizeLinearTeamKey('V'), null);
+      assert.strictEqual(normalizeLinearTeamKey('E'), null);
       assert.strictEqual(normalizeLinearTeamKey('ACMEEXAMPLE'), null);
-      assert.strictEqual(normalizeLinearTeamKey('V0L'), null);
+      assert.strictEqual(normalizeLinearTeamKey('E0G'), null);
     });
   });
 
@@ -89,7 +89,7 @@ describe('linear-status mapping', () => {
     });
 
     it('returns null for other branches', () => {
-      assert.strictEqual(resolveLinearStatusBucket('feature/vol-77'), null);
+      assert.strictEqual(resolveLinearStatusBucket('feature/eng-77'), null);
       assert.strictEqual(resolveLinearStatusBucket('develop'), null);
       assert.strictEqual(resolveLinearStatusBucket(''), null);
     });
@@ -149,17 +149,17 @@ describe('linear-status mapping', () => {
 
   describe('extractLinearIssueIds', () => {
     it('finds IDs in subjects and bodies and deduplicates', () => {
-      const text = 'feat: VOL-77 add nav\n\nAlso VOL-77 and ENG-2.\nFixes VOL-80.';
-      assert.deepStrictEqual(extractLinearIssueIds(text), ['VOL-77', 'ENG-2', 'VOL-80']);
+      const text = 'feat: ENG-77 add nav\n\nAlso ENG-77 and OPS-2.\nFixes ENG-80.';
+      assert.deepStrictEqual(extractLinearIssueIds(text), ['ENG-77', 'OPS-2', 'ENG-80']);
     });
 
     it('filters to a team key when provided', () => {
-      const text = 'VOL-77 and ENG-2 and UTF-8';
-      assert.deepStrictEqual(extractLinearIssueIds(text, { teamKey: 'vol' }), ['VOL-77']);
+      const text = 'ENG-77 and OPS-2 and UTF-8';
+      assert.deepStrictEqual(extractLinearIssueIds(text, { teamKey: 'eng' }), ['ENG-77']);
     });
 
     it('ignores lowercase lookalikes', () => {
-      assert.deepStrictEqual(extractLinearIssueIds('vol-77 and Vol-77'), []);
+      assert.deepStrictEqual(extractLinearIssueIds('eng-77 and Eng-77'), []);
     });
   });
 
@@ -173,7 +173,7 @@ describe('linear-status mapping', () => {
     });
 
     it('does not skip normal feature commits', () => {
-      assert.strictEqual(isClimaybeLoopCommit('feat: VOL-77 add filters'), false);
+      assert.strictEqual(isClimaybeLoopCommit('feat: ENG-77 add filters'), false);
     });
   });
 });

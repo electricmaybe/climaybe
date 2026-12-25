@@ -120,7 +120,7 @@ function registerThemeCommands(cmd) {
     .command('update:linear-key')
     .alias('update-linear-key')
     .description('Set or rotate LINEAR_API_KEY (and optional OpenBot app secrets) and enable Linear issue status sync')
-    .option('--team <key>', 'Linear team key (e.g. VOL)')
+    .option('--team <key>', 'Linear team key (e.g. ENG)')
     .action(updateLinearKeyCommand);
 
   cmd

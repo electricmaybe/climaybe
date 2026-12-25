@@ -193,7 +193,7 @@ export async function promptLinearWorkflows() {
 }
 
 /**
- * Ask for the Linear team key (e.g. VOL from VOL-77). Empty is allowed.
+ * Ask for the Linear team key (e.g. ENG from ENG-77). Empty is allowed.
  * @param {{ initial?: string }} [opts]
  * @returns {Promise<string>}
  */
@@ -201,12 +201,12 @@ export async function promptLinearTeam({ initial = '' } = {}) {
   const { team } = await prompts({
     type: 'text',
     name: 'team',
-    message: 'Linear team key (e.g. VOL)',
+    message: 'Linear team key (e.g. ENG)',
     initial: initial || '',
     validate: (v) => {
       const value = String(v || '').trim();
       if (!value) return true;
-      if (!/^[A-Za-z]{2,10}$/.test(value)) return 'Use 2–10 letters (e.g. VOL)';
+      if (!/^[A-Za-z]{2,10}$/.test(value)) return 'Use 2–10 letters (e.g. ENG)';
       return true;
     },
   });

@@ -23,7 +23,7 @@ export const LINEAR_ISSUE_ID_RE = /\b[A-Z]{2,10}-\d+\b/g;
 const LOOP_COMMIT_MARKERS = ['[skip-store-sync]', '[stores-to-root]', '[root-to-stores]', '[hotfix-backport]'];
 
 /**
- * Normalize a Linear team key (e.g. vol → VOL). Empty string if unset.
+ * Normalize a Linear team key (e.g. eng → ENG). Empty string if unset.
  * Returns null when the value is present but invalid.
  * @param {unknown} input
  * @returns {string | null}
@@ -122,7 +122,7 @@ export function shouldUpdateLinearState(currentName, targetName, statuses) {
 }
 
 /**
- * Collect unique Linear issue IDs (e.g. VOL-77) from commit subjects/bodies and PR titles.
+ * Collect unique Linear issue IDs (e.g. ENG-77) from commit subjects/bodies and PR titles.
  * When teamKey is set, only IDs for that team are returned.
  * @param {string} text
  * @param {{ teamKey?: string }} [options]

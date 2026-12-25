@@ -66,7 +66,7 @@ shown in the prompt; press Enter to accept.
 5. Asks whether to enable **[build workflows](#build-and-lighthouse-workflows)** (default: yes)
 6. If build is on, asks separately whether to run **[Lighthouse CI](#build-and-lighthouse-workflows)** on staging (default: yes)
 7. Asks whether to enable **[Liquid performance profiling](#optional-liquid-performance-profiling-package)** (default: yes)
-8. Asks whether to enable **[Linear issue status sync](#linear-issue-status-sync)** (default: yes), and if so the Linear team key (e.g. `VOL`)
+8. Asks whether to enable **[Linear issue status sync](#linear-issue-status-sync)** (default: yes), and if so the Linear team key (e.g. `ENG`)
 9. Asks whether to install the **[theme dev kit](#theme-dev-kit)** (default: yes), and if so whether to add VS Code tasks
 10. Asks whether to enable **commitlint + Husky** (enforce [conventional commits](https://www.conventionalcommits.org/) on `git commit`)
 11. Asks whether to set up **[branch protection](#branch-protection)** (default: yes)
@@ -194,7 +194,7 @@ Set or rotate the GitHub secret `LINEAR_API_KEY` (or GitLab CI/CD variable), opt
 
 ```bash
 npx climaybe update:linear-key
-npx climaybe update:linear-key --team VOL
+npx climaybe update:linear-key --team ENG
 ```
 
 - Prompts (hidden) for a Linear personal API key; leave blank to skip uploading the secret
@@ -249,7 +249,7 @@ The CLI writes config into `climaybe.config.json`:
   "build_workflows": true,
   "profile_workflows": true,
   "linear_workflows": true,
-  "linear_team": "VOL",
+  "linear_team": "ENG",
   "linear_statuses": {
     "staging": "Staged @staging",
     "store": "Staged @staging-<alias>",
@@ -269,7 +269,7 @@ The CLI writes config into `climaybe.config.json`:
 }
 ```
 
-`linear_team` is the Linear team key (from IDs like `VOL-77`). `linear_statuses.store` is a **literal** Linear workflow state name (angle brackets included), not interpolated with a store alias. Do **not** put `LINEAR_API_KEY` in this file.
+`linear_team` is the Linear team key (from IDs like `ENG-77`). `linear_statuses.store` is a **literal** Linear workflow state name (angle brackets included), not interpolated with a store alias. Do **not** put `LINEAR_API_KEY` in this file.
 
 `lighthouse_workflows` gates the `lighthouse.yml` workflow, which runs only on non-draft pull requests from `staging` into `main` (with the right secrets). `store_qa_workflows: true` opts into change-aware Playwright store QA on non-draft PRs into `main` (single-store) or `live-*` (multi-store); see [Store QA](#store-qa-optional). `nightly_hotfix: true` opts into the scheduled Nightly Hotfix Tag workflow (off by default). `staging_theme_sync_check: true` opts into `staging-theme-sync-check.yml`, which compares the theme that follows `staging` through Shopify's GitHub integration (repository variable `STAGING_THEME_ID`) with the branch, with an opt-in repair (see [WORKFLOW_UPDATES.md](WORKFLOW_UPDATES.md)). `ai_editors` records which editors are bridged to `.config/ai/`. `harness` opts into the coding-agent harness (and lets `update` create only missing harness files). Optional `base_branch` defaults to `staging`. Optional `dev_store` overrides which domain AGENTS.md labels as the default/dev store (falls back to `default_store`). Older configs without these keys keep working: Lighthouse defaults to on when build workflows exist.
 
@@ -433,7 +433,7 @@ Requires `SHOPIFY_STORE_URL` and Shopify auth (`SHOP_CLIENT_ID`+`SHOP_CLIENT_SEC
 
 Optional. Enabled via `climaybe init` (`Enable Linear issue status sync?`; default: **yes**) or later with `climaybe update:linear-key`.
 
-Linear’s native git automations do not fire on climaybe’s second hop: `main-to-staging-stores` pushes directly to `staging-<alias>`, and live deploys are generic “Deploy to {alias}” PRs that do not re-mention Linear IDs. This Action scans commits on `staging`, `main`, `staging-*`, and `live-*` for IDs like `VOL-77` and moves those issues:
+Linear’s native git automations do not fire on climaybe’s second hop: `main-to-staging-stores` pushes directly to `staging-<alias>`, and live deploys are generic “Deploy to {alias}” PRs that do not re-mention Linear IDs. This Action scans commits on `staging`, `main`, `staging-*`, and `live-*` for IDs like `ENG-77` and moves those issues:
 
 | Branch | Linear status (defaults) |
 |--------|--------------------------|

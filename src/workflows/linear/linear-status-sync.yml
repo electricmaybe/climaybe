@@ -1,5 +1,5 @@
 # climaybe — Linear Issue Status Sync
-# Scans pushed commits (and associated PR titles) for Linear IDs (e.g. VOL-77)
+# Scans pushed commits (and associated PR titles) for Linear IDs (e.g. ENG-77)
 # and moves those issues to the workflow state for this branch.
 # Covers the store-alias hops Linear's native git automations cannot see:
 # main-to-staging-<alias> pushes and generic "Deploy to {alias}" live PRs.
