@@ -1,5 +1,10 @@
 # climaybe — Version Bump (Reusable Workflow)
 # Bumps version in settings_schema.json and package.json (if present), creates a git tag, and pushes.
+# Commit and tag are pushed in one atomic push, so main never gets a version commit without its tag.
+# Safe to re-run: a version commit without a tag gets its tag (no second bump); a finished release is left alone.
+# Every push attempt fetches and decides again, so a main that moves meanwhile does not break the release.
+# A patch run (Nightly Hotfix) only releases the commit it was started for: if main moved on, it stops, because
+# the newer commits may be a staging merge, which Post-Merge Tag releases as a minor.
 # Only runs on main (called from post-merge-tag and nightly-hotfix). staging / staging-* / live-* do not run version bump.
 
 name: Version Bump
@@ -46,151 +51,260 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-      - name: Determine new version
-        id: bump
-        run: |
-          BUMP_TYPE="${{ inputs.bump_type }}"
-          EXPLICIT_VERSION="${{ inputs.version }}"
-
-          if [ -n "$EXPLICIT_VERSION" ]; then
-            # Use explicit version; ensure v prefix and always three-part (e.g. v3.2.0)
-            NEW_VERSION="${EXPLICIT_VERSION#v}"
-            PARTS=$(echo "$NEW_VERSION" | tr '.' '\n' | wc -l)
-            if [ "$PARTS" -eq "2" ]; then
-              NEW_VERSION="${NEW_VERSION}.0"
-            fi
-            NEW_VERSION="v${NEW_VERSION}"
-          else
-            # Highest semver among tags reachable from HEAD — not `git describe`, which picks
-            # the graph-nearest tag and can choose an old tag on the merged branch after staging→main.
-            LATEST_TAG=$(git tag --merged HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
-            # Legacy tags without patch (v1.0) if no strict triple match
-            if [ -z "$LATEST_TAG" ]; then
-              LATEST_TAG=$(git tag --merged HEAD | grep -E '^v[0-9]+\.[0-9]+$' | sort -V | tail -1)
-            fi
-            if [ -z "$LATEST_TAG" ]; then
-              # No semver tags: theme_version from settings_schema.json, else v0.0.0
-              SCHEMA="config/settings_schema.json"
-              if [ -f "$SCHEMA" ]; then
-                LATEST_TAG=$(node -e "
-                  const fs = require('fs');
-                  const arr = JSON.parse(fs.readFileSync('$SCHEMA', 'utf-8'));
-                  const info = arr.find(x => x.name === 'theme_info');
-                  const v = (info && info.theme_version) ? String(info.theme_version).trim() : '';
-                  if (!v) process.exit(1);
-                  let parts = v.replace(/^v/i, '').split('.');
-                  if (parts.length === 2) parts.push('0');
-                  if (parts.length < 3) parts = parts.concat(Array(3 - parts.length).fill('0')).slice(0, 3);
-                  console.log('v' + parts.slice(0, 3).join('.'));
-                " 2>/dev/null || true)
-              fi
-              [ -z "$LATEST_TAG" ] && LATEST_TAG="v0.0.0"
-            fi
-            LATEST_TAG="${LATEST_TAG#v}"
-
-            IFS='.' read -r MAJOR MINOR PATCH <<< "$LATEST_TAG"
-            MAJOR=${MAJOR:-0}
-            MINOR=${MINOR:-0}
-            PATCH=${PATCH:-0}
-
-            if [ "$BUMP_TYPE" = "minor" ]; then
-              MINOR=$((MINOR + 1))
-              PATCH=0
-            elif [ "$BUMP_TYPE" = "patch" ]; then
-              PATCH=$((PATCH + 1))
-            fi
-
-            NEW_VERSION="v${MAJOR}.${MINOR}.${PATCH}"
-          fi
-
-          echo "new_version=$NEW_VERSION" >> $GITHUB_OUTPUT
-          echo "New version: $NEW_VERSION"
-
-      - name: Refuse non-increasing version
-        env:
-          NEW_VERSION: ${{ steps.bump.outputs.new_version }}
-        run: |
-          git fetch --tags origin
-          MAX_EXISTING=$(git tag --merged HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
-          if [ -z "$MAX_EXISTING" ]; then
-            MAX_EXISTING=$(git tag --merged HEAD | grep -E '^v[0-9]+\.[0-9]+$' | sort -V | tail -1)
-          fi
-          if [ -z "$MAX_EXISTING" ]; then
-            echo "No merged semver tags; skipping monotonic check."
-            exit 0
-          fi
-          HI=$(printf '%s\n' "$MAX_EXISTING" "$NEW_VERSION" | sort -V | tail -1)
-          if [ "$HI" != "$NEW_VERSION" ] || [ "$NEW_VERSION" = "$MAX_EXISTING" ]; then
-            echo "::error::Refusing to release ${NEW_VERSION}: latest merged tag is ${MAX_EXISTING}; new tag must be strictly higher (semver)."
-            exit 1
-          fi
-          echo "OK: ${NEW_VERSION} > ${MAX_EXISTING}"
-
-      - name: Update settings_schema.json and package.json
-        env:
-          NEW_VERSION: ${{ steps.bump.outputs.new_version }}
-        run: |
-          export VERSION_PLAIN="${NEW_VERSION#v}"
-          SCHEMA_FILE="config/settings_schema.json"
-
-          if [ -f "$SCHEMA_FILE" ]; then
-            node -e "
-              const fs = require('fs');
-              const v = process.env.VERSION_PLAIN;
-              const schema = JSON.parse(fs.readFileSync('$SCHEMA_FILE', 'utf-8'));
-              const themeInfo = schema.find(s => s.name === 'theme_info');
-              if (themeInfo) themeInfo.theme_version = v;
-              fs.writeFileSync('$SCHEMA_FILE', JSON.stringify(schema, null, 2) + '\n');
-            "
-            echo "Updated $SCHEMA_FILE to ${NEW_VERSION}"
-          else
-            echo "No $SCHEMA_FILE found, skipping schema update."
-          fi
-
-          if [ -f "package.json" ]; then
-            node -e "
-              const fs = require('fs');
-              const pkg = JSON.parse(fs.readFileSync('package.json', 'utf-8'));
-              pkg.version = process.env.VERSION_PLAIN;
-              fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
-            "
-            echo "Updated package.json version to ${VERSION_PLAIN}"
-          else
-            echo "No package.json found, skipping."
-          fi
-
+      # One step on purpose: each push attempt must fetch and decide again.
       # Changelog must be env, not ${{ }} inside the script: multiline markdown breaks the shell
       # (lines starting with "-" run as commands; words like "markdown" become bogus invocations).
-      - name: Commit and tag
+      - name: Bump, commit and tag
+        id: bump
         env:
+          BUMP_TYPE: ${{ inputs.bump_type }}
+          EXPLICIT_VERSION: ${{ inputs.version }}
           CHANGELOG: ${{ inputs.changelog }}
         run: |
-          NEW_VERSION="${{ steps.bump.outputs.new_version }}"
-          TAG_CREATED="false"
+          START=$(git rev-parse HEAD)
+          BRANCH=$(git symbolic-ref --short HEAD)
 
-          # Stage changes
-          git add -A
+          # Print "<sha> <version>" for each version commit in `git log` arguments.
+          version_commits() {
+            git log --format='%H %s' "$@" | sed -nE 's/^([0-9a-f]+) chore\(release\): bump version to (v[0-9]+\.[0-9]+\.[0-9]+)$/\1 \2/p'
+          }
 
-          # Only commit if there are changes
-          if ! git diff --cached --quiet; then
-            git commit -m "chore(release): bump version to ${NEW_VERSION}"
-          fi
-
-          # Guard against duplicate tag creation (local or remote).
-          if git ls-remote --exit-code --tags origin "refs/tags/${NEW_VERSION}" >/dev/null 2>&1; then
-            echo "Tag ${NEW_VERSION} already exists on origin, reusing."
-          elif git rev-parse -q --verify "refs/tags/${NEW_VERSION}" >/dev/null; then
-            echo "Tag ${NEW_VERSION} already exists locally, reusing."
-          else
-            if [ -n "$CHANGELOG" ]; then
-              printf '%s\n' "$CHANGELOG" | git tag -a "$NEW_VERSION" -F -
-            else
-              git tag -a "$NEW_VERSION" -m "Release ${NEW_VERSION}"
+          # Highest semver among tags reachable from HEAD — not `git describe`, which picks
+          # the graph-nearest tag and can choose an old tag on the merged branch after staging→main.
+          latest_merged_tag() {
+            local TAG
+            TAG=$(git tag --merged HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+            # Legacy tags without patch (v1.0) if no strict triple match
+            if [ -z "$TAG" ]; then
+              TAG=$(git tag --merged HEAD | grep -E '^v[0-9]+\.[0-9]+$' | sort -V | tail -1)
             fi
-            TAG_CREATED="true"
-          fi
+            echo "$TAG"
+          }
 
-          git push origin HEAD
-          if [ "$TAG_CREATED" = "true" ]; then
-            git push origin "$NEW_VERSION"
-          fi
+          # Sets MODE (done, tag or bump), NEW_VERSION and, for "tag", TARGET.
+          decide() {
+            local RELEASED RELEASED_SHA TAG_SHA LATEST_TAG LATEST_COMMITTED PARTS PATTERN MAJOR MINOR PATCH
+            NEW_VERSION=""
+            TARGET=""
+            PATTERN='v[0-9]+\.[0-9]+\.[0-9]+'
+            if [ -n "$EXPLICIT_VERSION" ]; then
+              # Use explicit version; ensure v prefix and always three-part (e.g. v3.2.0)
+              NEW_VERSION="${EXPLICIT_VERSION#v}"
+              PARTS=$(echo "$NEW_VERSION" | tr '.' '\n' | wc -l)
+              if [ "$PARTS" -eq "2" ]; then
+                NEW_VERSION="${NEW_VERSION}.0"
+              fi
+              NEW_VERSION="v${NEW_VERSION}"
+              PATTERN="${NEW_VERSION//./\\.}"
+            elif [ "$BUMP_TYPE" = "minor" ]; then
+              # A patch version on top of a staging merge is not the release of that merge.
+              PATTERN='v[0-9]+\.[0-9]+\.0'
+            fi
+
+            # Did an earlier attempt already push the version commit for this run?
+            # Look at the commit the run started on and everything after it.
+            RELEASED=$( { version_commits -1 "$START"; version_commits --first-parent --reverse "$START..HEAD"; } \
+              | sed -nE "/ ${PATTERN}\$/p" | sed -n 1p)
+            if [ -n "$RELEASED" ]; then
+              RELEASED_SHA="${RELEASED% *}"
+              NEW_VERSION="${RELEASED#* }"
+              if git rev-parse -q --verify "refs/tags/$NEW_VERSION" >/dev/null; then
+                TAG_SHA=$(git rev-parse -q --verify "refs/tags/$NEW_VERSION^{commit}" || true)
+                # The tag belongs on the version commit, or on a later commit of this
+                # branch if workflow files changed in between (see below).
+                if [ "$TAG_SHA" != "$RELEASED_SHA" ]; then
+                  if [ -z "$TAG_SHA" ] \
+                    || ! git merge-base --is-ancestor "$RELEASED_SHA" "$TAG_SHA" \
+                    || ! git merge-base --is-ancestor "$TAG_SHA" HEAD \
+                    || git diff --quiet "$RELEASED_SHA" "$TAG_SHA" -- .github/workflows \
+                    || [ -n "$(version_commits --first-parent "$RELEASED_SHA..$TAG_SHA")" ]; then
+                    echo "::error::Tag ${NEW_VERSION} points to ${TAG_SHA:-an object that is not a commit}, but its version commit is ${RELEASED_SHA}. Nothing was pushed. Check who created the tag, then move or delete it and re-run."
+                    exit 1
+                  fi
+                fi
+                echo "$NEW_VERSION is already committed and tagged; nothing to do."
+                MODE=done
+                return
+              fi
+              # Precaution, not a documented rule: one public report describes GitHub
+              # refusing a tag from the built-in token when the workflow files at the tag
+              # differ from those on every branch tip. That is a possible cause of a refused
+              # tag. If they changed since the version commit, tag the tip (same theme
+              # version), unless a later version was committed meanwhile.
+              TARGET="$RELEASED_SHA"
+              if ! git diff --quiet "$RELEASED_SHA" HEAD -- .github/workflows \
+                && [ -z "$(version_commits --first-parent "$RELEASED_SHA..HEAD")" ]; then
+                TARGET=$(git rev-parse HEAD)
+              fi
+              echo "Version commit for $NEW_VERSION has no tag; tagging $TARGET without a new bump."
+              MODE=tag
+              return
+            fi
+
+            if [ "$BUMP_TYPE" = "patch" ] && [ -z "$EXPLICIT_VERSION" ] && [ "$(git rev-parse HEAD)" != "$START" ]; then
+              echo "::warning::$BRANCH moved on since this run started on ${START}; no patch release was made. A staging merge is released by Post-Merge Tag; anything else by the next hotfix run (or start one by hand)."
+              MODE=done
+              return
+            fi
+
+            if [ -z "$EXPLICIT_VERSION" ]; then
+              LATEST_TAG=$(latest_merged_tag)
+              if [ -n "$LATEST_TAG" ]; then
+                # A version commit after the current release tag whose own tag is missing still counts,
+                # so the version never goes back. Older history (e.g. inherited from another theme) does not.
+                LATEST_COMMITTED=$(version_commits --first-parent "refs/tags/$LATEST_TAG..HEAD" | sed 's/^.* //' | sort -V | tail -1)
+                if [ -n "$LATEST_COMMITTED" ] \
+                  && [ "$(printf '%s\n' "$LATEST_TAG" "$LATEST_COMMITTED" | sort -V | tail -1)" != "$LATEST_TAG" ]; then
+                  echo "::warning::Version commit for ${LATEST_COMMITTED} has no tag; continuing from that version."
+                  LATEST_TAG="$LATEST_COMMITTED"
+                fi
+              else
+                # No semver tags: theme_version from settings_schema.json, else v0.0.0
+                SCHEMA="config/settings_schema.json"
+                if [ -f "$SCHEMA" ]; then
+                  LATEST_TAG=$(node -e "
+                    const fs = require('fs');
+                    const arr = JSON.parse(fs.readFileSync('$SCHEMA', 'utf-8'));
+                    const info = arr.find(x => x.name === 'theme_info');
+                    const v = (info && info.theme_version) ? String(info.theme_version).trim() : '';
+                    if (!v) process.exit(1);
+                    let parts = v.replace(/^v/i, '').split('.');
+                    if (parts.length === 2) parts.push('0');
+                    if (parts.length < 3) parts = parts.concat(Array(3 - parts.length).fill('0')).slice(0, 3);
+                    console.log('v' + parts.slice(0, 3).join('.'));
+                  " 2>/dev/null || true)
+                fi
+                [ -z "$LATEST_TAG" ] && LATEST_TAG="v0.0.0"
+              fi
+              LATEST_TAG="${LATEST_TAG#v}"
+
+              IFS='.' read -r MAJOR MINOR PATCH <<< "$LATEST_TAG"
+              MAJOR=${MAJOR:-0}
+              MINOR=${MINOR:-0}
+              PATCH=${PATCH:-0}
+
+              if [ "$BUMP_TYPE" = "minor" ]; then
+                MINOR=$((MINOR + 1))
+                PATCH=0
+              elif [ "$BUMP_TYPE" = "patch" ]; then
+                PATCH=$((PATCH + 1))
+              fi
+
+              NEW_VERSION="v${MAJOR}.${MINOR}.${PATCH}"
+            fi
+            MODE=bump
+            echo "New version: $NEW_VERSION"
+          }
+
+          refuse_non_increasing() {
+            local MAX_EXISTING HI
+            if git rev-parse -q --verify "refs/tags/${NEW_VERSION}" >/dev/null; then
+              echo "::error::Refusing to release ${NEW_VERSION}: this tag already exists. Nothing was pushed."
+              exit 1
+            fi
+            MAX_EXISTING=$(latest_merged_tag)
+            if [ -z "$MAX_EXISTING" ]; then
+              echo "No merged semver tags; skipping monotonic check."
+              return
+            fi
+            HI=$(printf '%s\n' "$MAX_EXISTING" "$NEW_VERSION" | sort -V | tail -1)
+            if [ "$HI" != "$NEW_VERSION" ] || [ "$NEW_VERSION" = "$MAX_EXISTING" ]; then
+              echo "::error::Refusing to release ${NEW_VERSION}: latest merged tag is ${MAX_EXISTING}; new tag must be strictly higher (semver)."
+              exit 1
+            fi
+            echo "OK: ${NEW_VERSION} > ${MAX_EXISTING}"
+          }
+
+          # settings_schema.json and package.json
+          update_files() {
+            export VERSION_PLAIN="${NEW_VERSION#v}"
+            SCHEMA_FILE="config/settings_schema.json"
+
+            if [ -f "$SCHEMA_FILE" ]; then
+              node -e "
+                const fs = require('fs');
+                const v = process.env.VERSION_PLAIN;
+                const schema = JSON.parse(fs.readFileSync('$SCHEMA_FILE', 'utf-8'));
+                const themeInfo = schema.find(s => s.name === 'theme_info');
+                if (themeInfo) themeInfo.theme_version = v;
+                fs.writeFileSync('$SCHEMA_FILE', JSON.stringify(schema, null, 2) + '\n');
+              "
+              echo "Updated $SCHEMA_FILE to ${NEW_VERSION}"
+            else
+              echo "No $SCHEMA_FILE found, skipping schema update."
+            fi
+
+            if [ -f "package.json" ]; then
+              node -e "
+                const fs = require('fs');
+                const pkg = JSON.parse(fs.readFileSync('package.json', 'utf-8'));
+                pkg.version = process.env.VERSION_PLAIN;
+                fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
+              "
+              echo "Updated package.json version to ${VERSION_PLAIN}"
+            else
+              echo "No package.json found, skipping."
+            fi
+          }
+
+          # One attempt. Sets RESULT: "ok", or "retry" when the fetch or the push failed.
+          # Called outside `if`/`||`, so `bash -e` still stops on any other error.
+          attempt() {
+            local REFS
+            RESULT=retry
+            # Start from the current branch tip: a re-run checks out the commit of the
+            # first run, and the branch may have moved since the previous attempt.
+            git fetch --force origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" "+refs/tags/*:refs/tags/*" || return 0
+            if ! git merge-base --is-ancestor "$START" "refs/remotes/origin/$BRANCH"; then
+              echo "::error::${START} is no longer part of ${BRANCH}; nothing was pushed."
+              exit 1
+            fi
+            git reset -q --hard "refs/remotes/origin/$BRANCH"
+
+            decide
+            if [ "$MODE" = "done" ]; then
+              RESULT=ok
+              return 0
+            fi
+
+            REFS="refs/tags/${NEW_VERSION}"
+            if [ "$MODE" = "bump" ]; then
+              refuse_non_increasing
+              update_files
+              git add -A
+              # --allow-empty: the version commit is also the marker that tells a
+              # re-run this merge is released, even if the files had the version already.
+              git commit --allow-empty -m "chore(release): bump version to ${NEW_VERSION}"
+              TARGET=$(git rev-parse HEAD)
+              REFS="HEAD:refs/heads/$BRANCH $REFS"
+            fi
+
+            if [ -n "$CHANGELOG" ]; then
+              printf '%s\n' "$CHANGELOG" | git tag -a "$NEW_VERSION" -F - "$TARGET"
+            else
+              git tag -a "$NEW_VERSION" -m "Release ${NEW_VERSION}" "$TARGET"
+            fi
+
+            # --atomic: the remote takes the version commit and the tag together, or neither.
+            if git push --atomic origin $REFS; then
+              echo "Released ${NEW_VERSION}."
+              RESULT=ok
+            else
+              # Only local; the next attempt must not take it for an existing release.
+              git tag -d "$NEW_VERSION"
+            fi
+          }
+
+          for ATTEMPT in 1 2 3; do
+            attempt
+            if [ "$RESULT" = "ok" ]; then
+              echo "new_version=$NEW_VERSION" >> $GITHUB_OUTPUT
+              exit 0
+            fi
+            echo "::warning::Release attempt ${ATTEMPT} of 3 failed."
+            if [ "$ATTEMPT" -lt 3 ]; then
+              sleep $((ATTEMPT * 10))
+            fi
+          done
+          echo "::error::Could not push the release; no part of the last push was applied. Re-run the failed jobs to finish the release."
+          exit 1
