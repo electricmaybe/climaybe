@@ -120,7 +120,7 @@ function registerThemeCommands(cmd) {
     .command('update:linear-key')
     .alias('update-linear-key')
     .description('Set or rotate LINEAR_API_KEY (and optional OpenBot app secrets) and enable Linear issue status sync')
-    .option('--team <key>', 'Linear team key (e.g. VOL)')
+    .option('--team <key>', 'Linear team key (e.g. ENG)')
     .action(updateLinearKeyCommand);
 
   cmd
@@ -172,7 +172,7 @@ function registerThemeCommands(cmd) {
   storeQa
     .command('select')
     .description('Diff vs base and print at-risk Playwright tag selection JSON')
-    .option('--base <ref>', 'Git base ref (e.g. origin/live-euro)')
+    .option('--base <ref>', 'Git base ref (e.g. origin/live-north)')
     .option('--base-branch <branch>', 'PR base branch name')
     .option('--head-branch <branch>', 'PR head branch name')
     .option('--files <list>', 'Newline-separated file list (skip git diff)')

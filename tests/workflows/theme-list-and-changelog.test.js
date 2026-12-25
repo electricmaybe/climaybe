@@ -32,7 +32,7 @@ describe('pr-to-live theme lookup', () => {
   const jqProgram = script.match(/--arg repo "\$REPO_NAME" --arg branch "\$STAGING" '\n([\s\S]*?)\n\s*' 2>\/dev\/null/)[1];
 
   function lookup(input) {
-    const r = spawnSync('jq', ['-r', '--arg', 'repo', 'voldt', '--arg', 'branch', 'staging-euro', jqProgram], { input });
+    const r = spawnSync('jq', ['-r', '--arg', 'repo', 'acme', '--arg', 'branch', 'staging-north', jqProgram], { input });
     return { status: r.status, out: r.stdout.toString().trim(), err: r.stderr.toString() };
   }
 
@@ -44,9 +44,9 @@ describe('pr-to-live theme lookup', () => {
   it('handles Shopify CLI 5 {"themes": [...]} output (string ids, live role)', { skip: !hasJq }, () => {
     const input = JSON.stringify({
       themes: [
-        { id: '194177073486', name: 'voldt/live-euro', role: 'live', processing: false },
-        { id: '1', name: 'voldt/staging-euro', role: 'live', processing: false },
-        { id: '190000000001', name: 'voldt/staging-euro', role: 'unpublished', processing: false },
+        { id: '190000000002', name: 'acme/live-north', role: 'live', processing: false },
+        { id: '1', name: 'acme/staging-north', role: 'live', processing: false },
+        { id: '190000000001', name: 'acme/staging-north', role: 'unpublished', processing: false },
       ],
     });
     assert.deepStrictEqual(lookup(input), { status: 0, out: '190000000001', err: '' });
@@ -54,15 +54,15 @@ describe('pr-to-live theme lookup', () => {
 
   it('handles legacy bare-array output and the "main" role', { skip: !hasJq }, () => {
     const input = JSON.stringify([
-      { id: 5, name: 'voldt/staging-euro', role: 'main' },
-      { id: 6, name: 'voldt/staging-euro', role: 'unpublished' },
+      { id: 5, name: 'acme/staging-north', role: 'main' },
+      { id: 6, name: 'acme/staging-north', role: 'unpublished' },
     ]);
     assert.strictEqual(lookup(input).out, '6');
   });
 
   it('handles multi-environment output and suffix fallback', { skip: !hasJq }, () => {
     const input = JSON.stringify({
-      environments: [{ environment: 'euro', result: { themes: [{ id: '77', name: 'renamed/staging-euro', role: 'unpublished' }] } }],
+      environments: [{ environment: 'north', result: { themes: [{ id: '77', name: 'renamed/staging-north', role: 'unpublished' }] } }],
     });
     assert.strictEqual(lookup(input).out, '77');
   });

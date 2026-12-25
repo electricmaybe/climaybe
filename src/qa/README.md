@@ -45,7 +45,7 @@ Discovered via dual Playwright projects: packaged `journeys/` + `universal/` use
 7. On existing repos you can also run `npx climaybe ensure-qa-ruleset` (or `--dry-run` first). Needs GitHub **admin** via authenticated `gh`. Private repos on a free GitHub org cannot use repository rulesets (plan limitation) — climaybe prints that clearly; checks still run but are not merge-enforced until the plan allows rulesets.
 8. Optional secret: `CURSOR_API_KEY` — one Cursor cloud auto-fix round per PR; no-op when unset. Never auto-merges. Scoped only to the autofix workflow step (not exposed to checkout/install/test).
 
-### Voldt `live-*` pilot
+### Multi-store `live-*` pilot
 
 ```json
 {
@@ -55,7 +55,7 @@ Discovered via dual Playwright projects: packaged `journeys/` + `universal/` use
 }
 ```
 
-Plus `qa/config.yml` with `base_branches: [live-*]` and store fixtures. A follow-up agent adds Voldt’s `qa/` folder against this contract; climaybe only ships the shared core + workflows.
+Plus `qa/config.yml` with `base_branches: [live-*]` and store fixtures. Each theme repo adds its own `qa/` folder against this contract; climaybe only ships the shared core + workflows.
 
 ## Runtime behavior
 
@@ -75,8 +75,8 @@ Plus `qa/config.yml` with `base_branches: [live-*]` and store fixtures. A follow
 ## CLI (CI helpers)
 
 ```bash
-npx climaybe store-qa gate --base-branch live-euro
-npx climaybe store-qa select --base origin/live-euro
+npx climaybe store-qa gate --base-branch live-north
+npx climaybe store-qa select --base origin/live-north
 npx climaybe store-qa manual
 npx climaybe store-qa report
 npx climaybe store-qa autofix

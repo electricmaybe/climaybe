@@ -95,7 +95,7 @@ async function runInitFlow() {
   }
 
   // 1. Collect stores from user
-  hint('Enter a Shopify subdomain (e.g. voldt-staging) or full domain; add 2+ stores for multi-store mode.');
+  hint('Enter a Shopify subdomain (e.g. acme-staging) or full domain; add 2+ stores for multi-store mode.');
   const stores = await promptStoreLoop();
   const mode = stores.length > 1 ? 'multi' : 'single';
 
@@ -130,7 +130,7 @@ async function runInitFlow() {
   const enableLinearWorkflows = await promptLinearWorkflows();
   let linearTeam = '';
   if (enableLinearWorkflows) {
-    hint('Team key from issue IDs (VOL-77 → VOL). Used to match IDs in commit messages; leave the example if unsure.');
+    hint('Team key from issue IDs (ENG-77 → ENG). Used to match IDs in commit messages; leave blank if unsure.');
     linearTeam = await promptLinearTeam();
   }
 

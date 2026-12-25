@@ -700,7 +700,7 @@ describe('workflows', () => {
       });
     }
 
-    it('emits the exact runs-on line used by Voldt (voldt#382)', () => {
+    it('emits the exact runs-on line for self-hosted runners', () => {
       assert.strictEqual(RUNNER_RUNS_ON, "${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}");
     });
 

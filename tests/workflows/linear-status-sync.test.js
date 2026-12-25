@@ -290,7 +290,7 @@ describe('linear-status-sync.yml sync script', () => {
   it('unreachable issue: one warning, the other issues still move', () => {
     const { status, requests, stdout } = runSync({
       env: APP_ENV,
-      commits: 'feat: EM-1 VOL-77 EM-2\n',
+      commits: 'feat: EM-1 ENG-77 EM-2\n',
       issues: { 'EM-1': { state: 'Todo' }, 'EM-2': { state: 'Todo' } },
     });
     assert.strictEqual(status, 0);
@@ -298,7 +298,7 @@ describe('linear-status-sync.yml sync script', () => {
     assert.deepStrictEqual(moved, ['uuid-EM-1', 'uuid-EM-2']);
     const w = warnings(stdout);
     assert.strictEqual(w.length, 1);
-    assert.match(w[0], /VOL-77 could not be reached/);
+    assert.match(w[0], /ENG-77 could not be reached/);
     assert.match(w[0], /Entity not found/);
   });
 

@@ -121,7 +121,7 @@ describe('multistore-hotfix-to-main merge step', () => {
 
   it('default store: resolves version-only conflicts to main and keeps the hotfix', () => {
     const r = scenario({
-      source: 'live-euro',
+      source: 'live-north',
       isDefault: true,
       base,
       mainChanges: { 'package.json': pkg('2.46.0'), 'config/settings_schema.json': schema('2.46.0') },
@@ -137,13 +137,13 @@ describe('multistore-hotfix-to-main merge step', () => {
     assert.match(show(r.origin, 'package.json'), /"version": "2\.46\.0"/);
     assert.match(show(r.origin, 'config/settings_schema.json'), /"theme_version": "2\.46\.0"/);
     assert.equal(show(r.origin, 'snippets/card.liquid'), 'card v2 (hotfix)');
-    assert.match(git(r.origin, 'log', '-1', '--format=%s', 'main'), /Merge live-euro into main \[hotfix-backport\]/);
+    assert.match(git(r.origin, 'log', '-1', '--format=%s', 'main'), /Merge live-north into main \[hotfix-backport\]/);
     assert.equal(git(r.origin, 'rev-list', '--parents', '-n', '1', 'main').split(' ').length, 3, 'expected a merge commit');
   });
 
   it('default store: keeps non-conflicting source edits in a version-conflicted file', () => {
     const r = scenario({
-      source: 'staging-euro',
+      source: 'staging-north',
       isDefault: true,
       base: { ...base, 'package.json': pkg('2.45.0', ',\n  "a": 1,\n  "b": 2,\n  "c": 3,\n  "d": 4') },
       mainChanges: { 'package.json': pkg('2.46.0', ',\n  "a": 1,\n  "b": 2,\n  "c": 3,\n  "d": 4') },
@@ -157,7 +157,7 @@ describe('multistore-hotfix-to-main merge step', () => {
 
   it('default store: fails on a non-version conflict in package.json and leaves main untouched', () => {
     const r = scenario({
-      source: 'live-euro',
+      source: 'live-north',
       isDefault: true,
       base,
       mainChanges: { 'package.json': pkg('2.45.0', ',\n  "x": "main"') },
@@ -170,7 +170,7 @@ describe('multistore-hotfix-to-main merge step', () => {
 
   it('default store: fails on a conflict outside the version files', () => {
     const r = scenario({
-      source: 'live-euro',
+      source: 'live-north',
       isDefault: true,
       base,
       mainChanges: { 'snippets/card.liquid': 'card main\n' },
@@ -183,7 +183,7 @@ describe('multistore-hotfix-to-main merge step', () => {
 
   it('default live store: resolves root template JSON conflicts to live', () => {
     const r = scenario({
-      source: 'live-euro',
+      source: 'live-north',
       isDefault: true,
       base,
       mainChanges: { 'templates/index.json': '{ "sections": { "a": 2 } }\n' },
@@ -195,9 +195,9 @@ describe('multistore-hotfix-to-main merge step', () => {
 
   it('non-default store: keeps main for config/templates/sections conflicts and backports stores/<alias>/', () => {
     const r = scenario({
-      source: 'live-norway',
+      source: 'live-south',
       isDefault: false,
-      base: { ...base, 'stores/norway/templates/index.json': '{ "no": 1 }\n' },
+      base: { ...base, 'stores/south/templates/index.json': '{ "no": 1 }\n' },
       mainChanges: {
         'package.json': pkg('2.46.0'),
         'config/settings_schema.json': schema('2.46.0'),
@@ -206,8 +206,8 @@ describe('multistore-hotfix-to-main merge step', () => {
       sourceChanges: {
         'package.json': pkg('2.45.1'),
         'config/settings_schema.json': schema('2.45.1'),
-        'templates/index.json': '{ "sections": { "a": "norway" } }\n',
-        'stores/norway/templates/index.json': '{ "no": 2 }\n',
+        'templates/index.json': '{ "sections": { "a": "south" } }\n',
+        'stores/south/templates/index.json': '{ "no": 2 }\n',
       },
     });
     assert.equal(r.status, 0, r.output);
@@ -216,12 +216,12 @@ describe('multistore-hotfix-to-main merge step', () => {
     assert.equal(show(r.origin, 'templates/index.json'), '{ "sections": { "a": 2 } }');
     assert.match(show(r.origin, 'config/settings_schema.json'), /"theme_version": "2\.46\.0"/);
     assert.match(show(r.origin, 'package.json'), /"version": "2\.46\.0"/);
-    assert.equal(show(r.origin, 'stores/norway/templates/index.json'), '{ "no": 2 }');
+    assert.equal(show(r.origin, 'stores/south/templates/index.json'), '{ "no": 2 }');
   });
 
   it('clean merge still produces a [hotfix-backport] merge commit', () => {
     const r = scenario({
-      source: 'staging-euro',
+      source: 'staging-north',
       isDefault: true,
       base,
       mainChanges: { 'package.json': pkg('2.46.0') },

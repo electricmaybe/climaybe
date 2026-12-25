@@ -88,7 +88,7 @@ export function shouldRunForBaseBranch(baseBranch, opts = {}) {
 
 /**
  * @param {string} branch
- * @param {string} pattern  e.g. main, live-*, live-euro
+ * @param {string} pattern  e.g. main, live-*, live-north
  */
 export function matchBranchPattern(branch, pattern) {
   const b = String(branch || '');

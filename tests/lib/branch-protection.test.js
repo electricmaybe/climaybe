@@ -14,14 +14,14 @@ import {
 describe('branch-protection', () => {
   describe('getBranchProtectionTargets', () => {
     it('protects main and unprotects live branches in single-store mode', () => {
-      const targets = getBranchProtectionTargets('single', ['voldt', 'eser']);
+      const targets = getBranchProtectionTargets('single', ['acme', 'globex']);
       assert.deepStrictEqual(targets.protect, ['main']);
-      assert.deepStrictEqual(targets.unprotect, ['live-voldt', 'live-eser']);
+      assert.deepStrictEqual(targets.unprotect, ['live-acme', 'live-globex']);
     });
 
     it('protects live branches and unprotects main in multi-store mode', () => {
-      const targets = getBranchProtectionTargets('multi', ['voldt', 'eser']);
-      assert.deepStrictEqual(targets.protect, ['live-voldt', 'live-eser']);
+      const targets = getBranchProtectionTargets('multi', ['acme', 'globex']);
+      assert.deepStrictEqual(targets.protect, ['live-acme', 'live-globex']);
       assert.deepStrictEqual(targets.unprotect, ['main']);
     });
 
@@ -97,13 +97,13 @@ describe('branch-protection', () => {
 
     it('reports applied, removed, and pending branches', () => {
       logBranchProtectionResult(
-        { skipped: null, applied: ['live-voldt'], removed: ['main'], pending: ['live-eser'], failed: [] },
+        { skipped: null, applied: ['live-acme'], removed: ['main'], pending: ['live-globex'], failed: [] },
         'multi'
       );
       const joined = logs.join('\n');
-      assert.match(joined, /applied: live-voldt/);
+      assert.match(joined, /applied: live-acme/);
       assert.match(joined, /removed: main/);
-      assert.match(joined, /pending.*live-eser/);
+      assert.match(joined, /pending.*live-globex/);
     });
 
     it('reports failures with action and branch', () => {

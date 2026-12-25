@@ -41,7 +41,7 @@ export async function updateLinearKeyCommand(opts = {}) {
   const teamFromFlag = normalizeLinearTeamKey(opts.team);
   if (opts.team != null && opts.team !== '') {
     if (teamFromFlag === null) {
-      console.log(pc.red('  Invalid --team value. Use 2–10 letters (e.g. VOL).\n'));
+      console.log(pc.red('  Invalid --team value. Use 2–10 letters (e.g. ENG).\n'));
       return;
     }
     linearTeam = teamFromFlag;
@@ -51,11 +51,11 @@ export async function updateLinearKeyCommand(opts = {}) {
       name: 'updateTeam',
       message: currentTeam
         ? `Update Linear team key in config? (currently ${currentTeam})`
-        : 'Set Linear team key in config? (e.g. VOL)',
+        : 'Set Linear team key in config? (e.g. ENG)',
       initial: !currentTeam,
     });
     if (updateTeam) {
-      linearTeam = await promptLinearTeam({ initial: currentTeam || 'VOL' });
+      linearTeam = await promptLinearTeam({ initial: currentTeam });
     }
   }
 

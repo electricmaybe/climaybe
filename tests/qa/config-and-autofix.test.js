@@ -27,14 +27,14 @@ import { normalizePlaywrightResults, applyGatekeeperToRows } from '../../src/com
 
 describe('store QA config + autofix helpers', () => {
   it('matches live-* branch patterns', () => {
-    assert.equal(matchBranchPattern('live-euro', 'live-*'), true);
-    assert.equal(matchBranchPattern('staging-euro', 'live-*'), false);
+    assert.equal(matchBranchPattern('live-north', 'live-*'), true);
+    assert.equal(matchBranchPattern('staging-north', 'live-*'), false);
     assert.equal(matchBranchPattern('main', 'main'), true);
   });
 
   it('defaults multi mode to live-* bases and single to main', () => {
-    assert.equal(shouldRunForBaseBranch('live-euro', { mode: 'multi' }), true);
-    assert.equal(shouldRunForBaseBranch('staging-euro', { mode: 'multi' }), false);
+    assert.equal(shouldRunForBaseBranch('live-north', { mode: 'multi' }), true);
+    assert.equal(shouldRunForBaseBranch('staging-north', { mode: 'multi' }), false);
     assert.equal(shouldRunForBaseBranch('main', { mode: 'single' }), true);
     assert.equal(shouldRunForBaseBranch('staging', { mode: 'single' }), false);
   });
@@ -45,15 +45,15 @@ describe('store QA config + autofix helpers', () => {
       mkdirSync(join(dir, 'qa'));
       writeFileSync(
         join(dir, 'qa', 'config.yml'),
-        `version: 1\nbase_branches: [live-*]\nproducts:\n  has_variants: false\n  sample: /products/a\nstores:\n  - alias: euro\n    products:\n      sample: /products/a\n    collections:\n      sample: /collections/c\n`,
+        `version: 1\nbase_branches: [live-*]\nproducts:\n  has_variants: false\n  sample: /products/a\nstores:\n  - alias: north\n    products:\n      sample: /products/a\n    collections:\n      sample: /collections/c\n`,
         'utf-8'
       );
       const { config } = loadQaConfig(dir);
-      const fixtures = resolveStoreFixtures(config, 'euro');
-      assert.equal(fixtures.alias, 'euro');
+      const fixtures = resolveStoreFixtures(config, 'north');
+      assert.equal(fixtures.alias, 'north');
       assert.equal(fixtures.productPath, '/products/a');
       assert.equal(fixtures.hasVariants, false);
-      assert.equal(shouldRunForBaseBranch('live-norway', { mode: 'multi', qaConfig: config }), true);
+      assert.equal(shouldRunForBaseBranch('live-south', { mode: 'multi', qaConfig: config }), true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -65,12 +65,12 @@ describe('store QA config + autofix helpers', () => {
         features: { contact_path: '/pages/contact', newsletter: true },
         stores: [
           {
-            alias: 'norway',
+            alias: 'south',
             features: { contact_path: '/pages/kontakt', newsletter: false },
           },
         ],
       },
-      'norway'
+      'south'
     );
     assert.equal(fixtures.contactPath, '/pages/kontakt');
     assert.equal(fixtures.features.newsletter, false);
@@ -78,10 +78,10 @@ describe('store QA config + autofix helpers', () => {
   });
 
   it('joins preview base + path without swallowing path into preview_theme_id', () => {
-    const base = 'https://voldt-euro.myshopify.com/?preview_theme_id=123456789';
+    const base = 'https://acme-north.myshopify.com/?preview_theme_id=123456789';
     const joined = joinPreviewUrl(base, '/products/sample-bike');
     const url = new URL(joined);
-    assert.equal(url.origin, 'https://voldt-euro.myshopify.com');
+    assert.equal(url.origin, 'https://acme-north.myshopify.com');
     assert.equal(url.pathname, '/products/sample-bike');
     assert.equal(url.searchParams.get('preview_theme_id'), '123456789');
     assert.equal(joined.includes('preview_theme_id=123456789/products'), false);
@@ -104,7 +104,7 @@ describe('store QA config + autofix helpers', () => {
     assert.equal(u3.searchParams.get('preview_theme_id'), '123456789');
 
     const trailing = joinPreviewUrl(
-      'https://voldt-euro.myshopify.com/?preview_theme_id=123456789',
+      'https://acme-north.myshopify.com/?preview_theme_id=123456789',
       '/collections/all/'
     );
     assert.equal(new URL(trailing).pathname, '/collections/all/');
@@ -117,8 +117,8 @@ describe('store QA config + autofix helpers', () => {
     assert.equal(CURSOR_API_KEY_SECRET, 'CURSOR_API_KEY');
     const result = await triggerCursorAutofix({
       apiKey: '',
-      repositoryUrl: 'https://github.com/electricmaybe/voldt',
-      prUrl: 'https://github.com/electricmaybe/voldt/pull/1',
+      repositoryUrl: 'https://github.com/electricmaybe/acme',
+      prUrl: 'https://github.com/electricmaybe/acme/pull/1',
       headSha: 'abc1234567890',
       results: [{ id: 'J1', title: 'funnel', status: 'failed', error: 'boom' }],
     });
@@ -149,8 +149,8 @@ describe('store QA config + autofix helpers', () => {
     };
     const result = await triggerCursorAutofix({
       apiKey: 'test-key',
-      repositoryUrl: 'https://github.com/electricmaybe/voldt',
-      prUrl: 'https://github.com/electricmaybe/voldt/pull/9',
+      repositoryUrl: 'https://github.com/electricmaybe/acme',
+      prUrl: 'https://github.com/electricmaybe/acme/pull/9',
       headSha: 'fff111',
       results: [{ id: 'U06', title: 'qty', status: 'failed', error: 'expected 2' }],
       fetchImpl,
@@ -201,14 +201,14 @@ describe('store QA config + autofix helpers', () => {
     const body = `<!-- climaybe-preview-comment -->
 <!-- climaybe-preview-sha:${sha} -->
 **Commit:** ${sha}
-- [euro preview](https://euro.myshopify.com/?preview_theme_id=1) · [euro editor preview](https://euro.myshopify.com/admin)
-- [norway preview](https://norway.myshopify.com/?preview_theme_id=2)
+- [north preview](https://north.myshopify.com/?preview_theme_id=1) · [north editor preview](https://north.myshopify.com/admin)
+- [south preview](https://south.myshopify.com/?preview_theme_id=2)
 `;
     assert.equal(previewCommentMatchesHead(body, sha), true);
     assert.equal(previewCommentMatchesHead(body, 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef'), false);
     assert.equal(
-      pickPreviewUrlFromComment(body, { headSha: sha, storeAlias: 'norway' }),
-      'https://norway.myshopify.com/?preview_theme_id=2'
+      pickPreviewUrlFromComment(body, { headSha: sha, storeAlias: 'south' }),
+      'https://south.myshopify.com/?preview_theme_id=2'
     );
     assert.equal(pickPreviewUrlFromComment(body, { headSha: 'nope' }), null);
   });
@@ -229,10 +229,10 @@ Failed commit: ${headSha}
 
   it('resolves store alias from live/staging branch', () => {
     assert.equal(
-      resolveQaStoreAlias({ stores: [{ alias: 'euro' }, { alias: 'norway' }] }, { baseBranch: 'live-norway' }),
-      'norway'
+      resolveQaStoreAlias({ stores: [{ alias: 'north' }, { alias: 'south' }] }, { baseBranch: 'live-south' }),
+      'south'
     );
-    assert.equal(resolveQaStoreAlias({ default_store_alias: 'euro', stores: [] }, {}), 'euro');
+    assert.equal(resolveQaStoreAlias({ default_store_alias: 'north', stores: [] }, {}), 'north');
   });
 
   it('marks dependents blocked via gatekeeper rules', () => {

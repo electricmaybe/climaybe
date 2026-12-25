@@ -5,7 +5,7 @@ import { RUNNER_VARIABLE, validateRunnerLabel } from './github-secrets.js';
 
 /**
  * Extract the subdomain (storeKey) from a Shopify domain.
- * "voldt-staging.myshopify.com" → "voldt-staging"
+ * "acme-staging.myshopify.com" → "acme-staging"
  */
 export function extractAlias(domain) {
   return domain.trim().replace(/\.myshopify\.com$/i, '').trim();
@@ -50,7 +50,7 @@ export async function promptStore(defaultDomain = '') {
       if (v.trim().length === 0) return 'Store name is required';
       const normalized = normalizeDomain(v);
       if (!normalized || !isValidShopifyDomain(normalized)) {
-        return 'Enter a valid store name or domain (e.g. voldt-staging or voldt-staging.myshopify.com)';
+        return 'Enter a valid store name or domain (e.g. acme-staging or acme-staging.myshopify.com)';
       }
       return true;
     },
@@ -193,7 +193,7 @@ export async function promptLinearWorkflows() {
 }
 
 /**
- * Ask for the Linear team key (e.g. VOL from VOL-77). Empty is allowed.
+ * Ask for the Linear team key (e.g. ENG from ENG-77). Empty is allowed.
  * @param {{ initial?: string }} [opts]
  * @returns {Promise<string>}
  */
@@ -201,12 +201,12 @@ export async function promptLinearTeam({ initial = '' } = {}) {
   const { team } = await prompts({
     type: 'text',
     name: 'team',
-    message: 'Linear team key (e.g. VOL)',
+    message: 'Linear team key (e.g. ENG)',
     initial: initial || '',
     validate: (v) => {
       const value = String(v || '').trim();
       if (!value) return true;
-      if (!/^[A-Za-z]{2,10}$/.test(value)) return 'Use 2–10 letters (e.g. VOL)';
+      if (!/^[A-Za-z]{2,10}$/.test(value)) return 'Use 2–10 letters (e.g. ENG)';
       return true;
     },
   });

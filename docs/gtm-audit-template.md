@@ -34,7 +34,7 @@ Filter: `gtm.js`, `googletagmanager`
 
 ### Shopify Admin
 
-- **Settings → Customer events → Custom pixels** — list all pixels, note naming (`aenoah_…`, etc.)
+- **Settings → Customer events → Custom pixels** — list all pixels, note naming (`vendor_…`, etc.)
 - **Settings → Apps and sales channels** — Consentmo, Clarity embed, Klaviyo, etc.
 - **Online Store → Themes → … → Edit code** — only if theme inject differs from git
 
@@ -64,7 +64,7 @@ Copy this file to the theme repo as `docs/gtm-audit-{store-slug}.md` and fill §
 
 | Product | Used on this store? | Notes |
 |---------|---------------------|-------|
-| Elevar | Yes / No | II uses Elevar; many stores do not |
+| Elevar | Yes / No | Some stores use Elevar; many do not |
 | | | |
 
 ---
@@ -114,15 +114,15 @@ These do **not** require marketing approval:
 
 ---
 
-## 7. Example (Voldt — reference only)
+## 7. Example (reference only)
 
 | Container | Source | Notes |
 |-----------|--------|-------|
-| `GTM-WKTHL9SP` | Customer Events (`aenoah_…`) | Main marketing stack |
-| `GTM-TJQ9XSG6` | Theme `window.load` + possibly CE | Possible double load |
-| `GTM-TT4R3ZC8` | Not found on storefront | |
+| `GTM-XXXXXX1` | Customer Events (`vendor_…`) | Main marketing stack |
+| `GTM-XXXXXX2` | Theme `window.load` + possibly CE | Possible double load |
+| `GTM-XXXXXX3` | Not found on storefront | |
 
-Full store doc: `voldt/docs/gtm-audit-voldt.md`
+Full store doc: `docs/gtm-audit-{store-slug}.md` in the theme repo
 
 ---
 

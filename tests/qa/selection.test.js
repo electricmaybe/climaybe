@@ -76,8 +76,8 @@ describe('store QA selection', () => {
 
   it('treats staging-alias→live-alias as release', () => {
     const scope = resolveScope(['snippets/x.liquid'], rules, {
-      headBranch: 'staging-euro',
-      baseBranch: 'live-euro',
+      headBranch: 'staging-north',
+      baseBranch: 'live-north',
     });
     assert.equal(scope, 'release');
   });

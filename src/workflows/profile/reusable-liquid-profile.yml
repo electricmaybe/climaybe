@@ -11,7 +11,7 @@ on:
       store_alias_secret:
         required: false
         type: string
-        description: "Upper snake-case alias for scoped secret (e.g. VOLDT_STAGING). If set, uses SHOPIFY_*_<this>; else uses SHOPIFY_STORE_URL / SHOPIFY_THEME_ACCESS_TOKEN."
+        description: "Upper snake-case alias for scoped secret (e.g. ACME_STAGING). If set, uses SHOPIFY_*_<this>; else uses SHOPIFY_STORE_URL / SHOPIFY_THEME_ACCESS_TOKEN."
 
 jobs:
   profile:
