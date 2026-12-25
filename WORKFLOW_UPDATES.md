@@ -190,8 +190,8 @@ Covered by `tests/workflows/preview-jobs.test.js`, `look-here.test.js` and `look
 
 - Every generated job now uses `runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}`. With the repository variable unset, nothing changes: jobs run on `ubuntu-latest`.
 - Exceptions stay on `ubuntu-latest`: `lighthouse-ci` in `lighthouse.yml` (Docker action) and `qa-auto` in `store-qa.yml` (Playwright browser packages). The self-hosted runner has no Docker.
-- `climaybe init` asks for the runner label (GitHub only; blank = GitHub-hosted) and sets the variable with `gh variable set CLIMAYBE_RUNNER`. Existing repos: `climaybe update:runner [label]` / `--clear`. No workflow edits needed, and `climaybe update` keeps the lines (they were previously hand-edited in Voldt, voldt#382).
-- Why: GitHub rounds every hosted job up to a full minute (Voldt: ~600 jobs / 30 days ≈ 99 real minutes billed as ≈ 605). Self-hosted minutes are not billed.
+- `climaybe init` asks for the runner label (GitHub only; blank = GitHub-hosted) and sets the variable with `gh variable set CLIMAYBE_RUNNER`. Existing repos: `climaybe update:runner [label]` / `--clear`. No workflow edits needed, and `climaybe update` keeps the lines (they were previously hand-edited in theme repos).
+- Why: GitHub rounds every hosted job up to a full minute (one store repo: ~600 jobs / 30 days ≈ 99 real minutes billed as ≈ 605). Self-hosted minutes are not billed.
 - Covered by `tests/lib/workflows.test.js` (every generated `runs-on` + the two exceptions), `tests/lib/runner.test.js`, `tests/commands/update-runner.test.js`.
 
 ## Store QA (change-aware Playwright, opt-in)
@@ -229,7 +229,7 @@ Covered end to end by `tests/lib/multistore-hotfix-merge.test.js`, which runs th
 
 - **Lighthouse** moved out of `build-pipeline.yml` into `build/lighthouse.yml`. Runs **only** on pull requests `staging` → `main` (not drafts), with concurrency cancel-in-progress. Previously ran on every push to `staging`.
 - **`pr-update.yml`** cancels superseded runs. Drafts now use the same preview path as ready PRs.
-- **`pr-update.yml` single job**: filter, store-target resolution, credential checks and the dev-theme push for every store (e.g. euro + norway) now run sequentially in one `preview` job, each store in an isolated copy so `stores/<alias>/` overlays don't leak. Previously it was ~5 + 2N jobs, each billed at least 1 minute. Scoped secrets (`SHOPIFY_STORE_URL_<ALIAS>`, …) are read by name at runtime. A failing store does not stop the others, but it still fails the run. `comment-on-pr` is unchanged (one comment from all fragments). `pr-preview-redeploy.yml` still uses `reusable-publish-pr-preview-store.yml`.
+- **`pr-update.yml` single job**: filter, store-target resolution, credential checks and the dev-theme push for every store (e.g. north + south) now run sequentially in one `preview` job, each store in an isolated copy so `stores/<alias>/` overlays don't leak. Previously it was ~5 + 2N jobs, each billed at least 1 minute. Scoped secrets (`SHOPIFY_STORE_URL_<ALIAS>`, …) are read by name at runtime. A failing store does not stop the others, but it still fails the run. `comment-on-pr` is unchanged (one comment from all fragments). `pr-preview-redeploy.yml` still uses `reusable-publish-pr-preview-store.yml`.
 - **`nightly-hotfix.yml`** is now **opt-in** (`"nightly_hotfix": true` in `climaybe.config.json`). `climaybe update` removes it from repos that do not opt in.
 - **`pr-close.yml`**: the `cleanup-theme` job grants `contents: read`, `pull-requests: read`, `actions: write` (required by `reusable-cleanup-themes.yml`; without it every PR Close run was `startup_failure`).
 

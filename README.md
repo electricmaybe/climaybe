@@ -59,7 +59,7 @@ Interactive setup that configures your repo for CI/CD. Each question shows a one
 hint (and a docs link where it helps) so you know what you're choosing. Defaults are
 shown in the prompt; press Enter to accept.
 
-1. Prompts for your store URL (e.g., `voldt-staging.myshopify.com`)
+1. Prompts for your store URL (e.g., `acme-staging.myshopify.com`)
 2. Extracts subdomain as alias, lets you override
 3. Asks if you want to add more stores (two or more → multi-store mode)
 4. Asks whether to enable **[preview + cleanup workflows](#preview-and-cleanup-workflows)** (default: yes)
@@ -99,7 +99,7 @@ npx climaybe add-store
 Switch your local dev environment to a specific store (multi-store only).
 
 ```bash
-npx climaybe switch voldt-norway
+npx climaybe switch acme-south
 ```
 
 Copies `stores/<alias>/` JSON files to the repo root so you can preview that store locally, and sets `default_store` in `climaybe.config.json` so `climaybe serve` / `shopify theme dev` targets that store. If your current git branch is `staging-<alias>` or `live-<alias>`, `climaybe serve` still passes that branch’s store to Shopify for `--store` (even if `default_store` differs), matching CI preview behavior.
@@ -113,7 +113,7 @@ Runs Tailwind/scripts/schema watchers and `shopify theme dev` (see the theme dev
 Sync root JSON files back to a store directory (multi-store only).
 
 ```bash
-npx climaybe sync voldt-norway
+npx climaybe sync acme-south
 ```
 
 If no alias is given, syncs to the default store.
@@ -244,7 +244,7 @@ The CLI writes config into `climaybe.config.json`:
 ```json
 {
   "port": 9295,
-  "default_store": "voldt-staging.myshopify.com",
+  "default_store": "acme-staging.myshopify.com",
   "preview_workflows": true,
   "build_workflows": true,
   "profile_workflows": true,
@@ -263,8 +263,8 @@ The CLI writes config into `climaybe.config.json`:
   "harness": true,
   "base_branch": "staging",
   "stores": {
-    "voldt-staging": "voldt-staging.myshopify.com",
-    "voldt-norway": "voldt-norway.myshopify.com"
+    "acme-staging": "acme-staging.myshopify.com",
+    "acme-south": "acme-south.myshopify.com"
   }
 }
 ```
@@ -467,7 +467,7 @@ Opt-in change-aware Playwright store QA. Enabled via `climaybe init` (`Enable st
 
 **Secrets:** `CURSOR_API_KEY` (optional) — Cursor Cloud Agents API key for one auto-fix round **per PR**; step no-ops when unset. Never auto-merges.
 
-**Voldt `live-*` pilot:** set `store_qa_workflows: true`, keep `preview_workflows: true`, add `qa/config.yml` with `base_branches: [live-*]`, install `@playwright/test`, run `npx climaybe update` (also applies the [QA ruleset](#qa-ruleset-climaybe-qa-gate)). On existing repos: `npx climaybe ensure-qa-ruleset --dry-run` then `npx climaybe ensure-qa-ruleset`.
+**Multi-store `live-*` pilot:** set `store_qa_workflows: true`, keep `preview_workflows: true`, add `qa/config.yml` with `base_branches: [live-*]`, install `@playwright/test`, run `npx climaybe update` (also applies the [QA ruleset](#qa-ruleset-climaybe-qa-gate)). On existing repos: `npx climaybe ensure-qa-ruleset --dry-run` then `npx climaybe ensure-qa-ruleset`.
 
 ### Build and Lighthouse workflows
 
@@ -708,11 +708,11 @@ Add the following secrets to your GitHub repository (or use **GitLab CI/CD varia
 ├── snippets/
 ├── templates/
 ├── stores/
-│   ├── voldt-staging/
+│   ├── acme-staging/
 │   │   ├── config/settings_data.json
 │   │   ├── templates/*.json
 │   │   └── sections/*.json
-│   └── voldt-norway/
+│   └── acme-south/
 │       ├── config/settings_data.json
 │       ├── templates/*.json
 │       └── sections/*.json

@@ -27,13 +27,13 @@ describe('linear-status mapping', () => {
 
     it('returns null for invalid keys', () => {
       assert.strictEqual(normalizeLinearTeamKey('V'), null);
-      assert.strictEqual(normalizeLinearTeamKey('VOLDTNORWAY'), null);
+      assert.strictEqual(normalizeLinearTeamKey('ACMEEXAMPLE'), null);
       assert.strictEqual(normalizeLinearTeamKey('V0L'), null);
     });
   });
 
   describe('resolveLinearStatuses', () => {
-    it('uses Electric Maybe / Voldt defaults', () => {
+    it('uses Electric Maybe defaults', () => {
       assert.deepStrictEqual(resolveLinearStatuses({}), DEFAULT_LINEAR_STATUSES);
       assert.strictEqual(DEFAULT_LINEAR_STATUSES.store, 'Staged @staging-<alias>');
     });
@@ -52,12 +52,12 @@ describe('linear-status mapping', () => {
     it('is false for missing, empty, or a single store', () => {
       assert.strictEqual(isMultiStoreConfig({}), false);
       assert.strictEqual(isMultiStoreConfig({ stores: {} }), false);
-      assert.strictEqual(isMultiStoreConfig({ stores: { euro: 'e.myshopify.com' } }), false);
+      assert.strictEqual(isMultiStoreConfig({ stores: { north: 'e.myshopify.com' } }), false);
     });
 
     it('is true when stores has more than one key', () => {
       assert.strictEqual(
-        isMultiStoreConfig({ stores: { euro: 'e.myshopify.com', norway: 'n.myshopify.com' } }),
+        isMultiStoreConfig({ stores: { north: 'e.myshopify.com', south: 'n.myshopify.com' } }),
         true
       );
     });
@@ -70,14 +70,14 @@ describe('linear-status mapping', () => {
     });
 
     it('maps staging-* to store (literal Staged @staging-<alias> bucket)', () => {
-      assert.strictEqual(resolveLinearStatusBucket('staging-euro', { multi: true }), 'store');
-      assert.strictEqual(resolveLinearStatusBucket('staging-norway', { multi: false }), 'store');
+      assert.strictEqual(resolveLinearStatusBucket('staging-north', { multi: true }), 'store');
+      assert.strictEqual(resolveLinearStatusBucket('staging-south', { multi: false }), 'store');
       assert.strictEqual(resolveLinearStatusBucket('staging-future-store', { multi: true }), 'store');
     });
 
     it('maps live-* to live', () => {
-      assert.strictEqual(resolveLinearStatusBucket('live-euro', { multi: true }), 'live');
-      assert.strictEqual(resolveLinearStatusBucket('live-norway', { multi: false }), 'live');
+      assert.strictEqual(resolveLinearStatusBucket('live-north', { multi: true }), 'live');
+      assert.strictEqual(resolveLinearStatusBucket('live-south', { multi: false }), 'live');
     });
 
     it('maps main to live in single-store (main is production)', () => {
@@ -96,8 +96,8 @@ describe('linear-status mapping', () => {
   });
 
   describe('resolveLinearStatusName', () => {
-    const single = { stores: { euro: 'e.myshopify.com' } };
-    const multi = { stores: { euro: 'e.myshopify.com', norway: 'n.myshopify.com' } };
+    const single = { stores: { north: 'e.myshopify.com' } };
+    const multi = { stores: { north: 'e.myshopify.com', south: 'n.myshopify.com' } };
 
     it('uses default names for single-store main → Done', () => {
       assert.strictEqual(resolveLinearStatusName('main', single), 'Done');
@@ -106,8 +106,8 @@ describe('linear-status mapping', () => {
 
     it('uses store status for multi-store main and staging-*', () => {
       assert.strictEqual(resolveLinearStatusName('main', multi), 'Staged @staging-<alias>');
-      assert.strictEqual(resolveLinearStatusName('staging-euro', multi), 'Staged @staging-<alias>');
-      assert.strictEqual(resolveLinearStatusName('live-euro', multi), 'Done');
+      assert.strictEqual(resolveLinearStatusName('staging-north', multi), 'Staged @staging-<alias>');
+      assert.strictEqual(resolveLinearStatusName('live-north', multi), 'Done');
     });
   });
 
@@ -168,7 +168,7 @@ describe('linear-status mapping', () => {
       assert.ok(isClimaybeLoopCommit('chore: sync [skip-store-sync]'));
       assert.ok(isClimaybeLoopCommit('chore: json [stores-to-root]'));
       assert.ok(isClimaybeLoopCommit('chore: json [root-to-stores]'));
-      assert.ok(isClimaybeLoopCommit('Merge live-euro into main [hotfix-backport]'));
+      assert.ok(isClimaybeLoopCommit('Merge live-north into main [hotfix-backport]'));
       assert.ok(isClimaybeLoopCommit('chore(release): bump version to 3.2.0'));
     });
 

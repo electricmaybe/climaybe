@@ -19,8 +19,6 @@ const FIGMA_COLLECTION_CATALOG = [
 ];
 
 function assertDiscoveryContract(text, label) {
-  assert.ok(!/EISCO|Eisco/i.test(text), `${label} must not name EISCO`);
-  assert.ok(!/Voldt/i.test(text), `${label} must not name Voldt`);
   assert.ok(!text.includes('7-collection'), `${label} must not treat 7-collection as SSOT`);
   assert.ok(!text.includes('Alphacolors'), `${label} must not bake Alphacolors`);
   assert.ok(!text.includes('brand-educational'), `${label} must not prescribe brand-educational`);

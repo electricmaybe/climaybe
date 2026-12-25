@@ -377,7 +377,7 @@ describe('PR base branch rule', () => {
       assert.strictEqual(resolvePrBaseBranch(dir, {}), 'staging');
       assert.strictEqual(resolvePrBaseBranch(dir, { base_branch: 'develop' }), 'develop');
       assert.strictEqual(resolvePrBaseBranch(dir, { base_branch: 'main' }), 'staging');
-      assert.strictEqual(resolvePrBaseBranch(dir, { base_branch: 'live-euro' }), 'staging');
+      assert.strictEqual(resolvePrBaseBranch(dir, { base_branch: 'live-north' }), 'staging');
       const values = buildHarnessValues(dir, { climaybeVersion: '0.0.0', date: '2026-01-01' });
       assert.strictEqual(values.PR_BASE_BRANCH, 'staging');
       scaffoldHarness({ cwd: dir, climaybeVersion: '0.0.0', date: '2026-01-01' });

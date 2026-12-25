@@ -53,17 +53,17 @@ describe('switch command', () => {
     try {
       writeConfig(
         {
-          stores: { norway: 'norway.myshopify.com', other: 'other.myshopify.com' },
+          stores: { south: 'south.myshopify.com', other: 'other.myshopify.com' },
           default_store: 'other.myshopify.com',
         },
         cwd
       );
-      const storeDir = join(cwd, 'stores', 'norway', 'config');
+      const storeDir = join(cwd, 'stores', 'south', 'config');
       mkdirSync(storeDir, { recursive: true });
       writeFileSync(join(storeDir, 'settings_data.json'), '{"theme":1}', 'utf-8');
-      await switchCommand('norway');
+      await switchCommand('south');
       const cfg = readClimaybeConfig(cwd);
-      assert.strictEqual(cfg.default_store, 'norway.myshopify.com');
+      assert.strictEqual(cfg.default_store, 'south.myshopify.com');
       assert.ok(existsSync(join(cwd, 'config', 'settings_data.json')));
     } finally {
       teardown();

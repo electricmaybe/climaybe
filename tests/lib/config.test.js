@@ -176,7 +176,7 @@ describe('config', () => {
     it('returns null when not a git repository', () => {
       const dir = setup();
       try {
-        writeConfig({ stores: { norway: 'n.myshopify.com' } }, dir);
+        writeConfig({ stores: { south: 'n.myshopify.com' } }, dir);
         assert.strictEqual(getStoreDomainFromBranch(dir), null);
       } finally {
         teardown();
@@ -187,7 +187,7 @@ describe('config', () => {
       const dir = setup();
       try {
         writeConfig(
-          { stores: { norway: 'norway.myshopify.com', other: 'other.myshopify.com' } },
+          { stores: { south: 'south.myshopify.com', other: 'other.myshopify.com' } },
           dir
         );
         execSync('git init', { cwd: dir, stdio: 'pipe' });
@@ -195,8 +195,8 @@ describe('config', () => {
         execSync('git config user.name "Test"', { cwd: dir, stdio: 'pipe' });
         writeFileSync(join(dir, 'f.txt'), 'x', 'utf-8');
         execSync('git add -A && git commit -m "init"', { cwd: dir, stdio: 'pipe' });
-        execSync('git checkout -b staging-norway', { cwd: dir, stdio: 'pipe' });
-        assert.strictEqual(getStoreDomainFromBranch(dir), 'norway.myshopify.com');
+        execSync('git checkout -b staging-south', { cwd: dir, stdio: 'pipe' });
+        assert.strictEqual(getStoreDomainFromBranch(dir), 'south.myshopify.com');
       } finally {
         teardown();
       }
@@ -205,14 +205,14 @@ describe('config', () => {
     it('returns domain when branch is live-<alias>', () => {
       const dir = setup();
       try {
-        writeConfig({ stores: { norway: 'norway.myshopify.com' } }, dir);
+        writeConfig({ stores: { south: 'south.myshopify.com' } }, dir);
         execSync('git init', { cwd: dir, stdio: 'pipe' });
         execSync('git config user.email "t@test.com"', { cwd: dir, stdio: 'pipe' });
         execSync('git config user.name "Test"', { cwd: dir, stdio: 'pipe' });
         writeFileSync(join(dir, 'f.txt'), 'x', 'utf-8');
         execSync('git add -A && git commit -m "init"', { cwd: dir, stdio: 'pipe' });
-        execSync('git checkout -b live-norway', { cwd: dir, stdio: 'pipe' });
-        assert.strictEqual(getStoreDomainFromBranch(dir), 'norway.myshopify.com');
+        execSync('git checkout -b live-south', { cwd: dir, stdio: 'pipe' });
+        assert.strictEqual(getStoreDomainFromBranch(dir), 'south.myshopify.com');
       } finally {
         teardown();
       }
@@ -221,7 +221,7 @@ describe('config', () => {
     it('returns null when branch alias is not in stores', () => {
       const dir = setup();
       try {
-        writeConfig({ stores: { norway: 'norway.myshopify.com' } }, dir);
+        writeConfig({ stores: { south: 'south.myshopify.com' } }, dir);
         execSync('git init', { cwd: dir, stdio: 'pipe' });
         execSync('git config user.email "t@test.com"', { cwd: dir, stdio: 'pipe' });
         execSync('git config user.name "Test"', { cwd: dir, stdio: 'pipe' });
@@ -316,7 +316,7 @@ describe('config', () => {
       try {
         writeConfig(
           {
-            stores: { norway: 'norway.myshopify.com', uk: 'uk.myshopify.com' },
+            stores: { south: 'south.myshopify.com', uk: 'uk.myshopify.com' },
             default_store: 'uk.myshopify.com',
           },
           dir

@@ -15,7 +15,7 @@ import {
 describe('prompts (pure helpers)', () => {
   describe('extractAlias', () => {
     it('strips .myshopify.com suffix', () => {
-      assert.strictEqual(extractAlias('voldt-staging.myshopify.com'), 'voldt-staging');
+      assert.strictEqual(extractAlias('acme-staging.myshopify.com'), 'acme-staging');
       assert.strictEqual(extractAlias('myshop.myshopify.com'), 'myshop');
     });
 
@@ -31,7 +31,7 @@ describe('prompts (pure helpers)', () => {
   describe('normalizeDomain', () => {
     it('appends .myshopify.com when missing', () => {
       assert.strictEqual(normalizeDomain('myshop'), 'myshop.myshopify.com');
-      assert.strictEqual(normalizeDomain('voldt-staging'), 'voldt-staging.myshopify.com');
+      assert.strictEqual(normalizeDomain('acme-staging'), 'acme-staging.myshopify.com');
     });
 
     it('leaves domain unchanged when already .myshopify.com', () => {
@@ -60,7 +60,7 @@ describe('prompts (pure helpers)', () => {
   describe('isValidShopifyDomain', () => {
     it('accepts valid subdomain.myshopify.com', () => {
       assert.strictEqual(isValidShopifyDomain('myshop.myshopify.com'), true);
-      assert.strictEqual(isValidShopifyDomain('voldt-staging.myshopify.com'), true);
+      assert.strictEqual(isValidShopifyDomain('acme-staging.myshopify.com'), true);
       assert.strictEqual(isValidShopifyDomain('a.myshopify.com'), true);
       assert.strictEqual(isValidShopifyDomain('store123.myshopify.com'), true);
     });

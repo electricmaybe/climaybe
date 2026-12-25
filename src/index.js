@@ -172,7 +172,7 @@ function registerThemeCommands(cmd) {
   storeQa
     .command('select')
     .description('Diff vs base and print at-risk Playwright tag selection JSON')
-    .option('--base <ref>', 'Git base ref (e.g. origin/live-euro)')
+    .option('--base <ref>', 'Git base ref (e.g. origin/live-north)')
     .option('--base-branch <branch>', 'PR base branch name')
     .option('--head-branch <branch>', 'PR head branch name')
     .option('--files <list>', 'Newline-separated file list (skip git diff)')

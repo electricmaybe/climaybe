@@ -328,7 +328,7 @@ export function setGitLabVariable(name, value) {
 }
 
 /**
- * Convert store alias to secret suffix (e.g. voldt-norway → VOLDT_NORWAY).
+ * Convert store alias to secret suffix (e.g. acme-south → ACME_SOUTH).
  */
 export function aliasToSecretSuffix(alias) {
   return String(alias).replace(/-/g, '_').toUpperCase();

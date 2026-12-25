@@ -95,7 +95,7 @@ async function runInitFlow() {
   }
 
   // 1. Collect stores from user
-  hint('Enter a Shopify subdomain (e.g. voldt-staging) or full domain; add 2+ stores for multi-store mode.');
+  hint('Enter a Shopify subdomain (e.g. acme-staging) or full domain; add 2+ stores for multi-store mode.');
   const stores = await promptStoreLoop();
   const mode = stores.length > 1 ? 'multi' : 'single';
 
