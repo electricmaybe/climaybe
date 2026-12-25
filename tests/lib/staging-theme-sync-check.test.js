@@ -161,13 +161,20 @@ function run({
   git('clone', '-q', '--no-local', '-b', 'staging', repo, join(dir, 'workspace', 'branch'));
 
   let log = '';
-  const done = (status, job) => ({
-    status, job, log, head, tip, dir,
-    summary: readFileSync(join(dir, 'summary'), 'utf8'),
-    calls: readFileSync(join(dir, 'calls'), 'utf8').split('\n').filter(Boolean),
-    pushed: existsSync(join(dir, 'pushed')) ? readFileSync(join(dir, 'pushed'), 'utf8').split('\n').filter(Boolean) : null,
-    onTheme: (f) => (existsSync(join(dir, 'theme', f)) ? readFileSync(join(dir, 'theme', f), 'utf8') : null),
-  });
+  const done = (status, job) => {
+    // For every case in this file: green only after a real comparison, with its number in the summary.
+    if (status === 0) {
+      assert.strictEqual(job, 'compare', log);
+      assert.match(readFileSync(join(dir, 'summary'), 'utf8'), /Compared [1-9]\d* file\(s\) of the branch/);
+    }
+    return {
+      status, job, log, head, tip, dir,
+      summary: readFileSync(join(dir, 'summary'), 'utf8'),
+      calls: readFileSync(join(dir, 'calls'), 'utf8').split('\n').filter(Boolean),
+      pushed: existsSync(join(dir, 'pushed')) ? readFileSync(join(dir, 'pushed'), 'utf8').split('\n').filter(Boolean) : null,
+      onTheme: (f) => (existsSync(join(dir, 'theme', f)) ? readFileSync(join(dir, 'theme', f), 'utf8') : null),
+    };
+  };
   const decide = runStep(stepOf(PREPARE, 'Decide what to compare'), dir, {
     EVENT_NAME: event, BUILD_RESULT: event === 'workflow_run' ? result : '', BUILD_SHA: event === 'workflow_run' ? buildSha ?? head : '', DEFAULT_BRANCH: 'main', THEME_ID: themeId,
   });
@@ -221,6 +228,10 @@ describe('staging theme sync check: (1) starts after the build, waits for no wor
   it('workflow_run of the Build Pipeline on staging; no job polls another run', () => {
     assert.deepStrictEqual(WF.on.workflow_run, { workflows: [build.name], types: ['completed'], branches: ['staging'] });
     assert.doesNotMatch(SOURCE, /actions\/runs|gh run|actions: read/);
+    // One runner: the jobs run one after another, and the check never holds up or cancels the build.
+    assert.strictEqual(PREPARE.needs, undefined);
+    assert.deepStrictEqual(COMPARE.needs, ['prepare']);
+    assert.notStrictEqual(WF.concurrency.group.split('$')[0], build.concurrency.group.split('$')[0]);
     for (const part of ["workflow_run.event == 'push'", "workflow_run.head_branch == 'staging'", 'workflow_run.head_repository.full_name == github.repository', "workflow_run.conclusion != 'cancelled'"]) assert.ok(PREPARE.if.includes(part), part);
   });
 
@@ -303,12 +314,16 @@ describe('staging theme sync check: (2) nothing compared is never green', () => 
     assert.deepStrictEqual([r.status, r.job], [1, 'compare'], r.log);
   });
 
-  it('switched off in the config of the default branch: the compare job is skipped, with the reason', () => {
-    for (const config of ['{}', '{"staging_theme_sync_check":false}', '{"staging_theme_sync_check":"true"}']) {
-      const r = run({ config, theme: 'old' });
-      assert.deepStrictEqual([r.status, r.outputs.compare, r.calls], [0, undefined, []], r.log);
-      assert.match(r.summary, /Skipped, nothing was compared:\*\* `staging_theme_sync_check` is not `true`/);
-    }
+  for (const config of ['{}', '{"staging_theme_sync_check":false}', '{"staging_theme_sync_check":"true"}']) {
+    red(`switched off, but the file is still there: ${config}`, { config, theme: 'old' }, /Not compared:\*\* staging_theme_sync_check is not true/);
+  }
+
+  it('compare is the only job that can end a run green: prepare passes only when it hands over files', () => {
+    const decide = stepOf(PREPARE, 'Decide what to compare').run;
+    assert.doesNotMatch(decide, /exit 0/);
+    assert.match(decide.trimEnd(), /echo "compare=true"[\s\S]*>> "\$GITHUB_OUTPUT"$/);
+    assert.ok([PREPARE, COMPARE].every((j) => !j['continue-on-error'] && j.steps.every((s) => !s['continue-on-error'])));
+    assert.strictEqual(stepOf(PREPARE, 'Upload the theme files').with['if-no-files-found'], 'error');
   });
 });
 

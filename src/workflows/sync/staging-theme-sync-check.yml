@@ -16,8 +16,9 @@
 #   prepare  no store secret. Reads the theme files of the commit that the build produced.
 #   compare  has the store token. No checkout; gets the files as data and runs none of them.
 #
-# Nothing compared is never green: the run fails. With the feature switched off in
-# climaybe.config.json, `compare` is skipped and the summary says why.
+# Nothing compared is never green: the run fails and the summary says why. That includes this file
+# still being here with the feature switched off in climaybe.config.json (GitHub shows a run with one
+# passed and one skipped job as green).
 #
 # Repair (opt-in): input `repair`, or the repository variable STAGING_THEME_SYNC_REPAIR=true for the
 # automatic runs. Pushes only the differing and missing files, to STAGING_THEME_ID only, only while
@@ -126,11 +127,7 @@ jobs:
           ON="$(printf '%s' "$CONFIG" | jq -r 'if type == "object" then (.staging_theme_sync_check == true) else error("no object") end' 2>/dev/null || true)"
           case "$ON" in
             true) ;;
-            false)
-              echo "::notice::Skipped: staging_theme_sync_check is not true in climaybe.config.json."
-              printf '⏭️ **Skipped, nothing was compared:** `staging_theme_sync_check` is not `true` in `climaybe.config.json` on the default branch.\n' >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-              ;;
+            false) not_compared "staging_theme_sync_check is not true in climaybe.config.json on the default branch. Set it, or run climaybe update-workflows to remove this workflow." ;;
             *) not_compared "climaybe.config.json on the default branch is missing or is not valid JSON." ;;
           esac
           [ -n "$THEME_ID" ] || not_compared "the repository variable STAGING_THEME_ID is not set."

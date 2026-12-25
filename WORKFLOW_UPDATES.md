@@ -34,7 +34,7 @@ New optional workflow `staging-theme-sync-check.yml` for repositories whose stor
 | Compared and the same | green |
 | Different files | red, with the list |
 | Nothing compared: no theme id, missing secret, theme not readable, pull failed, no files, build failed, newer theme changes on `staging` | red, with the reason |
-| `staging_theme_sync_check` is not `true` on the default branch | `compare` is skipped, with the reason in the summary |
+| The workflow file is there, but `staging_theme_sync_check` is not `true` on the default branch | red, with the reason; `update-workflows` removes the file |
 | Build cancelled (a newer push replaced it) | the whole run is skipped |
 
 **Repair (opt-in).** Pushes only the differing and missing files to `STAGING_THEME_ID`, with `--nodelete`. Right before the push it checks that `staging` has no newer commit and reads the role of the theme: only an unpublished theme is repaired. Then it compares again. Extra files stay and keep the run red.
