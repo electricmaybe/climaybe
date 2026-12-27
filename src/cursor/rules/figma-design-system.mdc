@@ -1,5 +1,5 @@
 ---
-description: Design-to-theme pointer — Figma and other design work follows the shared design-to-theme skill.
+description: Design-to-theme pointer — work from a Paper or Figma design follows the shared design-to-theme skill.
 globs:
   - "sections/**/*.liquid"
   - "snippets/**/*.liquid"
@@ -10,7 +10,7 @@ alwaysApply: false
 
 # Design → theme
 
-Design work (Figma or other design files → Liquid, Tailwind and JS in this theme) follows the shared **`design-to-theme`** skill. This repo does not keep its own copy of that workflow.
+Design work (Paper or Figma → Liquid, Tailwind and JS in this theme) follows the shared **`design-to-theme`** skill. This repo does not keep its own copy of that workflow.
 
 Theme-specific facts still live here:
 
