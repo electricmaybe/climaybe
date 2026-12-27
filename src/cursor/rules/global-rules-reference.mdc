@@ -42,7 +42,7 @@ These rules are synced from ~/.claude/rules/:
 - `commit-rules.mdc` - Git commit conventions
 - `theme-color-modes.mdc` - Color modes (discover from `_styles/`; optional brand on `<html>`; section tone; components → atoms)
 - `tailwindcss-rules.mdc` - Tailwind CSS standards (static classes; do not assume stock `max-w-*` when sizes override)
-- `figma-design-system.mdc` - Pointer: design work follows the shared `design-to-theme` skill
+- `figma-design-system.mdc` - Pointer for Paper and Figma work: follows the shared `design-to-theme` skill
 
 **Shopify Theme Development:**
 - `liquid.mdc` - Liquid syntax rules

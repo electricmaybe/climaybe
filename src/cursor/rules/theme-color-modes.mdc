@@ -7,6 +7,8 @@ alwaysApply: true
 ---
 # Theme Color Modes
 
+Where this file says Figma, the same holds for a Paper design.
+
 Climaybe helps AIs **use existing `_styles` when matching Figma**. It does **not** scaffold `_styles` from Figma. Token names, tones, and axes differ per theme. Discover them in **this repo** before writing markup. Names in this file are **illustrative**.
 
 Do **not** treat any theme’s Figma collection catalog as shared SSOT. Theme-local notes (for example `theme-tokens.mdc`) are optional later — not this always-on rule.

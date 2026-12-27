@@ -163,6 +163,11 @@ describe('cursor-bundle (AI config)', () => {
       assert.ok(index.includes('ios-safari-memory.mdc'));
       assert.match(index, /must read.*theme-color-modes\.mdc[\s\S]*tailwindcss-rules\.mdc/);
       assert.match(index, /design-to-theme[\s\S]*figma-design-system\.mdc[\s\S]*must read.*theme-color-modes\.mdc/);
+      assert.match(
+        index,
+        /^- \*\*Paper or Figma → code.*figma-design-system\.mdc/m,
+        'index line must name Paper and Figma'
+      );
       assert.ok(index.includes('<html>') || index.includes('`<html>`'));
       assert.ok(index.includes('discover') || index.includes('Discover'));
 
@@ -179,6 +184,8 @@ describe('cursor-bundle (AI config)', () => {
       // figma-design-system.mdc is now a short pointer to the shared design-to-theme skill.
       assert.ok(figma.includes('design-to-theme'));
       assert.ok(figma.includes('theme-color-modes.mdc'));
+      assert.match(figma, /^description:.*Paper.*Figma/m, 'pointer description must name Paper and Figma');
+      assert.match(figma, /^Design work.*Paper.*Figma/m, 'pointer first paragraph must name Paper and Figma');
       assert.ok(figma.split('\n').length < 40, 'figma-design-system.mdc should stay a short pointer');
 
       assert.ok(tailwind.includes('theme-color-modes.mdc'));
