@@ -218,6 +218,57 @@ describe('language check: file format', () => {
     assert.match(r.summary, /2 default language files, expected 1/);
   });
 
+  it('an old empty schema file does not block, and a new missing key in the shop texts still does', () => {
+    const files = { [EN]: { a: 'A' }, [DE]: { a: 'A' }, 'locales/en.default.schema.json': { s: 'S' }, 'locales/de.schema.json': '' };
+    theme(files);
+    commit({ 'layout/theme.liquid': 'x' });
+    const r = check();
+    assertPasses(r);
+    const note = /Not compared \(already unreadable in the base commit\): locales\/de\.schema\.json: empty file/;
+    assert.match(r.summary, note);
+    assert.match(r.out, note);
+    commit({ [EN]: { a: 'A', b: 'B' } });
+    const blocked = check();
+    assertBlocks(blocked, '| locales/de.json | b |');
+    assert.match(blocked.summary, note);
+  });
+
+  it('an old unreadable file does not block, also when it is renamed', () => {
+    theme({ [EN]: { a: 'A' }, [DE]: '{ broken', [FR]: '' });
+    commit({ 'layout/theme.liquid': 'x' });
+    assert.match(check().summary, /locales\/de\.json: not valid JSON\n- [^\n]*locales\/fr\.json: empty file/);
+    renameSync(join(dir, DE), join(dir, 'locales/de-CH.json'));
+    renameSync(join(dir, FR), join(dir, 'locales/fr-CA.json'));
+    commit({});
+    const r = check();
+    assertPasses(r);
+    assert.match(r.summary, /locales\/fr-CA\.json: empty file/);
+  });
+
+  it('blocks a file that the pull request empties, and a new empty file', () => {
+    theme({ [EN]: { a: 'A' }, [DE]: { a: 'A' } });
+    commit({ [DE]: '', [FR]: '\n' });
+    const r = check();
+    assert.strictEqual(r.code, 1);
+    assert.match(r.summary, /could not run[\s\S]*locales\/de\.json: empty file\n- locales\/fr\.json: empty file/);
+  });
+
+  it('blocks an old problem with a default language file: unreadable, none, or more than one', () => {
+    const problems = [
+      [{ 'locales/en.default.schema.json': '', 'locales/de.schema.json': '' }, /locales\/en\.default\.schema\.json: empty file \(default language\)/],
+      [{ 'locales/de.schema.json': { s: 'S' } }, /schema\.json: 0 default language files, expected 1/],
+      [{ 'locales/nl.default.json': { a: 'A' } }, /json: 2 default language files, expected 1/],
+    ];
+    for (const [files, message] of problems) {
+      rmSync(join(dir, 'locales'), { recursive: true, force: true });
+      theme({ [EN]: { a: 'A' }, [DE]: { a: 'A' }, ...files });
+      commit({ 'layout/theme.liquid': 'x' });
+      const r = check();
+      assert.strictEqual(r.code, 1, r.out);
+      assert.match(r.summary, message);
+    }
+  });
+
   it('lets a pull request repair a file that the base commit could not read', () => {
     theme({ [EN]: { a: 'A', b: 'B' }, [DE]: '{ broken' });
     commit({ [DE]: { a: 'A' } });

@@ -5,7 +5,8 @@
 # block. Same check locally: npx climaybe check-languages --base origin/staging
 #
 # Languages the theme does not maintain: "languages_not_maintained": ["xx"] in climaybe.config.json.
-# When a language file cannot be read, the job fails.
+# A language file that cannot be read fails the job, unless the base commit could not read it either.
+# A problem with a default language file always fails it.
 #
 # Read-only: no secrets, no store access, no write token, no PR comment. The result is the job log
 # and the job summary, with file and key and without the texts. Not a required check.

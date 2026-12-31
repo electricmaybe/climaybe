@@ -133,36 +133,43 @@ function filesIn(dir, folder, { recursive = true } = {}) {
  * Compares every language file with the default language: shop texts, and `*.schema.json` as a
  * group of its own.
  * @param {string} dir - theme folder
- * @returns {{ gaps: Finding[], extra: Finding[], unusable: Map<string, string> }} `unusable`: files
- *   that could not be compared, with the reason
+ * @returns {{ gaps: Finding[], extra: Finding[], unreadable: Map<string, string>, defaultProblems: string[], notCompared: Set<string> }}
+ *   `unreadable`: translations that cannot be read, with the reason. `defaultProblems`: why a whole
+ *   group has nothing to compare with. `notCompared`: every translation left out for either reason
  */
 export function compareLanguages(dir) {
   const gaps = [];
   const extra = [];
-  const unusable = new Map();
+  const unreadable = new Map();
+  const defaultProblems = [];
+  const notCompared = new Set();
+  const read = (path) => {
+    const text = readFileSync(join(dir, path), 'utf-8');
+    return { data: parseThemeJson(text), reason: text.trim() === '' ? 'empty file' : 'not valid JSON' };
+  };
   const files = filesIn(dir, 'locales', { recursive: false }).filter((f) => f.endsWith('.json'));
   const isSchema = (f) => f.endsWith('.schema.json');
-  for (const group of [files.filter((f) => !isSchema(f)), files.filter(isSchema)]) {
+  for (const [name, group] of [
+    ['locales/*.json', files.filter((f) => !isSchema(f))],
+    ['locales/*.schema.json', files.filter(isSchema)],
+  ]) {
     if (group.length === 0) continue;
     const defaults = group.filter((f) => /\.default(\.schema)?\.json$/.test(f));
-    const source = defaults.length === 1 ? parseThemeJson(readFileSync(join(dir, defaults[0]), 'utf-8')) : null;
-    if (!source) {
-      if (defaults.length === 1) unusable.set(defaults[0], 'not valid JSON');
-      const reason = defaults.length === 1 ? 'the default language file is not valid JSON' : `${defaults.length} default language files, expected 1`;
-      for (const f of group) if (!unusable.has(f)) unusable.set(f, reason);
-      continue;
-    }
-    for (const path of group.filter((f) => f !== defaults[0])) {
-      const translation = parseThemeJson(readFileSync(join(dir, path), 'utf-8'));
-      if (!translation) {
-        unusable.set(path, 'not valid JSON');
+    const source = defaults.length === 1 ? read(defaults[0]) : null;
+    if (!source) defaultProblems.push(`${name}: ${defaults.length} default language files, expected 1`);
+    else if (!source.data) defaultProblems.push(`${defaults[0]}: ${source.reason} (default language)`);
+    for (const path of group.filter((f) => !defaults.includes(f))) {
+      const translation = read(path);
+      if (!translation.data) unreadable.set(path, translation.reason);
+      if (!translation.data || !source?.data) {
+        notCompared.add(path);
         continue;
       }
-      gaps.push(...gapsIn(source, translation).map((f) => asFinding(path, f)));
-      extra.push(...extraKeys(source, translation).map((f) => asFinding(path, f)));
+      gaps.push(...gapsIn(source.data, translation.data).map((f) => asFinding(path, f)));
+      extra.push(...extraKeys(source.data, translation.data).map((f) => asFinding(path, f)));
     }
   }
-  return { gaps, extra, unusable };
+  return { gaps, extra, unreadable, defaultProblems, notCompared };
 }
 
 /** Liquid without comments, documentation and HTML comments. Line numbers stay the same. */
@@ -265,7 +272,8 @@ function printFindings(findings, color) {
 
 /**
  * Compares the languages in the working tree and looks for sample text. Fails only on what the
- * merge base of `base` and HEAD does not have, and always when a language file cannot be compared.
+ * merge base of `base` and HEAD does not have. A language file that cannot be read fails too, unless
+ * the merge base could not read it either. A problem with a default language file always fails.
  *
  * @param {object} [options]
  * @param {string} [options.base] - git ref or commit (default: `origin/<base_branch>`)
@@ -302,15 +310,19 @@ export function runLanguageCheck({ base, cwd = process.cwd(), env = process.env 
     }
 
     const now = compareLanguages(themeDir);
-    const describe = ([path, reason]) => `${path}: ${reason}`;
-    const unusable = [...now.unusable].filter(([path]) => isMaintained(path));
-    if (unusable.length > 0) return fail('Language files could not be compared', unusable.map(describe));
-
     baseCopy = copyOfCommit(themeDir, mergeBase);
     const renamed = renamedFiles(themeDir, mergeBase);
     const newPathOf = (path) => renamed.get(path) ?? path;
     const before = compareLanguages(baseCopy.dir);
-    const unknownBefore = new Set([...before.unusable.keys()].map(newPathOf));
+
+    const describe = ([path, reason]) => `${path}: ${reason}`;
+    const unreadableBefore = new Set([...before.unreadable.keys()].map(newPathOf));
+    const newlyUnreadable = [...now.unreadable].filter(([path]) => isMaintained(path) && !unreadableBefore.has(path));
+    // Without its default language nothing in a group can be compared, so that is never an old gap.
+    const problems = [...now.defaultProblems, ...newlyUnreadable.map(describe)];
+    if (problems.length > 0) return fail('Language files could not be compared', problems);
+
+    const unknownBefore = new Set([...before.notCompared].map(newPathOf));
     const samples = sampleTextOnBothSides(themeDir, baseCopy.dir, newPathOf);
 
     const gaps = now.gaps.filter((f) => isMaintained(f.path) && !unknownBefore.has(f.path));
@@ -324,7 +336,10 @@ export function runLanguageCheck({ base, cwd = process.cwd(), env = process.env 
     const isNew = new Set(blocking);
     const reported = [...now.gaps, ...samples.current, ...now.extra].filter((f) => !isNew.has(f));
     const notes = [
-      ...[...now.unusable].map((entry) => `Not compared (language is not maintained): ${describe(entry)}`),
+      ...[...now.unreadable].map((entry) => {
+        const why = unreadableBefore.has(entry[0]) ? 'already unreadable in the base commit' : 'language is not maintained';
+        return `Not compared (${why}): ${describe(entry)}`;
+      }),
       ...(now.gaps.some((f) => unknownBefore.has(f.path))
         ? [`The base commit could not be read for ${[...unknownBefore].join(', ')}, so gaps there count as old.`]
         : []),

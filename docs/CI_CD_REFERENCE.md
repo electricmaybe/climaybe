@@ -7,7 +7,7 @@ Full workflow and versioning specification for climaybe. For a quick overview, s
 - **Theme CI/CD** (workflows, stores, branches): `climaybe theme <command>` or the same command at the top level (e.g. `climaybe init` = `climaybe theme init`).
 - **App repos**: `climaybe app init` sets `config.project_type: "app"` and optional commitlint/Cursor only; theme workflows and store commands are disabled when `project_type` is `app`.
 - **Shared**: `climaybe setup-commitlint`, `climaybe add-cursor` (top level only). Theme also has `climaybe update:linear-key` (alias `update-linear-key`) to set `LINEAR_API_KEY` (and optionally `LINEAR_OPENBOT_CLIENT_ID` + `LINEAR_OPENBOT_CLIENT_SECRET`) and enable Linear status sync, and `climaybe update:runner` (alias `update-runner`) to set or clear the `CLIMAYBE_RUNNER` repository variable (see [Actions runner](#actions-runner-climaybe_runner)).
-- **Coding-agent harness (themes)**: `climaybe harness` / `climaybe theme harness` scaffolds `AGENTS.md`, `init.sh`, and session state (never overwrites existing files). Generated `init.sh` is token-cheap by default (lockfile stamp skip, quiet install/check/test; `--verbose` for full logs). `climaybe check` / `climaybe theme check` runs Theme Check against `docs/harness/theme-check-baseline.json` and fails only on **new** errors (`--write-baseline` refreshes the baseline; `--quiet` prints a one-line summary for agents). Config keys: `harness`, optional `base_branch` (default `staging`), optional `dev_store`.
+- **Coding-agent harness (themes)**: `climaybe harness` / `climaybe theme harness` scaffolds `AGENTS.md`, `init.sh`, and session state (never overwrites existing files). Generated `init.sh` is token-cheap by default (lockfile stamp skip, quiet install/check/test; `--verbose` for full logs). `climaybe check` / `climaybe theme check` runs Theme Check against `docs/harness/theme-check-baseline.json` and fails on **new** errors and on a script in `assets/` that does not parse (`--write-baseline` refreshes the baseline; `--quiet` prints a one-line summary for agents). Config keys: `harness`, optional `base_branch` (default `staging`), optional `dev_store`.
 
 ## Versioning
 
@@ -133,6 +133,42 @@ When enabled (`staging_theme_sync_check: true`), `staging-theme-sync-check.yml` 
 5. **Levels:** only errors block. With Shopify CLI 5.2.1 and `theme-check:recommended`, a filter in a render argument (`UnsupportedFilterArguments`), an unknown filter (`UnknownFilter`) and a syntax error (`LiquidHTMLSyntaxError`) are errors. An unknown object (`UndefinedObject`) is a warning and does not block, unless `.theme-check.yml` sets it to `severity: 0` (error).
 6. **Not caught by Theme Check:** wrong properties on a known value, such as `value.url`, and routes that do not exist.
 7. **Known limit:** a file with a syntax error cannot be read further. When a PR fixes the syntax error, other old errors in that file can show up as new.
+
+## Language check on pull requests (optional)
+
+| | |
+|---|---|
+| Switch on | `language_check_workflow: true` in `climaybe.config.json`, then `climaybe update-workflows`. Off by default; `update-workflows` removes the file when it is off. |
+| Trigger | `language-check-pr.yml`: `pull_request` types `opened`, `synchronize`, `reopened`; paths: `locales/**`, `templates/**`, `sections/**`, `blocks/**`, `stores/**`, `climaybe.config.json`. |
+| Permissions | `contents: read`. No secrets, no store access, no PR comment. Result: job log and job summary. |
+| Steps | Checkout PR head (`fetch-depth: 0`, `persist-credentials: false`) → `npm ci --ignore-scripts` → `climaybe check-languages --base "$BASE_SHA"`. |
+| Required | No. climaybe does not add it to branch protection or the QA ruleset. |
+
+1. **Comparison:** the same check reads the PR head and the merge base (in a temporary folder). Only findings that the base does not have block. A renamed file keeps its old gaps.
+2. **Findings:** missing key, lost `{{ variable }}`, fewer links than the default text (HTML, Markdown or plain address), lorem ipsum. JSON is compared by key; sample text in Liquid is counted per file, so an old one that moves stays known.
+3. **Not maintained:** gaps in a language from `languages_not_maintained` never block. An entry covers the shop file and the schema file of that language. The list of the PR counts, so a PR that adds a language to it also stops the blocking; that shows in its diff. Sample text still blocks.
+4. **Unreadable files** (empty or not valid JSON): a file that the base commit could not read either is listed as "Not compared (already unreadable in the base commit)" and does not block; all other files are compared as usual. A file that the base commit could read, or a new one, fails the check. When a PR repairs a file, the gaps left in it count as old.
+5. **Default language file:** unreadable, missing or more than one in a group always fails the check, also when the problem is old, because nothing in that group can be compared.
+6. **Other failure modes:** no common commit, a wrong `languages_not_maintained` value → message in log and summary, exit 1.
+7. **Not checked:** empty translations, sample text in `snippets/` and `layout/`, the quality of a translation.
+
+## Script syntax check
+
+Every theme repository gets the helper `.github/climaybe/script-syntax.mjs` with the workflows (plain Node, no dependencies). It parses every `.js` file in `assets/` as a classic script, else as a module, and fails when neither works. It never runs a script. `.liquid` files are skipped and counted. `climaybe check` runs the same check. There is no baseline: a broken script always stops the step.
+
+| Workflow | Checks | When it fails |
+|---|---|---|
+| `release-pr-check.yml` | The result of merging `staging` into `main`, before the pre-release tag | No pre-release tag and no changelog comment |
+| `version-bump.yml` | `main`, before the version commit and tag | No version commit, no tag |
+| `create-release.yml` (build package) | The files of the tag, before the archive and the GitHub release | No archive, no GitHub release |
+| `main-to-staging-stores.yml` (multi-store) | `staging-<alias>` after the merge of `main`, before the push | Nothing is pushed to that `staging-<alias>` |
+
+**Not covered:** the hotfix backport to `main` (`multistore-hotfix-to-main.yml`) does not run the check. A script that is broken there is found at the next version bump, release PR or store sync.
+
+**When it stops:** the log and the job summary name file, line and message.
+
+- Fix the script, or rebuild it with `npx climaybe build-scripts`, and push it the way the branch rules allow.
+- For a store branch: merge `main` into `staging-<alias>` by hand, rebuild, and push. Until then that store branch stays behind `main`; the other stores go on.
 
 ## Store QA (optional)
 
