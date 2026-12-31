@@ -29,6 +29,12 @@ export const PREVIEW_HELPER_FILES = ['look-here.mjs'];
  */
 export const BUILD_HELPER_FILES = ['style-values.mjs'];
 
+/**
+ * Helper scripts of the workflows that every theme repo gets (`.github/climaybe/`).
+ * `script-syntax.mjs` stops a release with a broken script; `climaybe check` runs the same file.
+ */
+export const SHARED_HELPER_FILES = ['script-syntax.mjs'];
+
 function copyHelpers(files, cwd = process.cwd()) {
   const helpersDest = ghHelpersDir(cwd);
   mkdirSync(helpersDest, { recursive: true });
@@ -44,7 +50,7 @@ function ghHelpersDir(cwd = process.cwd()) {
 function cleanHelpers(cwd = process.cwd()) {
   const dir = ghHelpersDir(cwd);
   if (!existsSync(dir)) return;
-  for (const f of [...PREVIEW_HELPER_FILES, ...BUILD_HELPER_FILES]) {
+  for (const f of [...SHARED_HELPER_FILES, ...PREVIEW_HELPER_FILES, ...BUILD_HELPER_FILES]) {
     const p = join(dir, f);
     if (existsSync(p)) rmSync(p);
   }
@@ -150,6 +156,7 @@ export function scaffoldWorkflows(mode = 'single', options = {}, cwd = process.c
   for (const f of listYmls(sharedDir)) {
     copyWorkflow(sharedDir, f, dest);
   }
+  copyHelpers(SHARED_HELPER_FILES, cwd);
 
   // Single-store workflows (used in both modes)
   const singleDir = join(TEMPLATES_DIR, 'single');

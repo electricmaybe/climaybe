@@ -33,9 +33,25 @@ jobs:
             echo "is_staging=false" >> $GITHUB_OUTPUT
           fi
 
+  # Before the tag: every script in assets/ must parse. The default checkout is the merge of the PR
+  # into main, so lines that only the merge leaves behind are found too.
+  scripts:
+    needs: check-source
+    if: needs.check-source.outputs.is_staging == 'true'
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check that the theme scripts parse
+        run: node .github/climaybe/script-syntax.mjs
+
   # Lock the current state with a pre-release patch tag
   pre-release-tag:
-    needs: check-source
+    needs: [check-source, scripts]
     if: needs.check-source.outputs.is_staging == 'true'
     runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
     outputs:

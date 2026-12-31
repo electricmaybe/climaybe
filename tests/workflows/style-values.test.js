@@ -2,7 +2,7 @@ import '../clear-git-env.js';
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import yaml from 'js-yaml';
@@ -424,7 +424,7 @@ describe('style-values: workflow and install', () => {
       assert.ok(!existsSync(yml));
       assert.ok(existsSync(join(dir, '.github', 'climaybe', 'look-here.mjs')), 'preview helper stays');
       scaffoldWorkflows('single', {}, dir);
-      assert.ok(!existsSync(join(dir, '.github', 'climaybe')));
+      assert.deepStrictEqual(readdirSync(join(dir, '.github', 'climaybe')), ['script-syntax.mjs'], 'only the shared helper');
     } finally {
       console.log = log;
     }
