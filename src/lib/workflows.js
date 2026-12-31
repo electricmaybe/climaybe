@@ -3,7 +3,12 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pc from 'picocolors';
 import { ensureBuildWorkflowDefaults } from './build-workflows.js';
-import { isNightlyHotfixEnabled, isStagingThemeSyncCheckEnabled, isThemeCheckWorkflowEnabled } from './config.js';
+import {
+  isLanguageCheckWorkflowEnabled,
+  isNightlyHotfixEnabled,
+  isStagingThemeSyncCheckEnabled,
+  isThemeCheckWorkflowEnabled,
+} from './config.js';
 import { PRESERVE_CUSTOM_JOBS_FILES, mergeCustomJobs } from './workflow-custom-jobs.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -136,6 +141,7 @@ export function scaffoldWorkflows(mode = 'single', options = {}, cwd = process.c
     includeNightlyHotfix = isNightlyHotfixEnabled(cwd),
     includeStagingThemeSyncCheck = isStagingThemeSyncCheckEnabled(cwd),
     includeThemeCheck = isThemeCheckWorkflowEnabled(cwd),
+    includeLanguageCheck = isLanguageCheckWorkflowEnabled(cwd),
   } = options;
   const dest = ghWorkflowsDir(cwd);
   mkdirSync(dest, { recursive: true });
@@ -225,6 +231,11 @@ export function scaffoldWorkflows(mode = 'single', options = {}, cwd = process.c
     copyWorkflow(join(TEMPLATES_DIR, 'check'), 'theme-check-pr.yml', dest);
   }
 
+  // Language check on pull requests is opt-in (config: language_check_workflow: true).
+  if (includeLanguageCheck) {
+    copyWorkflow(join(TEMPLATES_DIR, 'check'), 'language-check-pr.yml', dest);
+  }
+
   // Re-attach repo-specific jobs (e.g. a custom unit-tests job) to regenerated workflows.
   for (const [f, old] of Object.entries(previous)) {
     const p = join(dest, f);
@@ -244,6 +255,7 @@ export function scaffoldWorkflows(mode = 'single', options = {}, cwd = process.c
   console.log(pc.dim(`  Nightly hotfix tag: ${includeNightlyHotfix ? 'enabled' : 'disabled'}`));
   console.log(pc.dim(`  Staging theme sync check: ${includeStagingThemeSyncCheck ? 'enabled' : 'disabled'}`));
   console.log(pc.dim(`  Theme Check on pull requests: ${includeThemeCheck ? 'enabled' : 'disabled'}`));
+  console.log(pc.dim(`  Language check on pull requests: ${includeLanguageCheck ? 'enabled' : 'disabled'}`));
   console.log(pc.dim(`  Linear workflows: ${includeLinear ? 'enabled' : 'disabled'}`));
   console.log(pc.dim(`  Store QA workflows: ${includeStoreQa ? 'enabled' : 'disabled'}`));
 }

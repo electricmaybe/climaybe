@@ -1,0 +1,73 @@
+# climaybe — Language check on pull requests (optional)
+# Opt in: "language_check_workflow": true in climaybe.config.json, then climaybe update-workflows.
+# Fails a pull request that adds a gap in a shop language (a missing key, a lost {{ variable }} or a
+# lost link), or that adds lorem ipsum. Gaps that the base commit already has are listed and do not
+# block. Same check locally: npx climaybe check-languages --base origin/staging
+#
+# Languages the theme does not maintain: "languages_not_maintained": ["xx"] in climaybe.config.json.
+# A language file that cannot be read fails the job, unless the base commit could not read it either.
+# A problem with a default language file always fails it.
+#
+# Read-only: no secrets, no store access, no write token, no PR comment. The result is the job log
+# and the job summary, with file and key and without the texts. Not a required check.
+
+name: Language check
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - 'locales/**'
+      - 'templates/**'
+      - 'sections/**'
+      - 'blocks/**'
+      - 'stores/**'
+      - 'climaybe.config.json'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: language-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  language-check:
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install climaybe from the theme lockfile (no install scripts)
+        run: |
+          set -euo pipefail
+          stop() {
+            echo "::error title=Language check could not run::$1"
+            printf '### Language check could not run\n\n%s\n\nThis is not a pass.\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          [ -f package-lock.json ] || stop "package-lock.json is missing."
+          npm ci --ignore-scripts --no-audit --no-fund || stop "npm ci failed."
+          HELP="$(npx --no-install climaybe check-languages --help)" || stop "climaybe is not installed by package-lock.json."
+          # An older version prints its general help here, which does not have this command.
+          case "$HELP" in
+            *check-languages*) ;;
+            *) stop "The climaybe version in package-lock.json is too old for this check. Run: npm install climaybe@latest" ;;
+          esac
+
+      - name: Compare languages, new gaps and sample text only
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: npx --no-install climaybe check-languages --base "$BASE_SHA"

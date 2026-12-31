@@ -4,6 +4,60 @@
 
 ---
 
+## Language check on pull requests (opt-in, EM-4999)
+
+New optional workflow `language-check-pr.yml` and command `climaybe check-languages`. They compare each file in `locales/` with the default language, and look for lorem ipsum. Only what the pull request adds blocks.
+
+**Switch it on**
+
+1. Set `"language_check_workflow": true` in `climaybe.config.json`.
+2. List languages the theme does not maintain, if any: `"languages_not_maintained": ["fr", "pt-BR"]`. Their gaps are listed and never block. An entry covers the shop file and the schema file of that language.
+3. Run `npm install climaybe@latest` and `npx climaybe update-workflows`, and merge the result with `package-lock.json`.
+
+Existing repositories get no new workflow until they do this. The command also works locally: `npx climaybe check-languages --base origin/staging`.
+
+**What blocks**
+
+- A key of the default language that another language does not have. `*.schema.json` files are compared as a group of their own.
+- A translation that lost a `{{ variable }}` or a link of the default text.
+- Lorem ipsum in templates, sections, blocks (with their schema) or language files.
+- A language file that cannot be read (empty or not valid JSON), when the base commit could read it or did not have it.
+- Any problem with a default language file (unreadable, missing, more than one), also an old one.
+
+**What is only listed**
+
+- Old gaps, and keys that only another language has.
+- A language file that the base commit could not read either. The other files are compared as usual.
+
+The summary names file and key, never the text. `contents: read`, no secrets, no store access, no PR comment. Not a required check.
+
+**Not checked:** empty translations, sample text in `snippets/` and `layout/`, the quality of a translation.
+
+Covered by `tests/lib/language-check.test.js` and `tests/workflows/language-check-pr.test.js`.
+
+## Script syntax check before a release and a store sync (EM-5002)
+
+**This one is not optional.** It arrives with the next `climaybe update-workflows`. A theme repository that already has a broken script in `assets/` **cannot release until the script is fixed**.
+
+**Before you update**
+
+1. Run `npm install climaybe@latest` and then `npx climaybe check`. Older versions of `check` do not look at the scripts. Fix every script it reports.
+2. Run `npx climaybe update-workflows`.
+3. Commit `.github/climaybe/script-syntax.mjs` together with the workflows. Without this file the workflows below fail.
+
+**What it does**
+
+- Parses every `.js` file in `assets/`, as a classic script, else as a module. It fails when neither works. Scripts are never run; `.liquid` files are skipped and counted.
+- `release-pr-check.yml`: before the pre-release tag, on the result of the merge into `main`.
+- `version-bump.yml`: before the version commit and tag.
+- `create-release.yml`: on the files of the tag, before the archive and the GitHub release.
+- `main-to-staging-stores.yml`: after the merge of `main`, before the push to `staging-<alias>`. A store branch with a broken script stays behind `main`; the other stores go on.
+- `climaybe check`, and with it the optional `theme-check-pr.yml`: always blocks, also for a script that was already broken.
+
+What to do when it stops: [docs/CI_CD_REFERENCE.md](docs/CI_CD_REFERENCE.md#script-syntax-check).
+
+Covered by `tests/workflows/script-syntax.test.js`.
+
 ## Theme Check on pull requests, new errors only (opt-in, EM-4998)
 
 New optional workflow `theme-check-pr.yml`. It fails a pull request that adds a Theme Check error. Errors that the base commit already has do not block.

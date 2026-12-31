@@ -181,7 +181,9 @@ npx climaybe harness --yes
 
 ### `climaybe check` / `climaybe theme check`
 
-Run `shopify theme check --fail-level error` (falls back to `npx @shopify/cli`) and compare against `docs/harness/theme-check-baseline.json`. Exits `1` only when there are **new** errors not in the baseline. Requires Node.js ≥ 22.12 (Shopify CLI floor).
+Run `shopify theme check --fail-level error` (falls back to `npx @shopify/cli`) and compare against `docs/harness/theme-check-baseline.json`. Exits `1` when there are **new** errors not in the baseline, when a script in `assets/` does not parse, or when a check cannot run. Requires Node.js ≥ 22.12 (Shopify CLI floor).
+
+The command also parses every `.js` file in `assets/`: as a classic script, else as a module. It fails when neither works. This always blocks: it is never written to the baseline and never compared with the base commit. `.liquid` files are skipped and counted. The scripts are only parsed, never run. See [Script syntax check](docs/CI_CD_REFERENCE.md#script-syntax-check).
 
 ```bash
 npx climaybe check
@@ -192,6 +194,17 @@ npx climaybe check --base origin/staging   # compare with a commit instead of th
 Known errors are matched by check, file and message, not by line, so an old error that moves stays known. Equal errors are counted: two where the baseline has one means one new error. Baseline files written by older versions keep working.
 
 `--base <ref>` compares your files with the merge base of `<ref>` and `HEAD`, and needs no baseline file. It fails when Theme Check gives no usable result for either side. The same check runs on pull requests when you [switch it on](#theme-check-on-pull-requests-optional).
+
+### `climaybe check-languages` / `climaybe theme check-languages`
+
+Compare each language file in `locales/` with the default language, and look for lorem ipsum. Exits `1` for what is new since the merge base of `--base` and `HEAD`, and when the languages cannot be compared.
+
+```bash
+npx climaybe check-languages                         # base: origin/<base_branch>, usually origin/staging
+npx climaybe check-languages --base origin/develop
+```
+
+It needs no Shopify CLI. What blocks and what is only listed: [Language check on pull requests](#language-check-on-pull-requests-optional).
 
 ### `climaybe update:linear-key` / `climaybe theme update:linear-key`
 
@@ -276,7 +289,7 @@ The CLI writes config into `climaybe.config.json`:
 
 `linear_team` is the Linear team key (from IDs like `ENG-77`). `linear_statuses.store` is a **literal** Linear workflow state name (angle brackets included), not interpolated with a store alias. Do **not** put `LINEAR_API_KEY` in this file.
 
-`theme_check_workflow: true` adds Theme Check on pull requests (off by default). `lighthouse_workflows` gates the `lighthouse.yml` workflow, which runs only on non-draft pull requests from `staging` into `main` (with the right secrets). `store_qa_workflows: true` opts into change-aware Playwright store QA on non-draft PRs into `main` (single-store) or `live-*` (multi-store); see [Store QA](#store-qa-optional). `nightly_hotfix: true` opts into the scheduled Nightly Hotfix Tag workflow (off by default). `staging_theme_sync_check: true` opts into `staging-theme-sync-check.yml`, which compares the theme that follows `staging` through Shopify's GitHub integration (repository variable `STAGING_THEME_ID`) with the branch, with an opt-in repair (see [WORKFLOW_UPDATES.md](WORKFLOW_UPDATES.md)). `ai_editors` records which editors are bridged to `.config/ai/`. `harness` opts into the coding-agent harness (and lets `update` create only missing harness files). Optional `base_branch` defaults to `staging`. Optional `dev_store` overrides which domain AGENTS.md labels as the default/dev store (falls back to `default_store`). Older configs without these keys keep working: Lighthouse defaults to on when build workflows exist.
+`theme_check_workflow: true` adds Theme Check on pull requests (off by default). `language_check_workflow: true` adds the [language check](#language-check-on-pull-requests-optional) on pull requests (off by default); `languages_not_maintained` (for example `["fr", "pt-BR"]`) lists languages whose gaps never block. `lighthouse_workflows` gates the `lighthouse.yml` workflow, which runs only on non-draft pull requests from `staging` into `main` (with the right secrets). `store_qa_workflows: true` opts into change-aware Playwright store QA on non-draft PRs into `main` (single-store) or `live-*` (multi-store); see [Store QA](#store-qa-optional). `nightly_hotfix: true` opts into the scheduled Nightly Hotfix Tag workflow (off by default). `staging_theme_sync_check: true` opts into `staging-theme-sync-check.yml`, which compares the theme that follows `staging` through Shopify's GitHub integration (repository variable `STAGING_THEME_ID`) with the branch, with an opt-in repair (see [WORKFLOW_UPDATES.md](WORKFLOW_UPDATES.md)). `ai_editors` records which editors are bridged to `.config/ai/`. `harness` opts into the coding-agent harness (and lets `update` create only missing harness files). Optional `base_branch` defaults to `staging`. Optional `dev_store` overrides which domain AGENTS.md labels as the default/dev store (falls back to `default_store`). Older configs without these keys keep working: Lighthouse defaults to on when build workflows exist.
 
 Optional `preview_stores` selects which aliases get PR previews. For example, `"preview_stores": ["store-a"]` selects one configured store. Both PR Update and `/redeploy` read the list from the PR base commit. An empty list or unknown alias stops the run before upload. Omit the list to use the usual branch rules. Closing the PR checks every configured store.
 
@@ -347,23 +360,24 @@ Idempotent: create if missing, update if drift, no-op if already correct. Never 
 | Workflow | Purpose |
 |----------|---------|
 | `ai-changelog.yml` | Reusable workflow. Sends commits to Gemini API, returns classified changelog. |
-| `version-bump.yml` | Reusable workflow. Bumps version in `settings_schema.json`, creates git tag. |
+| `version-bump.yml` | Reusable workflow. Bumps version in `settings_schema.json`, creates git tag. First parses the scripts in `assets/`; when one does not parse, there is no version commit and no tag ([script syntax check](docs/CI_CD_REFERENCE.md#script-syntax-check)). |
 
 ### Single-store
 
 | Workflow | Trigger | What it does |
 |----------|---------|-------------|
-| `release-pr-check.yml` | PR from `staging` to `main` | Finds latest tag on main, AI changelog to PR head, creates pre-release patch tag (e.g. v3.1.13) to lock state; posts changelog comment |
+| `release-pr-check.yml` | PR from `staging` to `main` | Finds latest tag on main, AI changelog to PR head, creates pre-release patch tag (e.g. v3.1.13) to lock state; posts changelog comment. Before the tag it parses the scripts in `assets/` of the merge result; when one does not parse, there is no tag and no changelog comment ([script syntax check](docs/CI_CD_REFERENCE.md#script-syntax-check)) |
 | `post-merge-tag.yml` | Push to `main` (merged PR) | Staging→main only: minor bump from latest tag (e.g. v3.1.13 → v3.2.0). No version in PR title |
 | `nightly-hotfix.yml` | Weekly cron, Mondays 02:00 US Eastern (opt-in `nightly_hotfix`) | API-only `gate` job exits in seconds when nothing relevant landed since the latest tag; otherwise collects commits since latest tag (incl. hotfix backports), ignores no-op/empty-tree commits, generates AI changelog, patch bump and tag |
 | `staging-theme-sync-check.yml` | Build Pipeline completed on `staging` + `workflow_dispatch` (opt-in `staging_theme_sync_check`) | Compares the theme `STAGING_THEME_ID` with the branch and fails with the file list when they differ, or when nothing could be compared. Opt-in repair (input `repair` or `STAGING_THEME_SYNC_REPAIR=true`) pushes only those files, only to that theme while it is unpublished |
-| `theme-check-pr.yml` | Pull request opened / synchronize / reopened, when theme files changed (opt-in `theme_check_workflow`) | Fails when the PR adds a Theme Check error that the base commit does not have. See [Theme Check on pull requests](#theme-check-on-pull-requests-optional) |
+| `theme-check-pr.yml` | Pull request opened / synchronize / reopened, when theme files changed (opt-in `theme_check_workflow`) | Fails when the PR adds a Theme Check error that the base commit does not have, and when a script in `assets/` does not parse. See [Theme Check on pull requests](#theme-check-on-pull-requests-optional) |
+| `language-check-pr.yml` | Pull request opened / synchronize / reopened, when `locales/`, `templates/`, `sections/`, `blocks/`, `stores/` or `climaybe.config.json` changed (opt-in `language_check_workflow`) | Fails when the PR adds a gap in a shop language, or lorem ipsum. See [Language check on pull requests](#language-check-on-pull-requests-optional) |
 
 ### Multi-store (additional)
 
 | Workflow | Trigger | What it does |
 |----------|---------|-------------|
-| `main-to-staging-stores.yml` (main-to-staging-&lt;store&gt;) | Push to `main` | Merges main into each `staging-<alias>`; root JSONs ignored. Skips no-op sync when branch tree already matches main. For hotfix-backport: if source is `staging-<alias>`, that same staging branch is skipped; if source is `live-<alias>`, `staging-<alias>` is also synced. Skips only on pure store-sync. |
+| `main-to-staging-stores.yml` (main-to-staging-&lt;store&gt;) | Push to `main` | Merges main into each `staging-<alias>`; root JSONs ignored. Skips no-op sync when branch tree already matches main. For hotfix-backport: if source is `staging-<alias>`, that same staging branch is skipped; if source is `live-<alias>`, `staging-<alias>` is also synced. Skips only on pure store-sync. After the merge it parses the scripts in `assets/`; when one does not parse, that store branch is not pushed ([script syntax check](docs/CI_CD_REFERENCE.md#script-syntax-check)). |
 | `stores-to-root.yml` | Push to `staging-*` | From main merge: stores→root. From elsewhere (e.g. Shopify): root→stores |
 | `pr-to-live.yml` | After stores-to-root | Opens PR from `staging-<alias>` to `live-<alias>` |
 | `root-to-stores.yml` | Push to `live-*` | From main merge: stores→root. From elsewhere: root→stores (same as stores-to-root on staging-*) |
@@ -495,7 +509,7 @@ Build workflows install deps with `npm ci` and run `npx --no-install climaybe bu
 | `build-pipeline.yml` | Push to any branch (ignores docs-only/tooling-only paths; see CI/CD reference) | Runs reusable build; skips entirely on **`live-*`** when the pusher is a GitHub **`[bot]`** user; Lighthouse only on branch **`staging`**, when a build ran, and secrets allow |
 | `reusable-build.yml` | workflow_call | Path-filtered `build-scripts` / Tailwind (`climaybe build`). Commits changed compiled assets on `main`, `staging`, `develop`, `staging-*` and `live-*` only; on any other branch it is a build check. On those branches, and on PRs into `main`, every step that has source files runs, whatever changed. PR previews build these files themselves |
 | `main-pr-build.yml` | Pull request into `main` opened, updated, reopened or moved to `main` | Commits the compiled assets on the PR branch, so a protected `main` gets them with the merge. Not for PRs from forks. See [Compiled files on a protected `main`](#compiled-files-on-a-protected-main) |
-| `create-release.yml` | Push tag `v*`, or **workflow_run** after Post-Merge Tag / Nightly Hotfix Tag succeed on `main` | Builds the release archive from the tag (the one that run made or completed) and creates GitHub Release notes from commits since the previous tag. It filters repetitive automation subjects (main→staging syncs, store/root sync chores, bot merge noise) before generating notes. If remaining subjects are low-signal and `GEMINI_API_KEY` exists, it uses Gemini to generate cleaner merchant-facing notes. Also covers tags created by workflows with `GITHUB_TOKEN`, which may not trigger tag-push workflows. An API-only `gate` job skips everything when the tag already has a release. |
+| `create-release.yml` | Push tag `v*`, or **workflow_run** after Post-Merge Tag / Nightly Hotfix Tag succeed on `main` | Builds the release archive from the tag (the one that run made or completed) and creates GitHub Release notes from commits since the previous tag. It filters repetitive automation subjects (main→staging syncs, store/root sync chores, bot merge noise) before generating notes. If remaining subjects are low-signal and `GEMINI_API_KEY` exists, it uses Gemini to generate cleaner merchant-facing notes. Also covers tags created by workflows with `GITHUB_TOKEN`, which may not trigger tag-push workflows. An API-only `gate` job skips everything when the tag already has a release. Before the archive it parses the scripts in `assets/` of the tag; when one does not parse, there is no archive and no release ([script syntax check](docs/CI_CD_REFERENCE.md#script-syntax-check)). |
 | `style-values.yml` | Pull request opened / synchronize / reopened, when `*.liquid`, `_scripts/**` or `_styles/**` changed | Fails when the PR adds a new arbitrary Tailwind value (`gap-y-[8px]`) without `arbitrary-ok: <reason>`, and names the matching class: the theme's own token first, then the default Tailwind class. Read-only, no secrets, no PR comment; result in the job log and summary. See [Style values check](#style-values-check) |
 
 #### Compiled files on a protected `main`
@@ -527,7 +541,8 @@ Independent of the build package. Switch it on:
 
 The job summary lists only the new errors, with file, line and message. The job has no secrets, no store access and writes no PR comment. It is not a required check.
 
-- **Only errors block.** Theme Check also has warnings; they are not listed. An unknown object (`UndefinedObject`) is a warning in Theme Check's recommended config. To let it block, set it in `.theme-check.yml`:
+- **A script in `assets/` that does not parse always blocks**, also when the base commit already has it ([script syntax check](docs/CI_CD_REFERENCE.md#script-syntax-check)).
+- **Of Theme Check, only errors block.** It also has warnings; they are not listed. An unknown object (`UndefinedObject`) is a warning in Theme Check's recommended config. To let it block, set it in `.theme-check.yml`:
 
   ```yaml
   UndefinedObject:
@@ -536,6 +551,30 @@ The job summary lists only the new errors, with file, line and message. The job 
   ```
 
 - **Not caught by Theme Check:** a wrong property on a known value (for example `value.url` where the value has no `url`), and links to routes that do not exist.
+
+#### Language check on pull requests (optional)
+
+Independent of the build package. Switch it on:
+
+1. Set `"language_check_workflow": true` in `climaybe.config.json`.
+2. List the languages the theme has but does not maintain, if any: `"languages_not_maintained": ["fr", "pt-BR"]`. An entry covers the shop file and the schema file of that language (`fr.json` and `fr.schema.json`).
+3. Run `npm install climaybe@latest` and `npx climaybe update-workflows`, and commit the result with `package-lock.json`. The workflow uses the climaybe version from the lockfile and stops with a message when it is too old.
+
+Each file in `locales/` is compared with the default language; the `*.schema.json` files are a group of their own.
+
+| Blocks, when the PR adds it | Listed, does not block |
+|---|---|
+| A key of the default language that another language does not have | The same gaps when the base commit already has them |
+| A translation without a `{{ variable }}` or a link that the default text has | Every gap in a language from `languages_not_maintained` |
+| Lorem ipsum in `templates/`, `sections/` and `blocks/` (with their schema), the same folders below `stores/<alias>/`, or a language file | Keys that only another language has |
+| A language file that cannot be read (empty or not valid JSON) | A language file that the base commit could not read either; the other files are compared as usual |
+
+- **The default language file must always be readable**, and each group needs exactly one. Otherwise the check fails, also when the problem is old, because nothing in that group can be compared.
+- **A new default text needs its translations in the same PR**, and a new language file must be complete, unless the language is in `languages_not_maintained`. Sample text blocks in every language file.
+- **Plural forms:** languages need different forms, so only `other` is required. `zero`, `one` and `two` may leave out `{{ count }}` ("One item").
+- **Comments** at the top of a language file and trailing commas are fine.
+- The job summary names file and key (for Liquid the line), never the text. No secrets, no store access, no PR comment. Not a required check.
+- **Not checked:** empty translations, sample text in `snippets/` and `layout/`, the quality of a translation, and English text written directly in Liquid.
 
 #### Style values check
 

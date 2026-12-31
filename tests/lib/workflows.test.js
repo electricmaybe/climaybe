@@ -649,6 +649,7 @@ describe('workflows', () => {
       includeNightlyHotfix: true,
       includeStagingThemeSyncCheck: true,
       includeThemeCheck: true,
+      includeLanguageCheck: true,
     };
     // Jobs that must stay GitHub-hosted: Playwright browser deps.
     const HOSTED_ONLY = new Set(['store-qa.yml:qa-auto', 'store-qa.yml:autofix']);
