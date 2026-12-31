@@ -61,18 +61,17 @@ function rawOffenseCol(o) {
 }
 
 /**
- * Stable fingerprint for a Theme Check offense.
+ * Fingerprint used to match an error with a known one: check, file and message.
+ * Row and column are left out, so an error that only moved stays known. Equal errors in
+ * one file share a key; `findNewErrors` counts them.
  * @param {object} offense
  * @param {{ cwd?: string }} [options] - theme folder used to relativize absolute paths
  */
 export function offenseKey(offense, { cwd = process.cwd() } = {}) {
   const check = String(offense.check || offense.Check || '');
-  const severity = String(offense.severity || offense.Severity || '').toLowerCase();
   const message = String(offense.message || offense.Message || '');
   const path = themeRelativePath(rawOffensePath(offense), cwd);
-  const row = rawOffenseRow(offense) ?? '';
-  const col = rawOffenseCol(offense) ?? '';
-  return [check, severity, path, String(row), String(col), message].join('\u0001');
+  return [check, path, message].join('\u0001');
 }
 
 /**
@@ -188,7 +187,12 @@ export function normalizeThemeCheckErrors(raw, { cwd = process.cwd() } = {}) {
     };
   });
 
-  normalized.sort((a, b) => offenseKey(a, { cwd }).localeCompare(offenseKey(b, { cwd })));
+  normalized.sort(
+    (a, b) =>
+      offenseKey(a, { cwd }).localeCompare(offenseKey(b, { cwd })) ||
+      (a.start_row ?? 0) - (b.start_row ?? 0) ||
+      (a.start_col ?? 0) - (b.start_col ?? 0)
+  );
   return normalized;
 }
 
@@ -219,20 +223,69 @@ export function formatBaseline(errors, { cwd = process.cwd() } = {}) {
 }
 
 /**
+ * Errors that are not in the baseline. Equal errors (same check, file and message) are
+ * counted: two now and one in the baseline means one new error.
+ *
+ * Which of several equal errors is the new one cannot be read from Theme Check. Errors on
+ * added lines (`isAddedLine`, when given) are reported first, then those on a row the
+ * baseline does not have.
  * @param {object[]} current
  * @param {object[]} baseline
+ * @param {{ cwd?: string, isAddedLine?: (error: object) => boolean }} [options]
  * @returns {object[]}
  */
-export function findNewErrors(current, baseline, { cwd = process.cwd() } = {}) {
-  const known = new Set(baseline.map((e) => offenseKey(e, { cwd })));
-  return current.filter((e) => !known.has(offenseKey(e, { cwd })));
+export function findNewErrors(current, baseline, { cwd = process.cwd(), isAddedLine = () => false } = {}) {
+  const groupByKey = (errors) => {
+    const groups = new Map();
+    for (const e of errors) {
+      const key = offenseKey(e, { cwd });
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(e);
+    }
+    return groups;
+  };
+  const known = groupByKey(baseline);
+  const fresh = new Set();
+  for (const [key, errors] of groupByKey(current)) {
+    const knownErrors = known.get(key) ?? [];
+    const extra = errors.length - knownErrors.length;
+    if (extra <= 0) continue;
+    const knownRows = new Set(knownErrors.map(rawOffenseRow));
+    const score = (e) => (isAddedLine(e) ? 2 : 0) + (knownRows.has(rawOffenseRow(e)) ? 0 : 1);
+    const ranked = extra === errors.length ? errors : [...errors].sort((a, b) => score(b) - score(a));
+    for (const e of ranked.slice(0, extra)) fresh.add(e);
+  }
+  return current.filter((e) => fresh.has(e));
+}
+
+const KNOWN_SEVERITIES = new Set(['error', 'warning', 'info', 'suggestion', 'style']);
+
+/**
+ * Why a parsed result cannot be trusted as a full list, or '' when it can.
+ * Only for callers that must never pass by mistake (`strict`).
+ */
+function strictProblem(offenses, errors, status) {
+  const odd = offenses.filter(
+    (o) =>
+      !o ||
+      typeof o !== 'object' ||
+      !(o.check || o.Check) ||
+      !(o.message || o.Message) ||
+      !rawOffensePath(o) ||
+      !KNOWN_SEVERITIES.has(String(o.severity || o.Severity || '').toLowerCase())
+  ).length;
+  if (odd > 0) return `${odd} entr${odd === 1 ? 'y' : 'ies'} in the Theme Check JSON could not be read.`;
+  if (status !== 0 && errors.length === 0) {
+    return `Theme Check ended with exit code ${status ?? 'unknown'} but listed no errors.`;
+  }
+  return '';
 }
 
 /**
  * @param {unknown} parsed
  * @param {{ stdout: string, stderr: string, status: number|null|undefined }} meta
  */
-function successFromParsed(parsed, meta, cwd) {
+function successFromParsed(parsed, meta, cwd, strict) {
   const extracted = extractThemeCheckOffenses(parsed);
   if (!extracted.recognized) {
     return {
@@ -261,6 +314,19 @@ function successFromParsed(parsed, meta, cwd) {
       status: meta.status ?? null,
     };
   }
+  const problem = strict ? strictProblem(extracted.offenses, errors, meta.status) : '';
+  if (problem) {
+    return {
+      ok: false,
+      errors: [],
+      stdout: meta.stdout,
+      stderr: [problem, meta.stderr].filter(Boolean).join('\n'),
+      missingCli: false,
+      emptyOutput: false,
+      executionError: true,
+      status: meta.status ?? null,
+    };
+  }
   return {
     ok: true,
     errors,
@@ -284,10 +350,12 @@ function successFromParsed(parsed, meta, cwd) {
  *
  * @param {object} [options]
  * @param {string} [options.cwd]
+ * @param {boolean} [options.strict] - also fail on empty output, unreadable entries, and a
+ *   non-zero exit without errors
  * @param {(args: string[], opts: {cwd: string}) => {status: number|null, stdout: string, stderr: string, error?: NodeJS.ErrnoException}} [options.runner]
  * @returns {{ ok: boolean, errors: object[], stdout: string, stderr: string, missingCli: boolean, emptyOutput?: boolean, parseError?: boolean, unrecognizedShape?: boolean, errorCountMismatch?: boolean, reportedErrorCount?: number, readErrorCount?: number, executionError?: boolean, status?: number|null }}
  */
-export function runThemeCheckJson({ cwd = process.cwd(), runner = defaultThemeCheckRunner } = {}) {
+export function runThemeCheckJson({ cwd = process.cwd(), strict = false, runner = defaultThemeCheckRunner } = {}) {
   const args = ['theme', 'check', '--fail-level', 'error', '--output', 'json'];
   const result = runner(args, { cwd });
 
@@ -323,7 +391,7 @@ export function runThemeCheckJson({ cwd = process.cwd(), runner = defaultThemeCh
     // Only a clean exit may mean "0 offenses with no JSON body".
     // Non-zero / signal (null) / missing status with empty stdout is an execution failure
     // (network error, crash, etc.) — never treat as a clean theme.
-    if (status === 0) {
+    if (status === 0 && !strict) {
       return {
         ok: true,
         errors: [],
@@ -348,14 +416,14 @@ export function runThemeCheckJson({ cwd = process.cwd(), runner = defaultThemeCh
 
   try {
     const parsed = JSON.parse(trimmed);
-    return successFromParsed(parsed, { stdout, stderr, status }, cwd);
+    return successFromParsed(parsed, { stdout, stderr, status }, cwd, strict);
   } catch {
     // Some CLI versions wrap JSON among log lines — try last JSON object/array.
     const match = trimmed.match(/(\{[\s\S]*\}|\[[\s\S]*\])\s*$/);
     if (match) {
       try {
         const parsed = JSON.parse(match[1]);
-        return successFromParsed(parsed, { stdout, stderr, status }, cwd);
+        return successFromParsed(parsed, { stdout, stderr, status }, cwd, strict);
       } catch {
         // fall through
       }
@@ -405,6 +473,48 @@ function defaultThemeCheckRunner(args, { cwd }) {
 }
 
 /**
+ * Why a Theme Check run gave no usable result, or null when it did.
+ * @param {ReturnType<typeof runThemeCheckJson>} check
+ * @returns {{ short: string, message: string, detail: string } | null}
+ */
+export function describeThemeCheckFailure(check) {
+  const detail = check.stderr || '';
+  if (check.missingCli) {
+    return { short: 'Shopify CLI missing', message: 'Shopify CLI is missing.', detail };
+  }
+  if (check.parseError) {
+    return {
+      short: 'invalid JSON from Theme Check',
+      message: 'Theme Check returned output that is not valid JSON.',
+      detail,
+    };
+  }
+  if (check.unrecognizedShape) {
+    return {
+      short: 'unrecognized Theme Check JSON shape',
+      message:
+        'Theme Check JSON was not a recognized offense payload (expected issues/Offenses/offenses/results/Errors or an array).',
+      detail,
+    };
+  }
+  if (check.errorCountMismatch) {
+    return {
+      short: `Theme Check reported ${check.reportedErrorCount} errors, read ${check.readErrorCount}`,
+      message: `Theme Check reported errorCount ${check.reportedErrorCount}, but ${check.readErrorCount} error(s) were read from its JSON. The output format may have changed; not trusting it.`,
+      detail: '',
+    };
+  }
+  if (check.executionError || !check.ok) {
+    return {
+      short: 'Theme Check did not return a usable result',
+      message: 'Theme Check failed without a usable offense payload (empty output, crash, or network/CLI error).',
+      detail,
+    };
+  }
+  return null;
+}
+
+/**
  * @param {object} [options]
  * @param {string} [options.cwd]
  * @param {boolean} [options.writeBaseline]
@@ -440,51 +550,15 @@ export function runThemeCheckGate({
   }
 
   const check = runThemeCheckJson({ cwd, runner });
-  if (check.missingCli) {
+  const failure = describeThemeCheckFailure(check);
+  if (failure) {
     if (quiet) {
-      console.log('theme check: FAILED (Shopify CLI missing)');
+      console.log(`theme check: FAILED (${failure.short})`);
     } else {
-      console.log(pc.red('  Shopify CLI is missing.'));
-      console.log(pc.dim('  Install Shopify CLI, or ensure npx can run @shopify/cli.'));
-      if (check.stderr) console.log(pc.dim(`  ${check.stderr}`));
+      console.log(pc.red(`  ${failure.message}`));
+      if (check.missingCli) console.log(pc.dim('  Install Shopify CLI, or ensure npx can run @shopify/cli.'));
+      if (failure.detail) console.log(pc.dim(`  ${failure.detail}`));
     }
-    return 1;
-  }
-  if (check.parseError) {
-    say(
-      quiet ? 'theme check: FAILED (invalid JSON from Theme Check)' : '  Theme Check returned output that is not valid JSON.',
-      quiet ? null : pc.red
-    );
-    if (!quiet && check.stderr) console.log(pc.dim(check.stderr));
-    return 1;
-  }
-  if (check.unrecognizedShape) {
-    say(
-      quiet
-        ? 'theme check: FAILED (unrecognized Theme Check JSON shape)'
-        : '  Theme Check JSON was not a recognized offense payload (expected issues/Offenses/offenses/results/Errors or an array).',
-      quiet ? null : pc.red
-    );
-    if (!quiet && check.stderr) console.log(pc.dim(check.stderr));
-    return 1;
-  }
-  if (check.errorCountMismatch) {
-    say(
-      quiet
-        ? `theme check: FAILED (Theme Check reported ${check.reportedErrorCount} errors, read ${check.readErrorCount})`
-        : `  Theme Check reported errorCount ${check.reportedErrorCount}, but ${check.readErrorCount} error(s) were read from its JSON. The output format may have changed; not trusting it.`,
-      quiet ? null : pc.red
-    );
-    return 1;
-  }
-  if (check.executionError || !check.ok) {
-    say(
-      quiet
-        ? 'theme check: FAILED (Theme Check did not return a usable result)'
-        : '  Theme Check failed without a usable offense payload (empty output, crash, or network/CLI error).',
-      quiet ? null : pc.red
-    );
-    if (!quiet && check.stderr) console.log(pc.dim(`  ${check.stderr}`));
     return 1;
   }
 
@@ -552,11 +626,11 @@ export function runThemeCheckGate({
   return 1;
 }
 
-function printErrors(errors, { quiet = false } = {}) {
+export function printErrors(errors, { quiet = false } = {}) {
   for (const e of errors.slice(0, 50)) {
     const loc =
       e.start_row != null ? `:${e.start_row}${e.start_col != null ? `:${e.start_col}` : ''}` : '';
-    const line = `    - [${e.check}] ${e.path}${loc} — ${e.message}`;
+    const line = `    - [${e.check}] ${e.path}${loc} — ${e.message}`.replace(/[\r\n]+/g, ' ');
     console.log(quiet ? line : pc.red(line));
   }
   if (errors.length > 50) {

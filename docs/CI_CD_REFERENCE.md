@@ -116,6 +116,24 @@ The preview comment (`reusable-comment-on-pr.yml`) shows, above the general `[<a
 
 When enabled (`staging_theme_sync_check: true`), `staging-theme-sync-check.yml` compares the theme that follows `staging` through Shopify's GitHub integration (repository variable `STAGING_THEME_ID`) with the branch. It starts when the **Build Pipeline** run of a push to `staging` has completed, or by hand; the file must be on the default branch. It fails with the list of files that differ, are missing or are extra, and also when nothing could be compared. Files of the theme editor (JSON templates, section groups, settings) are not compared. Repair is opt-in (input `repair`, or `STAGING_THEME_SYNC_REPAIR=true`): it pushes only the changed files to that theme, only while it is unpublished, deletes nothing and compares again. Details: [WORKFLOW_UPDATES.md](../WORKFLOW_UPDATES.md).
 
+## Theme Check on pull requests (optional)
+
+| | |
+|---|---|
+| Switch on | `theme_check_workflow: true` in `climaybe.config.json`, then `climaybe update-workflows`. Off by default; `update-workflows` removes the file when it is off. |
+| Trigger | `theme-check-pr.yml`: `pull_request` types `opened`, `synchronize`, `reopened`; paths: `*.liquid`, theme folders, `stores/**`, `.theme-check.yml`. |
+| Permissions | `contents: read`. No secrets, no store access, no PR comment. Result: job log and job summary. |
+| Steps | Checkout PR head (`fetch-depth: 0`, `persist-credentials: false`) → `npm ci --ignore-scripts` → pinned Shopify CLI in its own folder → `climaybe check --base "$BASE_SHA"`. |
+| Required | No. climaybe does not add it to branch protection or the QA ruleset. |
+
+1. **Comparison:** Theme Check runs on the PR head and on the merge base, which is written to a temporary folder. When the head has no errors, the base is not checked. No saved list is needed; `docs/harness/theme-check-baseline.json` is only for `climaybe check` without `--base`.
+2. **Matching:** check, file and message, without row and column. Equal errors are counted; when some of them are new, those on added lines are reported first. A renamed file keeps its old errors.
+3. **Config:** both runs use `.theme-check.yml` of the PR, so switching on a check does not make old errors new. A PR that switches off a check or ignores a file also hides its errors; that shows in the diff of the config.
+4. **Failure modes:** CLI missing or not installable, empty output, invalid or unknown JSON, unreadable entries, an error count that does not match, a non-zero exit without errors, no common commit → message in log and summary, exit 1. Never a silent pass.
+5. **Levels:** only errors block. With Shopify CLI 5.2.1 and `theme-check:recommended`, a filter in a render argument (`UnsupportedFilterArguments`), an unknown filter (`UnknownFilter`) and a syntax error (`LiquidHTMLSyntaxError`) are errors. An unknown object (`UndefinedObject`) is a warning and does not block, unless `.theme-check.yml` sets it to `severity: 0` (error).
+6. **Not caught by Theme Check:** wrong properties on a known value, such as `value.url`, and routes that do not exist.
+7. **Known limit:** a file with a syntax error cannot be read further. When a PR fixes the syntax error, other old errors in that file can show up as new.
+
 ## Store QA (optional)
 
 When enabled (`store_qa_workflows: true`), climaybe scaffolds `store-qa.yml` and `store-qa-manual.yml`. Theme repos also add a `qa/` folder — see `src/qa/README.md` for the contract (`config.yml`, optional `manual.yml`, optional `specs/`).

@@ -186,7 +186,12 @@ Run `shopify theme check --fail-level error` (falls back to `npx @shopify/cli`) 
 ```bash
 npx climaybe check
 npx climaybe check --write-baseline   # deterministic, sorted baseline JSON
+npx climaybe check --base origin/staging   # compare with a commit instead of the baseline file
 ```
+
+Known errors are matched by check, file and message, not by line, so an old error that moves stays known. Equal errors are counted: two where the baseline has one means one new error. Baseline files written by older versions keep working.
+
+`--base <ref>` compares your files with the merge base of `<ref>` and `HEAD`, and needs no baseline file. It fails when Theme Check gives no usable result for either side. The same check runs on pull requests when you [switch it on](#theme-check-on-pull-requests-optional).
 
 ### `climaybe update:linear-key` / `climaybe theme update:linear-key`
 
@@ -271,7 +276,7 @@ The CLI writes config into `climaybe.config.json`:
 
 `linear_team` is the Linear team key (from IDs like `ENG-77`). `linear_statuses.store` is a **literal** Linear workflow state name (angle brackets included), not interpolated with a store alias. Do **not** put `LINEAR_API_KEY` in this file.
 
-`lighthouse_workflows` gates the `lighthouse.yml` workflow, which runs only on non-draft pull requests from `staging` into `main` (with the right secrets). `store_qa_workflows: true` opts into change-aware Playwright store QA on non-draft PRs into `main` (single-store) or `live-*` (multi-store); see [Store QA](#store-qa-optional). `nightly_hotfix: true` opts into the scheduled Nightly Hotfix Tag workflow (off by default). `staging_theme_sync_check: true` opts into `staging-theme-sync-check.yml`, which compares the theme that follows `staging` through Shopify's GitHub integration (repository variable `STAGING_THEME_ID`) with the branch, with an opt-in repair (see [WORKFLOW_UPDATES.md](WORKFLOW_UPDATES.md)). `ai_editors` records which editors are bridged to `.config/ai/`. `harness` opts into the coding-agent harness (and lets `update` create only missing harness files). Optional `base_branch` defaults to `staging`. Optional `dev_store` overrides which domain AGENTS.md labels as the default/dev store (falls back to `default_store`). Older configs without these keys keep working: Lighthouse defaults to on when build workflows exist.
+`theme_check_workflow: true` adds Theme Check on pull requests (off by default). `lighthouse_workflows` gates the `lighthouse.yml` workflow, which runs only on non-draft pull requests from `staging` into `main` (with the right secrets). `store_qa_workflows: true` opts into change-aware Playwright store QA on non-draft PRs into `main` (single-store) or `live-*` (multi-store); see [Store QA](#store-qa-optional). `nightly_hotfix: true` opts into the scheduled Nightly Hotfix Tag workflow (off by default). `staging_theme_sync_check: true` opts into `staging-theme-sync-check.yml`, which compares the theme that follows `staging` through Shopify's GitHub integration (repository variable `STAGING_THEME_ID`) with the branch, with an opt-in repair (see [WORKFLOW_UPDATES.md](WORKFLOW_UPDATES.md)). `ai_editors` records which editors are bridged to `.config/ai/`. `harness` opts into the coding-agent harness (and lets `update` create only missing harness files). Optional `base_branch` defaults to `staging`. Optional `dev_store` overrides which domain AGENTS.md labels as the default/dev store (falls back to `default_store`). Older configs without these keys keep working: Lighthouse defaults to on when build workflows exist.
 
 Optional `preview_stores` selects which aliases get PR previews. For example, `"preview_stores": ["store-a"]` selects one configured store. Both PR Update and `/redeploy` read the list from the PR base commit. An empty list or unknown alias stops the run before upload. Omit the list to use the usual branch rules. Closing the PR checks every configured store.
 
@@ -352,6 +357,7 @@ Idempotent: create if missing, update if drift, no-op if already correct. Never 
 | `post-merge-tag.yml` | Push to `main` (merged PR) | Staging→main only: minor bump from latest tag (e.g. v3.1.13 → v3.2.0). No version in PR title |
 | `nightly-hotfix.yml` | Weekly cron, Mondays 02:00 US Eastern (opt-in `nightly_hotfix`) | API-only `gate` job exits in seconds when nothing relevant landed since the latest tag; otherwise collects commits since latest tag (incl. hotfix backports), ignores no-op/empty-tree commits, generates AI changelog, patch bump and tag |
 | `staging-theme-sync-check.yml` | Build Pipeline completed on `staging` + `workflow_dispatch` (opt-in `staging_theme_sync_check`) | Compares the theme `STAGING_THEME_ID` with the branch and fails with the file list when they differ, or when nothing could be compared. Opt-in repair (input `repair` or `STAGING_THEME_SYNC_REPAIR=true`) pushes only those files, only to that theme while it is unpublished |
+| `theme-check-pr.yml` | Pull request opened / synchronize / reopened, when theme files changed (opt-in `theme_check_workflow`) | Fails when the PR adds a Theme Check error that the base commit does not have. See [Theme Check on pull requests](#theme-check-on-pull-requests-optional) |
 
 ### Multi-store (additional)
 
@@ -511,6 +517,25 @@ git push -u origin rebuild-compiled-files
 ```
 
 Open a pull request from this branch into `main`, wait until **Main PR Build** is green, and merge it.
+
+#### Theme Check on pull requests (optional)
+
+Independent of the build package. Switch it on:
+
+1. Set `"theme_check_workflow": true` in `climaybe.config.json`.
+2. Run `npm install climaybe@latest` and `npx climaybe update-workflows`, and commit the result with `package-lock.json`. The workflow uses the climaybe version from the lockfile and stops with a message when it is too old.
+
+The job summary lists only the new errors, with file, line and message. The job has no secrets, no store access and writes no PR comment. It is not a required check.
+
+- **Only errors block.** Theme Check also has warnings; they are not listed. An unknown object (`UndefinedObject`) is a warning in Theme Check's recommended config. To let it block, set it in `.theme-check.yml`:
+
+  ```yaml
+  UndefinedObject:
+    enabled: true
+    severity: 0 # error
+  ```
+
+- **Not caught by Theme Check:** a wrong property on a known value (for example `value.url` where the value has no `url`), and links to routes that do not exist.
 
 #### Style values check
 

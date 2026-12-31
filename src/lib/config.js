@@ -288,6 +288,15 @@ export function isStagingThemeSyncCheckEnabled(cwd = process.cwd()) {
 }
 
 /**
+ * Whether the Theme Check workflow for pull requests is scaffolded.
+ * Opt-in (`"theme_check_workflow": true`).
+ */
+export function isThemeCheckWorkflowEnabled(cwd = process.cwd()) {
+  const config = readConfig(cwd);
+  return config?.theme_check_workflow === true;
+}
+
+/**
  * Whether optional Linear issue-status sync workflows are enabled.
  */
 export function isLinearWorkflowsEnabled(cwd = process.cwd()) {

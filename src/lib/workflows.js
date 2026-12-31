@@ -3,7 +3,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pc from 'picocolors';
 import { ensureBuildWorkflowDefaults } from './build-workflows.js';
-import { isNightlyHotfixEnabled, isStagingThemeSyncCheckEnabled } from './config.js';
+import { isNightlyHotfixEnabled, isStagingThemeSyncCheckEnabled, isThemeCheckWorkflowEnabled } from './config.js';
 import { PRESERVE_CUSTOM_JOBS_FILES, mergeCustomJobs } from './workflow-custom-jobs.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -74,7 +74,7 @@ function copyWorkflow(srcDir, fileName, destDir) {
  * but for simplicity we track known filenames instead.
  */
 function getKnownWorkflowFiles() {
-  const dirs = ['shared', 'single', 'multi', 'preview', 'build', 'profile', 'linear', 'qa', 'sync'];
+  const dirs = ['shared', 'single', 'multi', 'preview', 'build', 'profile', 'linear', 'qa', 'sync', 'check'];
   const files = new Set();
   for (const dir of dirs) {
     const dirPath = join(TEMPLATES_DIR, dir);
@@ -129,6 +129,7 @@ export function scaffoldWorkflows(mode = 'single', options = {}, cwd = process.c
     includeStoreQa = false,
     includeNightlyHotfix = isNightlyHotfixEnabled(cwd),
     includeStagingThemeSyncCheck = isStagingThemeSyncCheckEnabled(cwd),
+    includeThemeCheck = isThemeCheckWorkflowEnabled(cwd),
   } = options;
   const dest = ghWorkflowsDir(cwd);
   mkdirSync(dest, { recursive: true });
@@ -212,6 +213,11 @@ export function scaffoldWorkflows(mode = 'single', options = {}, cwd = process.c
     }
   }
 
+  // Theme Check on pull requests is opt-in (config: theme_check_workflow: true).
+  if (includeThemeCheck) {
+    copyWorkflow(join(TEMPLATES_DIR, 'check'), 'theme-check-pr.yml', dest);
+  }
+
   // Re-attach repo-specific jobs (e.g. a custom unit-tests job) to regenerated workflows.
   for (const [f, old] of Object.entries(previous)) {
     const p = join(dest, f);
@@ -230,6 +236,7 @@ export function scaffoldWorkflows(mode = 'single', options = {}, cwd = process.c
   console.log(pc.dim(`  Profile workflows: ${includeProfile ? 'enabled' : 'disabled'}`));
   console.log(pc.dim(`  Nightly hotfix tag: ${includeNightlyHotfix ? 'enabled' : 'disabled'}`));
   console.log(pc.dim(`  Staging theme sync check: ${includeStagingThemeSyncCheck ? 'enabled' : 'disabled'}`));
+  console.log(pc.dim(`  Theme Check on pull requests: ${includeThemeCheck ? 'enabled' : 'disabled'}`));
   console.log(pc.dim(`  Linear workflows: ${includeLinear ? 'enabled' : 'disabled'}`));
   console.log(pc.dim(`  Store QA workflows: ${includeStoreQa ? 'enabled' : 'disabled'}`));
 }

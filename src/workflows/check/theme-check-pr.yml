@@ -1,0 +1,90 @@
+# climaybe — Theme Check on pull requests (optional)
+# Opt in: "theme_check_workflow": true in climaybe.config.json, then climaybe update-workflows.
+# Fails a pull request that adds a new Theme Check error. Errors that the base commit already has
+# do not block. Same check locally: npx climaybe check --base origin/staging
+#
+# Errors only. Warnings (for example UndefinedObject) do not block and are not listed.
+# When Theme Check cannot run or its output is not understood, the job fails.
+#
+# Read-only: no secrets, no store access, no write token, no PR comment. The result is the job log
+# and the job summary. Not a required check.
+
+name: Theme Check
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - '**/*.liquid'
+      - 'assets/**'
+      - 'blocks/**'
+      - 'config/**'
+      - 'layout/**'
+      - 'locales/**'
+      - 'sections/**'
+      - 'snippets/**'
+      - 'templates/**'
+      - 'stores/**'
+      - '.theme-check.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: theme-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  theme-check:
+    runs-on: ${{ vars.CLIMAYBE_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install climaybe from the theme lockfile (no install scripts)
+        run: |
+          set -euo pipefail
+          stop() {
+            echo "::error title=Theme Check could not run::$1"
+            printf '### Theme Check could not run\n\n%s\n\nThis is not a pass.\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          [ -f package-lock.json ] || stop "package-lock.json is missing."
+          npm ci --ignore-scripts --no-audit --no-fund || stop "npm ci failed."
+          HELP="$(npx --no-install climaybe check --help)" || stop "climaybe is not installed by package-lock.json."
+          case "$HELP" in
+            *--base*) ;;
+            *) stop "The climaybe version in package-lock.json is too old for this check. Run: npm install climaybe@latest" ;;
+          esac
+
+      # Pinned, in its own folder. A preinstalled CLI of another version is not used.
+      - name: Install the pinned Shopify CLI
+        run: |
+          set -euo pipefail
+          PIN="5.2.1"
+          CLI_DIR="$(mktemp -d "$RUNNER_TEMP/shopify-cli.XXXXXX")"
+          if ! npm install -g --prefix "$CLI_DIR" --no-audit --no-fund "@shopify/cli@$PIN"; then
+            echo "::error title=Theme Check could not run::Shopify CLI $PIN could not be installed."
+            printf '### Theme Check could not run\n\nShopify CLI %s could not be installed. This is not a pass.\n' "$PIN" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "$CLI_DIR/bin" >> "$GITHUB_PATH"
+          "$CLI_DIR/bin/shopify" version
+
+      - name: Theme Check, new errors only
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          SHOPIFY_CLI_NO_ANALYTICS: '1'
+        run: npx --no-install climaybe check --base "$BASE_SHA"
