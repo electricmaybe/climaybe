@@ -1,7 +1,8 @@
 # climaybe — Theme Check on pull requests (optional)
 # Opt in: "theme_check_workflow": true in climaybe.config.json, then climaybe update-workflows.
 # Fails a pull request that adds a new Theme Check error. Errors that the base commit already has
-# do not block. Same check locally: npx climaybe check --base origin/staging
+# do not block. A script in assets/ that does not parse always blocks. Same check locally:
+#   npx climaybe check --base origin/staging
 #
 # Errors only. Warnings (for example UndefinedObject) do not block and are not listed.
 # When Theme Check cannot run or its output is not understood, the job fails.
@@ -83,6 +84,7 @@ jobs:
           echo "$CLI_DIR/bin" >> "$GITHUB_PATH"
           "$CLI_DIR/bin/shopify" version
 
+      # Also parses every script in assets/.
       - name: Theme Check, new errors only
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}

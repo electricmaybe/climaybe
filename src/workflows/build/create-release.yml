@@ -134,7 +134,14 @@ jobs:
       - name: Check out the release tag
         if: steps.release_check.outputs.release_exists != 'true'
         run: |
+          # The tag may be older than the check.
+          cp .github/climaybe/script-syntax.mjs "$RUNNER_TEMP/script-syntax.mjs"
           git checkout -q --force --detach "refs/tags/${{ steps.tag.outputs.tag_name }}"
+
+      - name: Check that the theme scripts parse
+        if: steps.release_check.outputs.release_exists != 'true'
+        run: |
+          node "$RUNNER_TEMP/script-syntax.mjs"
 
       - name: Create release archive
         if: steps.release_check.outputs.release_exists != 'true'

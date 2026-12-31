@@ -136,6 +136,9 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
+          # The store branch may not have the check yet.
+          cp .github/climaybe/script-syntax.mjs "$RUNNER_TEMP/script-syntax.mjs"
+
           git fetch origin "$BRANCH"
           git checkout "$BRANCH"
           BRANCH_TREE=$(git rev-parse HEAD^{tree} 2>/dev/null || echo "")
@@ -173,6 +176,13 @@ jobs:
             if ! git diff --cached --quiet; then
               git commit -m "chore: keep store root JSONs from stores/$ALIAS/ [stores-to-root]"
             fi
+          fi
+
+          # `-X ours` can mix lines of both sides in a built script. The theme of this store follows
+          # the branch, so nothing is pushed when a script does not parse.
+          if ! node "$RUNNER_TEMP/script-syntax.mjs"; then
+            echo "::error title=Store branch not updated::After the merge of main, a script in assets/ of $BRANCH does not parse (see above). Nothing was pushed. Merge main into $BRANCH by hand, rebuild the script (npx climaybe build-scripts) and push the result the way the branch rules allow."
+            exit 1
           fi
 
           git push origin "$BRANCH" && echo "Pushed $BRANCH" || { echo "Push failed."; exit 1; }

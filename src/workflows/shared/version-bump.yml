@@ -51,6 +51,11 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
+      # Before anything is pushed: a script that a browser cannot read stops the release.
+      - name: Check that the theme scripts parse
+        run: |
+          node .github/climaybe/script-syntax.mjs
+
       # One step on purpose: each push attempt must fetch and decide again.
       # Changelog must be env, not ${{ }} inside the script: multiline markdown breaks the shell
       # (lines starting with "-" run as commands; words like "markdown" become bogus invocations).

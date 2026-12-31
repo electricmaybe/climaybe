@@ -154,7 +154,7 @@ function registerThemeCommands(cmd) {
 
   cmd
     .command('check')
-    .description('Run Theme Check and fail only on errors not in the harness baseline (or, with --base, not in a base commit)')
+    .description('Run Theme Check and fail only on errors not in the harness baseline (or, with --base, not in a base commit), and on any script in assets/ that does not parse')
     .option('--base <ref>', 'Compare with the merge base of this ref (e.g. origin/staging) instead of the baseline file')
     .option('--write-baseline', 'Write docs/harness/theme-check-baseline.json from current Theme Check errors')
     .option('--quiet', 'One-line summary for agent harness (init.sh)')

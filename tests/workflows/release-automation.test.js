@@ -10,6 +10,7 @@ import assert from 'node:assert';
 
 const SRC = join(process.cwd(), 'src', 'workflows');
 const BUMP_YML = readFileSync(join(SRC, 'shared', 'version-bump.yml'), 'utf-8');
+const HELPER = readFileSync(join(SRC, 'helpers', 'script-syntax.mjs'), 'utf-8');
 const RELEASE_YML = readFileSync(join(SRC, 'build', 'create-release.yml'), 'utf-8');
 
 // Started from a git hook, GIT_DIR & co. point at the real repository and win
@@ -139,7 +140,7 @@ esac
       const r = spawnSync('bash', ['-e', script], {
         cwd,
         encoding: 'utf-8',
-        env: { ...ENV, ...env, ...stepEnv, GITHUB_OUTPUT: out, PATH: [path, bin, process.env.PATH].filter(Boolean).join(delimiter) },
+        env: { ...ENV, ...env, ...stepEnv, GITHUB_OUTPUT: out, RUNNER_TEMP: tmp, GITHUB_STEP_SUMMARY: '', PATH: [path, bin, process.env.PATH].filter(Boolean).join(delimiter) },
       });
       log += `--- ${step.name}\n${r.stdout}${r.stderr}`;
       for (const [k, v] of Object.entries(outputs(out))) ctx[`steps.${step.id}.outputs.${k}`] = v;
@@ -157,6 +158,8 @@ esac
     const origin = join(root, 'origin.git');
     mkdirSync(join(seed, 'config'), { recursive: true });
     mkdirSync(join(seed, '.github', 'workflows'), { recursive: true });
+    mkdirSync(join(seed, '.github', 'climaybe'));
+    writeFileSync(join(seed, '.github', 'climaybe', 'script-syntax.mjs'), HELPER);
     git(root, 'init', '-q', '--bare', '-b', 'main', origin);
     writeFileSync(join(root, 'releases'), '');
     git(seed, 'init', '-q', '-b', 'main');
@@ -323,6 +326,29 @@ exec "${real}" "$@"
   const tags = (r) => git(r.origin, 'tag', '--sort=v:refname').split('\n').filter(Boolean);
   const bumps = (r) => git(r.origin, 'log', '--format=%s', 'main').split('\n').filter((s) => s.startsWith('chore(release): bump'));
   const versionAt = (r, ref) => JSON.parse(git(r.origin, 'show', `${ref}:config/settings_schema.json`))[0].theme_version;
+
+  const BROKEN = { 'assets/index.js': 'const a = 1;\nconst b = 2;\nconst a = 3;\n' };
+
+  it('a script that does not parse stops the version bump: no commit, no tag', () => {
+    const r = repo();
+    const sha = mergeStaging(r, BROKEN);
+    const res = versionBump(r, sha);
+    assert.strictEqual(res.failedStep, 'Check that the theme scripts parse', res.log);
+    assert.match(res.log, /assets\/index\.js:3:7 — Identifier 'a' has already been declared/);
+    assert.strictEqual(mainSha(r), sha);
+    assert.deepStrictEqual(tags(r), ['v3.1.4']);
+  });
+
+  it('a tag with a script that does not parse gets no release, also when main is fixed', () => {
+    const r = repo();
+    commit(r, 'feat: broken', BROKEN);
+    git(r.seed, 'tag', '-a', 'v3.2.0', '-m', 'Release v3.2.0');
+    git(r.seed, 'push', '-q', 'origin', 'v3.2.0');
+    commit(r, 'chore(release): bump version to v3.2.0', { 'assets/index.js': 'const a = 1;\n' });
+    const res = createRelease(r, 'workflow_run');
+    assert.strictEqual(res.failedStep, 'Check that the theme scripts parse', res.log);
+    assert.strictEqual(readFileSync(join(r.root, 'releases'), 'utf-8'), '');
+  });
 
   /** The state the old workflow left: version commit on main, tag missing. */
   function halfDone(r) {

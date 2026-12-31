@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync, readFileSync, readdirSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -632,7 +632,7 @@ describe('look-here: workflow files', () => {
       assert.strictEqual(readFileSync(helper, 'utf8'), readFileSync(HELPER, 'utf8'));
       scaffoldWorkflows('single', { includePreview: false }, dir);
       assert.ok(!existsSync(helper));
-      assert.ok(!existsSync(join(dir, '.github', 'climaybe')));
+      assert.deepStrictEqual(readdirSync(join(dir, '.github', 'climaybe')), ['script-syntax.mjs'], 'only the shared helper');
     } finally {
       console.log = log;
       rmSync(dir, { recursive: true, force: true });
