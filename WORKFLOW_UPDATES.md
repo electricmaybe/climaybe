@@ -4,6 +4,33 @@
 
 ---
 
+## Theme Check on pull requests, new errors only (opt-in, EM-4998)
+
+New optional workflow `theme-check-pr.yml`. It fails a pull request that adds a Theme Check error. Errors that the base commit already has do not block.
+
+**Switch it on**
+
+1. Set `"theme_check_workflow": true` in `climaybe.config.json`.
+2. Run `npm install climaybe@latest` and `npx climaybe update-workflows`, and merge the result with `package-lock.json`.
+
+Existing repositories get no new workflow until they do this. A repository's own `theme-check.yml` is not touched.
+
+**What it does**
+
+- Runs `climaybe check --base <base commit>` with Shopify CLI 5.2.1. The command also works locally, for example with `--base origin/staging`.
+- The job summary lists only the new errors, with file, line and message.
+- If Theme Check cannot run or its output is not understood, the job fails and says so.
+- `contents: read`, no secrets, no store access, no PR comment. Not a required check.
+
+**What it does not catch**
+
+- Wrong properties on a known value, such as `value.url`, and routes that do not exist. Theme Check does not look for them.
+- Warnings do not block. An unknown object (`UndefinedObject`) is a warning in the recommended config; set `severity: 0` (error) for it in `.theme-check.yml` to let it block.
+
+**Also changed for `climaybe check` without `--base`:** known errors are matched by check, file and message, no longer by row and column. An old error that moves stays known, and a second copy of it is new. Existing baseline files keep working.
+
+Covered by `tests/lib/theme-check-base.test.js` and `tests/workflows/theme-check-pr.test.js`.
+
 ## Compiled files on a protected main, and two preview fixes (EM-4690)
 
 - **New build workflow `main-pr-build.yml`:** a PR into `main` gets its compiled files committed on the PR branch, also when it is opened or moved to `main` after the last push. Before, only the build after the merge made them, and a protected `main` (single-store) can refuse that push. PRs into other branches stay without compiled files. PRs from forks are skipped.
