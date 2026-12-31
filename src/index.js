@@ -18,6 +18,7 @@ import { createEntrypointsCommand } from './commands/create-entrypoints.js';
 import { buildSchemasCommand } from './commands/build-schemas.js';
 import { harnessCommand } from './commands/harness.js';
 import { checkCommand } from './commands/check.js';
+import { checkLanguagesCommand } from './commands/check-languages.js';
 import {
   storeQaAutofixCommand,
   storeQaGateCommand,
@@ -159,6 +160,12 @@ function registerThemeCommands(cmd) {
     .option('--write-baseline', 'Write docs/harness/theme-check-baseline.json from current Theme Check errors')
     .option('--quiet', 'One-line summary for agent harness (init.sh)')
     .action(checkCommand);
+
+  cmd
+    .command('check-languages')
+    .description('Compare the language files in locales/ with the default language; fail on new gaps and new sample text')
+    .option('--base <ref>', 'Compare with the merge base of this ref (default: origin/<base_branch>)')
+    .action(checkLanguagesCommand);
 
   const storeQa = cmd
     .command('store-qa')

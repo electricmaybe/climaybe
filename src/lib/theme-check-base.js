@@ -13,7 +13,7 @@ import {
 } from './theme-check.js';
 
 const CONFIG_FILE = '.theme-check.yml';
-const SUMMARY_LIMIT = 200;
+export const SUMMARY_LIMIT = 200;
 
 /** Runs git without a shell, so refs and file names are never command text. */
 function git(cwd, args, env = process.env) {
@@ -26,7 +26,8 @@ function git(cwd, args, env = process.env) {
   });
 }
 
-function mergeBaseOf(cwd, base) {
+/** Merge base of `base` and HEAD. Throws when there is none. */
+export function mergeBaseOf(cwd, base) {
   // `--end-of-options`: a ref that starts with "-" is never read as an option.
   const commit = git(cwd, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${base}^{commit}`]).trim();
   return git(cwd, ['merge-base', commit, 'HEAD']).trim();
@@ -40,8 +41,28 @@ function exportCommit(cwd, commit, dir, indexFile) {
   git(root, ['checkout-index', '--all', '--force', `--prefix=${dir}/`], env);
 }
 
+/**
+ * A temporary copy of the theme folder `cwd` as it was in `commit`. Call `remove()` when done.
+ * @returns {{ dir: string, remove: () => void }}
+ */
+export function copyOfCommit(cwd, commit) {
+  const tempDir = realpathSync(mkdtempSync(join(tmpdir(), 'climaybe-base-check-')));
+  const remove = () => rmSync(tempDir, { recursive: true, force: true });
+  try {
+    const exportDir = join(tempDir, 'base');
+    mkdirSync(exportDir);
+    exportCommit(cwd, commit, exportDir, join(tempDir, 'index'));
+    const dir = join(exportDir, git(cwd, ['rev-parse', '--show-prefix']).trim());
+    mkdirSync(dir, { recursive: true });
+    return { dir, remove };
+  } catch (err) {
+    remove();
+    throw err;
+  }
+}
+
 /** Files renamed since `commit`: old path → new path, relative to `cwd`. */
-function renamedFiles(cwd, commit) {
+export function renamedFiles(cwd, commit) {
   const fields = git(cwd, [
     'diff', '--no-color', '--no-ext-diff', '--relative', '-z', '--name-status', '-M', '--diff-filter=R', commit,
   ]).split('\0');
@@ -51,7 +72,7 @@ function renamedFiles(cwd, commit) {
 }
 
 /** `(error) => boolean`: is the error on a line added since `commit`? Reads each file's diff once. */
-function addedLineLookup(cwd, commit, oldPathOf) {
+export function addedLineLookup(cwd, commit, oldPathOf) {
   const cache = new Map();
   return (error) => {
     if (!cache.has(error.path)) {
@@ -72,7 +93,7 @@ function addedLineLookup(cwd, commit, oldPathOf) {
 const themeErrors = (check) => check.errors.filter((e) => !/(^|\/)node_modules\//.test(e.path));
 
 /** Text from the theme as plain table text: no Markdown, HTML, links or mentions. */
-function cell(text) {
+export function cell(text) {
   return String(text)
     .replace(/\s+/g, ' ')
     .replace(/[&<>|`*_[\]\\~@#]/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -89,12 +110,12 @@ export function themeCheckSummary(newErrors, knownCount) {
   return `### Theme Check: ${newErrors.length} new error(s)\n\n| File | Line | Message |\n| --- | --- | --- |\n${rows.join('\n')}\n${more}\n${known}\n`;
 }
 
-function writeSummary(env, text) {
+export function writeSummary(env, text) {
   if (!env.GITHUB_STEP_SUMMARY) return;
   try {
     appendFileSync(env.GITHUB_STEP_SUMMARY, text);
   } catch (err) {
-    console.log(`theme check: job summary not written (${err.message}).`);
+    console.log(`job summary not written (${err.message}).`);
   }
 }
 
@@ -134,7 +155,7 @@ export function runThemeCheckAgainstBase({
 
   // realpath: Theme Check reports real paths, also where the temp folder is a symlink.
   const themeDir = realpathSync(cwd);
-  let tempDir;
+  let baseCopy;
   try {
     let mergeBase;
     try {
@@ -151,12 +172,8 @@ export function runThemeCheckAgainstBase({
     let newErrors = [];
     // Without errors now, nothing can be new; the base does not have to be checked.
     if (errors.length > 0) {
-      tempDir = realpathSync(mkdtempSync(join(tmpdir(), 'climaybe-base-check-')));
-      const exportDir = join(tempDir, 'base');
-      mkdirSync(exportDir);
-      exportCommit(themeDir, mergeBase, exportDir, join(tempDir, 'index'));
-      const baseDir = join(exportDir, git(themeDir, ['rev-parse', '--show-prefix']).trim());
-      mkdirSync(baseDir, { recursive: true });
+      baseCopy = copyOfCommit(themeDir, mergeBase);
+      const baseDir = baseCopy.dir;
       rmSync(join(baseDir, CONFIG_FILE), { force: true });
       if (existsSync(join(themeDir, CONFIG_FILE))) {
         copyFileSync(join(themeDir, CONFIG_FILE), join(baseDir, CONFIG_FILE));
@@ -184,6 +201,6 @@ export function runThemeCheckAgainstBase({
   } catch (err) {
     return fail('The comparison with the base commit failed.', String(err.stderr || err.message));
   } finally {
-    if (tempDir) rmSync(tempDir, { recursive: true, force: true });
+    baseCopy?.remove();
   }
 }

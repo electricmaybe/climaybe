@@ -297,6 +297,15 @@ export function isThemeCheckWorkflowEnabled(cwd = process.cwd()) {
 }
 
 /**
+ * Whether the language check workflow for pull requests is scaffolded.
+ * Opt-in (`"language_check_workflow": true`).
+ */
+export function isLanguageCheckWorkflowEnabled(cwd = process.cwd()) {
+  const config = readConfig(cwd);
+  return config?.language_check_workflow === true;
+}
+
+/**
  * Whether optional Linear issue-status sync workflows are enabled.
  */
 export function isLinearWorkflowsEnabled(cwd = process.cwd()) {
